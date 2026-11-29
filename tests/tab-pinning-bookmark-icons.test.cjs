@@ -4,16 +4,25 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const read=p=>fs.readFileSync(path.join(__dirname,'..',p),'utf8');
-test('all bookmark bar favicons are centered and have no decorative outline',()=>{
- const css=read('ui/styles.css');
- const block=css.slice(css.indexOf('/* Precisely centered Bookmark Bar artwork'),
-    css.indexOf('.tab-symbol.secret-tab-icon'));
+test('all bookmark bar favicons retain compact geometry and a subtle rounded gold outline',()=>{
+ const css=read('ui/styles.css'),ui=read('ui/bookmark-ui.js');
+ const match=css.match(/\.bookmark-bar \.bookmark-item \.bookmark-emoji\{([^}]+)\}/);
+ assert.ok(match,'bookmark bar icon rule must exist');
+ const block=match[1];
  assert.match(block,/place-items:center!important/);
  assert.match(block,/place-content:center!important/);
- assert.match(block,/border:0!important;outline:0!important/);
- assert.match(block,/box-shadow:none!important/);
+ assert.match(block,/flex:0 0 18px!important;width:18px!important;min-width:18px!important/);
+ assert.match(block,/height:19px!important;margin:0!important;padding:0!important/);
+ assert.match(block,/background:transparent!important;border:0!important/);
+ assert.match(block,/outline:1px solid rgba\(205,169,90,\.55\)!important;outline-offset:-1px/);
+ assert.match(block,/box-shadow:none!important;border-radius:4px!important/);
  assert.doesNotMatch(block,/border:1px solid/);
- assert.match(block,/filter:saturate\(\.5\)/);
+ assert.match(css,/\.bookmark-bar \.bookmark-item \.bookmark-emoji img\{[^}]*width:15px;height:15px/);
+ assert.match(css,/\.bookmark-bar \.bookmark-item\[data-bookmark-kind="folder"\] \.bookmark-emoji img\{[^}]*width:16\.5px;height:16\.5px/);
+ assert.match(css,/filter:saturate\(\.5\)/);
+ assert.doesNotMatch(css,/bookmark-folder-composite/);
+ assert.doesNotMatch(ui,/bookmark-folder-composite/);
+ assert.match(ui,/el\.append\(iconNode\(item\)\)/);
 });
 test('open normal-tab bookmark pages are muted but Secret Tabs are excluded',()=>{
  const ui=read('ui/bookmark-ui.js');
