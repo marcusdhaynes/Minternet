@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const read=p=>fs.readFileSync(path.join(__dirname,'..',p),'utf8');
-test('all bookmark bar favicons retain compact geometry and a subtle rounded gold outline',()=>{
+test('bookmark bar favicons retain compact geometry; only folders have gold outlines',()=>{
  const css=read('ui/styles.css'),ui=read('ui/bookmark-ui.js');
  const match=css.match(/\.bookmark-bar \.bookmark-item \.bookmark-emoji\{([^}]+)\}/);
  assert.ok(match,'bookmark bar icon rule must exist');
@@ -14,8 +14,13 @@ test('all bookmark bar favicons retain compact geometry and a subtle rounded gol
  assert.match(block,/flex:0 0 18px!important;width:18px!important;min-width:18px!important/);
  assert.match(block,/height:19px!important;margin:0!important;padding:0!important/);
  assert.match(block,/background:transparent!important;border:0!important/);
- assert.match(block,/outline:1px solid rgba\(205,169,90,\.55\)!important;outline-offset:-1px/);
- assert.match(block,/box-shadow:none!important;border-radius:4px!important/);
+ assert.match(block,/outline:0!important/);
+ assert.doesNotMatch(block,/outline:1px/);
+ assert.match(block,/box-shadow:none!important;border-radius:0!important/);
+ const folder=css.match(/\.bookmark-bar \.bookmark-item\[data-bookmark-kind="folder"\] \.bookmark-emoji\{([^}]+)\}/);
+ assert.ok(folder,'folder-specific icon rule must exist');
+ assert.match(folder[1],/outline:1px solid rgba\(205,169,90,\.55\)!important;outline-offset:-1px/);
+ assert.match(folder[1],/border-radius:4px!important/);
  assert.doesNotMatch(block,/border:1px solid/);
  assert.match(css,/\.bookmark-bar \.bookmark-item \.bookmark-emoji img\{[^}]*width:15px;height:15px/);
  assert.match(css,/\.bookmark-bar \.bookmark-item\[data-bookmark-kind="folder"\] \.bookmark-emoji img\{[^}]*width:16\.5px;height:16\.5px/);

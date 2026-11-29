@@ -1495,7 +1495,7 @@ html.minternet-overlay-active .group-editor-backdrop {
 .bookmark-emoji img{filter:drop-shadow(0 1px 1px #070c1755);}
 .bookmark-item .bookmark-emoji.bookmark-site-fallback{background:transparent!important;}
 
-/* Original compact Bookmark Bar dimensions, with a subtle rounded gold outline.
+/* Original compact Bookmark Bar dimensions, with a folder-only rounded gold outline.
    An outline does not affect layout or change assigned icon artwork. */
 .bookmark-bar .bookmark-item .bookmark-emoji{
   display:grid!important;place-items:center!important;place-content:center!important;
@@ -1504,14 +1504,16 @@ html.minternet-overlay-active .group-editor-backdrop {
   font-size:13px;line-height:1!important;text-align:center;
   letter-spacing:0;box-sizing:border-box;
   background:transparent!important;border:0!important;
-  outline:1px solid rgba(205,169,90,.55)!important;outline-offset:-1px;
-  box-shadow:none!important;border-radius:4px!important;
+  outline:0!important;
+  box-shadow:none!important;border-radius:0!important;
 }
 .bookmark-bar .bookmark-item .bookmark-emoji img{
   display:block;margin:auto!important;width:15px;height:15px;
   object-fit:contain;object-position:center center;
 }
 .bookmark-bar .bookmark-item[data-bookmark-kind="folder"] .bookmark-emoji{
+  outline:1px solid rgba(205,169,90,.55)!important;outline-offset:-1px;
+  border-radius:4px!important;
   font-size:14.3px; /* Folder glyph remains 10% larger than its original 13px. */
 }
 .bookmark-bar .bookmark-item[data-bookmark-kind="folder"] .bookmark-emoji img{

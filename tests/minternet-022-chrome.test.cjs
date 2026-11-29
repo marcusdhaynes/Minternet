@@ -26,13 +26,18 @@ test('chrome handlers parse and use scoped file drag and group gestures',()=>{
  assert.match(read('native/desktop/src-tauri/src/main.rs'),/chrome\.set_focus\(\)/);
 });
 
-test('bookmark bar restores original icon footprint and uses a layout-neutral gold outline',()=>{
+test('bookmark bar preserves icon footprint and outlines only folders',()=>{
  const css=read('ui/styles.css'),ui=read('ui/bookmark-ui.js');
  const rule=css.match(/\.bookmark-bar \.bookmark-item \.bookmark-emoji\{([^}]+)\}/)[1];
  assert.match(rule,/flex:0 0 18px!important;width:18px!important;min-width:18px!important/);
  assert.match(rule,/height:19px!important;margin:0!important;padding:0!important/);
- assert.match(rule,/outline:1px solid rgba\(205,169,90,\.55\)!important;outline-offset:-1px/);
- assert.match(rule,/border-radius:4px!important/);
+ assert.match(rule,/outline:0!important/);
+ assert.doesNotMatch(rule,/outline:1px/);
+ assert.match(rule,/box-shadow:none!important;border-radius:0!important/);
+ const folder=css.match(/\.bookmark-bar \.bookmark-item\[data-bookmark-kind="folder"\] \.bookmark-emoji\{([^}]+)\}/);
+ assert.ok(folder,'folder-specific icon rule must exist');
+ assert.match(folder[1],/outline:1px solid rgba\(205,169,90,\.55\)!important;outline-offset:-1px/);
+ assert.match(folder[1],/border-radius:4px!important/);
  assert.match(css,/width:15px;height:15px/);
  assert.match(css,/width:16\.5px;height:16\.5px/);
  assert.doesNotMatch(css,/bookmark-folder-composite/);
