@@ -7,6 +7,7 @@ mod google_account;
 mod firefox_bookmarks;
 mod secret_bookmarks;
 mod media_devices;
+mod screen_access;
 mod site_fullscreen;
 mod site_video_resume;
 #[cfg(windows)]
@@ -5714,7 +5715,7 @@ fn minternet_cached_ffmpeg(cache:&std::path::Path)->Option<std::ffi::OsString>{
 // This keeps Minternet itself a standalone, sub-50MB EXE. It downloads from
 // the Windows FFmpeg distributor over TLS; hash verification is mandatory.
 // A corrupt archive is never executed. No user media is uploaded.
-fn minternet_ensure_ffmpeg(cache:&std::path::Path)->Result<std::ffi::OsString,String>{
+pub(crate) fn minternet_ensure_ffmpeg(cache:&std::path::Path)->Result<std::ffi::OsString,String>{
     use std::io::{Read,Write};
     use sha2::{Digest,Sha256};
     static INSTALL_LOCK:Mutex<()> = Mutex::new(());
@@ -6159,6 +6160,9 @@ async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Re
     // Marmalade WebExtension, never the Minternet browser executable.
     if name.starts_with("media-library-"){
         return Err("Marmaladeum media libraries are managed by the standalone browser extension.".into());
+    }
+    if matches!(name.as_str(),"screen-access-get"|"screen-access-sign-in"|"screen-access-sign-out"|"screen-access-set-enabled"){
+        return screen_access::action(&app,&name,&value);
     }
     if matches!(name.as_str(),"site-media-get"|"site-media-set"|"site-media-revoke"){
         let (id,url,private)={
@@ -9182,6 +9186,7 @@ fn main() {
         .manage(PopupDeduper(Mutex::new(HashMap::new())))
         .manage(DownloadsState::default())
         .manage(media_devices::MediaDeviceState::default())
+        .manage(screen_access::ScreenAccessState::default())
         .manage(Mutex::new(browsing_history::History::default()))
         .manage(ZoomState(Mutex::new(1.0)))
         .manage(VolumeState::default())
@@ -9223,6 +9228,7 @@ fn main() {
                 let _=std::fs::remove_file(folder.join("privacy-shield.v1.json"));
             }
             media_devices::load(app.handle());
+            screen_access::start(app.handle());
             let preferences=load_preferences(app.handle());
             if let Ok(mut saved)=app.state::<BrowserPreferenceState>().0.lock(){
                 *saved=preferences.clone();

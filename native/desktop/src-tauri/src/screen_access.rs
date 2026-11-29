@@ -1,0 +1,569 @@
+//! Confluence permission-based screen access host (Windows only).
+//!
+//! When the user signs in here once with their Somniel account and enables
+//! screen access, this module watches Supabase for Confluence screen
+//! requests from friends who already hold access permissions
+//! (app_confluence.screen_requests, created by the viewer's Access button).
+//! For each request it captures the desktop with the on-demand FFmpeg
+//! (DXGI ddagrab, gdigrab fallback) plus system audio (WASAPI loopback,
+//! Opus), runs a WebRTC host peer, publishes the offer onto the request and
+//! streams until the viewer disconnects or the request is cancelled.
+//!
+//! The host user never clicks anything per session: the one-time sign-in
+//! plus the friend's standing Confluence permissions are the consent.
+//! No website can invoke this module; it is controlled only from the
+//! trusted browser chrome (Settings -> Confluence screen access). The
+//! Supabase refresh token is stored in Windows Credential Manager via
+//! device_secrets, never in app JSON or localStorage.
+use std::sync::Mutex;
+use serde_json::{json,Value};
+use tauri::{AppHandle,Manager};
+
+const SUPABASE_URL:&str="https://tbrqqjrzknhdnwcpkqro.supabase.co";
+const ANON_KEY:&str="sb_publishable_BlALANbrrBPf_0IHiuL7HQ_55P6XiTS";
+const SECRET_KIND:&str="screenaccess";
+
+#[derive(Default)]
+struct Inner {
+    enabled:bool,
+    email:String,
+    status:String,
+    hosting:bool,
+    viewer:String,
+    access_token:String,
+    access_expires_at:u64,
+}
+#[derive(Default)]
+pub struct ScreenAccessState(Mutex<Inner>);
+
+fn now_secs()->u64{
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d|d.as_secs()).unwrap_or(0)
+}
+fn config_path(app:&AppHandle)->Result<std::path::PathBuf,String>{
+    Ok(app.path().app_data_dir().map_err(|e|e.to_string())?
+        .join("screen-access.v1.json"))
+}
+fn load_config(app:&AppHandle){
+    let Ok(path)=config_path(app) else{return};
+    let Ok(bytes)=std::fs::read(path) else{return};
+    let Ok(value)=serde_json::from_slice::<Value>(&bytes) else{return};
+    let state=app.state::<ScreenAccessState>();
+    if let Ok(mut inner)=state.0.lock(){
+        inner.enabled=value.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        inner.email=value.get("email").and_then(Value::as_str).unwrap_or("").to_string();
+        if inner.status.is_empty(){inner.status="Ready".into();}
+    }
+}
+fn save_config(app:&AppHandle)->Result<(),String>{
+    let (enabled,email)={
+        let state=app.state::<ScreenAccessState>();
+        let inner=state.0.lock().map_err(|e|e.to_string())?;
+        (inner.enabled,inner.email.clone())
+    };
+    let path=config_path(app)?;
+    if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
+    std::fs::write(path,serde_json::to_vec(&json!({"enabled":enabled,"email":email}))
+        .map_err(|e|e.to_string())?).map_err(|e|e.to_string())
+}
+fn signed_in()->bool{
+    matches!(super::device_secrets::read(SECRET_KIND),Ok(Some(_)))
+}
+fn snapshot(app:&AppHandle)->Value{
+    let state=app.state::<ScreenAccessState>();
+    let inner=state.0.lock().ok();
+    let (enabled,email,status,hosting,viewer)=match &inner{
+        Some(g)=>(g.enabled,g.email.clone(),
+            if g.status.is_empty(){"Ready".to_string()}else{g.status.clone()},
+            g.hosting,g.viewer.clone()),
+        None=>(false,String::new(),"Unavailable".into(),false,String::new()),
+    };
+    json!({"enabled":enabled,"signedIn":signed_in(),"email":email,
+        "status":status,"hosting":hosting,"viewer":viewer})
+}
+fn set_status(app:&AppHandle,status:&str,hosting:bool,viewer:&str){
+    {
+        let state=app.state::<ScreenAccessState>();
+        if let Ok(mut inner)=state.0.lock(){
+            inner.status=status.to_string();
+            inner.hosting=hosting;
+            inner.viewer=viewer.to_string();
+        }
+    }
+    let _=app.emit_to("chrome","minternet:screen-access",snapshot(app));
+}
+
+fn auth_token_request(grant:&str,body:Value)->Result<Value,String>{
+    let url=format!("{SUPABASE_URL}/auth/v1/token?grant_type={grant}");
+    let response=ureq::post(&url)
+        .set("apikey",ANON_KEY)
+        .set("Content-Type","application/json")
+        .send_json(body)
+        .map_err(|e|match e{
+            ureq::Error::Status(code,resp)=>{
+                let text=resp.into_string().unwrap_or_default();
+                format!("Sign-in failed ({code}): {}",text.chars().take(200).collect::<String>())
+            },
+            other=>format!("Sign-in failed: {other}"),
+        })?;
+    response.into_json::<Value>().map_err(|e|e.to_string())
+}
+fn store_tokens(app:&AppHandle,payload:&Value)->Result<(),String>{
+    let refresh=payload.get("refresh_token").and_then(Value::as_str)
+        .ok_or("Sign-in response had no refresh token")?;
+    super::device_secrets::write(SECRET_KIND,refresh)?;
+    let access=payload.get("access_token").and_then(Value::as_str).unwrap_or("");
+    let expires_in=payload.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
+    let state=app.state::<ScreenAccessState>();
+    let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+    inner.access_token=access.to_string();
+    inner.access_expires_at=now_secs()+expires_in.saturating_sub(60);
+    Ok(())
+}
+fn access_token(app:&AppHandle)->Result<String,String>{
+    {
+        let state=app.state::<ScreenAccessState>();
+        let inner=state.0.lock().map_err(|e|e.to_string())?;
+        if !inner.access_token.is_empty()&&inner.access_expires_at>now_secs(){
+            return Ok(inner.access_token.clone());
+        }
+    }
+    let refresh=super::device_secrets::read(SECRET_KIND)?
+        .ok_or("Not signed in")?;
+    let payload=auth_token_request("refresh_token",json!({"refresh_token":refresh}))?;
+    store_tokens(app,&payload)?;
+    let state=app.state::<ScreenAccessState>();
+    let inner=state.0.lock().map_err(|e|e.to_string())?;
+    Ok(inner.access_token.clone())
+}
+fn rpc(access:&str,name:&str,args:Value)->Result<Value,String>{
+    let url=format!("{SUPABASE_URL}/rest/v1/rpc/{name}");
+    let response=ureq::post(&url)
+        .set("apikey",ANON_KEY)
+        .set("Authorization",&format!("Bearer {access}"))
+        .set("Content-Type","application/json")
+        .send_json(args)
+        .map_err(|e|match e{
+            ureq::Error::Status(code,resp)=>{
+                let text=resp.into_string().unwrap_or_default();
+                format!("{name} failed ({code}): {}",text.chars().take(200).collect::<String>())
+            },
+            other=>format!("{name} failed: {other}"),
+        })?;
+    response.into_json::<Value>().map_err(|e|e.to_string())
+}
+
+pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
+    match name{
+        "screen-access-get"=>Ok(snapshot(app)),
+        "screen-access-sign-in"=>{
+            let email=value.get("email").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let password=value.get("password").and_then(Value::as_str).unwrap_or("");
+            if email.is_empty()||password.is_empty(){
+                return Err("Enter the email and password for the Somniel account.".into());
+            }
+            let payload=auth_token_request("password",
+                json!({"email":email,"password":password}))?;
+            store_tokens(app,&payload)?;
+            {
+                let state=app.state::<ScreenAccessState>();
+                let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+                inner.enabled=true;
+                inner.email=email;
+            }
+            save_config(app)?;
+            set_status(app,"Signed in. Watching for screen requests.",false,"");
+            Ok(snapshot(app))
+        },
+        "screen-access-sign-out"=>{
+            let _=super::device_secrets::remove(SECRET_KIND);
+            {
+                let state=app.state::<ScreenAccessState>();
+                let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+                inner.enabled=false;
+                inner.email.clear();
+                inner.access_token.clear();
+                inner.access_expires_at=0;
+            }
+            save_config(app)?;
+            set_status(app,"Signed out.",false,"");
+            Ok(snapshot(app))
+        },
+        "screen-access-set-enabled"=>{
+            let enabled=value.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            {
+                let state=app.state::<ScreenAccessState>();
+                let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+                inner.enabled=enabled;
+            }
+            save_config(app)?;
+            set_status(app,if enabled{"Watching for screen requests."}else{"Paused."},false,"");
+            Ok(snapshot(app))
+        },
+        _=>Err("Unsupported screen access command".into()),
+    }
+}
+
+pub fn start(app:AppHandle){
+    load_config(&app);
+    #[cfg(windows)]
+    {
+        std::thread::Builder::new().name("screen-access".into())
+            .spawn(move||poll_loop(app)).ok();
+    }
+}
+
+#[cfg(windows)]
+fn poll_loop(app:AppHandle){
+    loop{
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let (enabled,hosting)={
+            let state=app.state::<ScreenAccessState>();
+            match state.0.lock(){Ok(g)=>(g.enabled,g.hosting),Err(_)=>continue}
+        };
+        if !enabled||hosting||!signed_in(){continue;}
+        let Ok(token)=access_token(&app) else{
+            set_status(&app,"Sign-in expired. Sign in again in Settings.",false,"");
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            continue;
+        };
+        let Ok(rows)=rpc(&token,"confluence_screen_request_list",json!({})) else{continue};
+        let Some(rows)=rows.as_array() else{continue};
+        let Some(request)=rows.iter().find(|r|
+            r.get("incoming").and_then(Value::as_bool)==Some(true)&&
+            r.get("has_offer").and_then(Value::as_bool)==Some(false)) else{continue};
+        let Some(id)=request.get("id").and_then(Value::as_str).map(str::to_string) else{continue};
+        let name=request.get("requester_name").and_then(Value::as_str)
+            .unwrap_or("A friend").to_string();
+        tauri::async_runtime::block_on(
+            session::run(app.clone(),id,name));
+    }
+}
+
+#[cfg(windows)]
+mod session{
+    use super::*;
+    use tauri::{AppHandle,Manager};
+    use std::io::Read;
+    use std::process::{Child,Command,Stdio};
+    use std::sync::atomic::{AtomicBool,Ordering};
+    use std::sync::Arc;
+    use bytes::Bytes;
+    use webrtc::api::interceptor_registry::register_default_interceptors;
+    use webrtc::api::media_engine::MediaEngine;
+    use webrtc::api::APIBuilder;
+    use webrtc::ice_transport::ice_server::RTCIceServer;
+    use webrtc::interceptor::registry::Registry;
+    use webrtc::media::Sample;
+    use webrtc::peer_connection::configuration::RTCConfiguration;
+    use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+    use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+    use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+    use webrtc::track::track_local::TrackLocal;
+
+    fn ffmpeg_path(app:&AppHandle)->Result<std::ffi::OsString,String>{
+        let cache=app.path().app_data_dir().map_err(|e|e.to_string())?
+            .join("codec-engine");
+        super::super::minternet_ensure_ffmpeg(&cache)
+    }
+    fn spawn_quiet(ffmpeg:&std::ffi::OsStr,args:&[&str])->std::io::Result<Child>{
+        let mut cmd=Command::new(ffmpeg);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        cmd.spawn()
+    }
+    // Split an Annex B byte stream into access units (one video frame each).
+    // Emitted units are normalized to 4-byte start codes.
+    fn annexb_frames(mut read:impl Read+Send+'static,
+        tx:tokio::sync::mpsc::Sender<Vec<u8>>){
+        std::thread::spawn(move||{
+            let mut buffer:Vec<u8>=Vec::with_capacity(1<<18);
+            let mut chunk=[0u8;64*1024];
+            let mut au:Vec<u8>=Vec::new();
+            let mut has_vcl=false;
+            let mut handle_nal=|payload:&[u8],
+                au:&mut Vec<u8>,has_vcl:&mut bool|->bool{
+                let kind=payload.first().map(|b|b&0x1f).unwrap_or(0);
+                if kind==1||kind==5{
+                    if *has_vcl&&!au.is_empty(){
+                        if tx.blocking_send(std::mem::take(au)).is_err(){return false;}
+                    }
+                    *has_vcl=true;
+                }else if *has_vcl&&!au.is_empty(){
+                    if tx.blocking_send(std::mem::take(au)).is_err(){return false;}
+                    *has_vcl=false;
+                }
+                au.extend_from_slice(&[0,0,0,1]);
+                au.extend_from_slice(payload);
+                true
+            };
+            loop{
+                match read.read(&mut chunk){
+                    Ok(0)|Err(_)=>break,
+                    Ok(n)=>{
+                        buffer.extend_from_slice(&chunk[..n]);
+                        loop{
+                            // Buffer must start with a start code; find the next one.
+                            let Some((code_len,_))=start_code_at(&buffer,0) else{
+                                // Resync: drop bytes until a start code appears.
+                                match find_start(&buffer,1){
+                                    Some(pos)=>{buffer.drain(..pos);continue;},
+                                    None=>{buffer.clear();break;},
+                                }
+                            };
+                            let Some(next)=find_start(&buffer,code_len) else{break};
+                            let payload:Vec<u8>=buffer[code_len..next].to_vec();
+                            buffer.drain(..next);
+                            if !handle_nal(&payload,&mut au,&mut has_vcl){return;}
+                        }
+                    }
+                }
+            }
+            if !au.is_empty(){let _=tx.blocking_send(au);}
+        });
+    }
+    fn start_code_at(buffer:&[u8],at:usize)->Option<(usize,usize)>{
+        if buffer.len()>=at+4&&buffer[at]==0&&buffer[at+1]==0&&
+            buffer[at+2]==0&&buffer[at+3]==1{return Some((4,at));}
+        if buffer.len()>=at+3&&buffer[at]==0&&buffer[at+1]==0&&
+            buffer[at+2]==1{return Some((3,at));}
+        None
+    }
+    fn find_start(buffer:&[u8],from:usize)->Option<usize>{
+        if buffer.len()<3||from>=buffer.len(){return None;}
+        (from..buffer.len()).find(|&i|start_code_at(buffer,i).is_some())
+    }
+    fn opus_packets(read:impl Read+Send+'static,
+        tx:tokio::sync::mpsc::Sender<Vec<u8>>){
+        std::thread::spawn(move||{
+            let mut reader=ogg::PacketReader::new(read);
+            while let Ok(Some(packet))=reader.read_packet(){
+                if packet.data.starts_with(b"OpusHead")||
+                   packet.data.starts_with(b"OpusTags"){continue;}
+                if tx.blocking_send(packet.data).is_err(){return;}
+            }
+        });
+    }
+    struct Capture{child:Child}
+    impl Drop for Capture{fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();}}
+
+    pub async fn run(app:AppHandle,request_id:String,requester:String){
+        let viewer=requester.clone();
+        set_status(&app,&format!("Starting capture for {viewer}…"),true,&viewer);
+        if let Err(error)=run_inner(&app,&request_id,&viewer).await{
+            set_status(&app,&format!("Screen access session failed: {error}"),false,"");
+        }else{
+            set_status(&app,"Session ended. Watching for screen requests.",false,"");
+        }
+    }
+    async fn run_inner(app:&AppHandle,request_id:&str,viewer:&str)->Result<(),String>{
+        let token=access_token(app)?;
+        let ffmpeg=ffmpeg_path(app)?;
+        // Video capture: DXGI (ddagrab) first, GDI (gdigrab) fallback.
+        let (_placeholder_tx,mut video_rx)=tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let mut video:Option<Capture>=None;
+        let mut first_frame:Option<Vec<u8>>=None;
+        for attempt in ["ddagrab","gdigrab"]{
+            let args:Vec<&str>=if attempt=="ddagrab"{
+                vec!["-hide_banner","-loglevel","error","-f","lavfi",
+                    "-i","ddagrab=output_idx=0:framerate=30",
+                    "-vf","hwdownload,format=bgra,scale='min(1920,iw)':-2,format=yuv420p",
+                    "-c:v","libx264","-preset","ultrafast","-tune","zerolatency",
+                    "-g","30","-f","h264","pipe:1"]
+            }else{
+                vec!["-hide_banner","-loglevel","error","-f","gdigrab",
+                    "-framerate","30","-i","desktop",
+                    "-vf","scale='min(1920,iw)':-2,format=yuv420p",
+                    "-c:v","libx264","-preset","ultrafast","-tune","zerolatency",
+                    "-g","30","-f","h264","pipe:1"]
+            };
+            let Ok(mut child)=spawn_quiet(&ffmpeg,&args) else{continue};
+            let Some(stdout)=child.stdout.take() else{continue};
+            let (tx,mut rx)=tokio::sync::mpsc::channel::<Vec<u8>>(90);
+            annexb_frames(stdout,tx);
+            let got=tokio::time::timeout(
+                std::time::Duration::from_millis(3500),rx.recv()).await;
+            match got{
+                Ok(Some(frame))=>{
+                    first_frame=Some(frame);
+                    video=Some(Capture{child});
+                    video_rx=rx;
+                    break;
+                },
+                _=>{let _=child.kill();let _=child.wait();}
+            }
+        }
+        let _video=video.ok_or("Screen capture could not start on this PC")?;
+        // System audio: WASAPI loopback -> Opus. Video continues without it
+        // if the device is unavailable; the status line says so.
+        let (audio_tx,audio_rx)=tokio::sync::mpsc::channel::<Vec<u8>>(250);
+        let mut audio_capture:Option<Capture>=None;
+        let mut first_packet:Option<Vec<u8>>=None;
+        let mut audio_rx=Some(audio_rx);
+        if let Ok(mut child)=spawn_quiet(&ffmpeg,&["-hide_banner","-loglevel","error",
+            "-f","wasapi","-loopback","1","-i","default",
+            "-ac","2","-ar","48000","-c:a","libopus","-b:a","64k",
+            "-f","ogg","pipe:1"]){
+            if let Some(stdout)=child.stdout.take(){
+                opus_packets(stdout,audio_tx);
+                let probe=tokio::time::timeout(
+                    std::time::Duration::from_millis(1500),
+                    audio_rx.as_mut().unwrap().recv()).await;
+                if let Ok(Some(packet))=probe{
+                    first_packet=Some(packet);
+                    audio_capture=Some(Capture{child});
+                }else{
+                    let _=child.kill();let _=child.wait();
+                    audio_rx=None;
+                }
+            }
+        }
+        let audio_live=audio_capture.is_some();
+        if !audio_live{
+            set_status(app,"Sharing video; system audio unavailable on this PC.",
+                true,viewer);
+        }
+        // WebRTC host peer.
+        let mut media=MediaEngine::default();
+        media.register_default_codecs().map_err(|e|e.to_string())?;
+        let registry=register_default_interceptors(Registry::new(),&mut media)
+            .map_err(|e|e.to_string())?;
+        let api=APIBuilder::new().with_media_engine(media)
+            .with_interceptor_registry(registry).build();
+        let config=RTCConfiguration{
+            ice_servers:vec![RTCIceServer{
+                urls:vec!["stun:stun.cloudflare.com:3478".to_owned(),
+                    "stun:stun.l.google.com:19302".to_owned()],
+                ..Default::default()}],
+            ..Default::default()};
+        let peer=api.new_peer_connection(config).await.map_err(|e|e.to_string())?;
+        let video_track=Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability{mime_type:"video/H264".to_owned(),..Default::default()},
+            "video".to_owned(),"confluence".to_owned()));
+        peer.add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal+Send+Sync>)
+            .await.map_err(|e|e.to_string())?;
+        let audio_track=if audio_live{
+            let track=Arc::new(TrackLocalStaticSample::new(
+                RTCRtpCodecCapability{mime_type:"audio/opus".to_owned(),..Default::default()},
+                "audio".to_owned(),"confluence".to_owned()));
+            peer.add_track(Arc::clone(&track) as Arc<dyn TrackLocal+Send+Sync>)
+                .await.map_err(|e|e.to_string())?;
+            Some(track)
+        }else{None};
+        let ended=Arc::new(AtomicBool::new(false));
+        let ended_cb=Arc::clone(&ended);
+        peer.on_peer_connection_state_change(Box::new(move|s|{
+            if matches!(s,RTCPeerConnectionState::Failed|
+                RTCPeerConnectionState::Closed|RTCPeerConnectionState::Disconnected){
+                ended_cb.store(true,Ordering::Relaxed);
+            }
+            Box::pin(async{})
+        }));
+        let offer=peer.create_offer(None).await.map_err(|e|e.to_string())?;
+        peer.set_local_description(offer).await.map_err(|e|e.to_string())?;
+        let mut gather=peer.gathering_complete_promise();
+        let _=tokio::time::timeout(std::time::Duration::from_secs(10),
+            gather.recv()).await;
+        let local=peer.local_description().await.ok_or("No local description")?;
+        let token2=token.clone();
+        let rid=request_id.to_string();
+        let posted=tokio::task::spawn_blocking(move||
+            rpc(&token2,"confluence_screen_request_offer",
+                json!({"p_id":rid,"p_offer":local.sdp})))
+            .await.map_err(|e|e.to_string())??;
+        if posted!=Value::Bool(true){
+            return Err("The screen request expired before sharing started".into());
+        }
+        set_status(app,&format!("{viewer} is connecting…"),true,viewer);
+        // Wait for the viewer's answer.
+        let mut answered=false;
+        for _ in 0..80{
+            if ended.load(Ordering::Relaxed){break;}
+            let token3=token.clone();
+            let rid=request_id.to_string();
+            let rows=tokio::task::spawn_blocking(move||
+                rpc(&token3,"confluence_screen_request_read",json!({"p_id":rid})))
+                .await.map_err(|e|e.to_string())??;
+            let Some(row)=rows.as_array().and_then(|a|a.first().cloned()) else{
+                return Err("Screen request was cancelled".into());
+            };
+            if let Some(answer)=row.get("answer").and_then(Value::as_str){
+                peer.set_remote_description(
+                    RTCSessionDescription::answer(answer.to_string())
+                        .map_err(|e|e.to_string())?)
+                    .await.map_err(|e|e.to_string())?;
+                answered=true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        }
+        if !answered{return Err("The viewer did not answer in time".into());}
+        set_status(app,&format!("{viewer} is viewing this screen."),true,viewer);
+        if let Some(frame)=first_frame.take(){
+            let _=video_track.write_sample(&Sample{
+                data:Bytes::from(frame),
+                duration:std::time::Duration::from_millis(33),
+                ..Default::default()}).await;
+        }
+        if let (Some(track),Some(packet))=(audio_track.clone(),first_packet.take()){
+            let _=track.write_sample(&Sample{
+                data:Bytes::from(packet),
+                duration:std::time::Duration::from_millis(20),
+                ..Default::default()}).await;
+        }
+        let mut audio_rx=audio_rx;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30*60);
+        let mut checks=0u32;
+        while !ended.load(Ordering::Relaxed)&&std::time::Instant::now()<deadline{
+            tokio::select!{
+                frame=video_rx.recv()=>{
+                    match frame{
+                        Some(data)=>{
+                            if video_track.write_sample(&Sample{
+                                data:Bytes::from(data),
+                                duration:std::time::Duration::from_millis(33),
+                                ..Default::default()}).await.is_err(){break;}
+                        },
+                        None=>break,
+                    }
+                },
+                packet=async{
+                    match &mut audio_rx{
+                        Some(rx)=>rx.recv().await,
+                        None=>std::future::pending().await,
+                    }
+                }=>{
+                    if let (Some(data),Some(track))=(packet,&audio_track){
+                        if track.write_sample(&Sample{
+                            data:Bytes::from(data),
+                            duration:std::time::Duration::from_millis(20),
+                            ..Default::default()}).await.is_err(){break;}
+                    }
+                },
+                _=tokio::time::sleep(std::time::Duration::from_secs(2))=>{
+                    checks+=1;
+                    if checks%2==0{
+                        // End when the viewer cancels (row deleted).
+                        let token4=token.clone();
+                        let rid=request_id.to_string();
+                        if let Ok(rows)=tokio::task::spawn_blocking(move||
+                            rpc(&token4,"confluence_screen_request_read",
+                                json!({"p_id":rid}))).await{
+                            if let Ok(rows)=rows{
+                                if rows.as_array().map(|a|a.is_empty())==Some(true){break;}
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        let _=peer.close().await;
+        Ok(())
+    }
+}
