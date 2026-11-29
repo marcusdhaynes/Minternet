@@ -27,6 +27,7 @@
   let splitThreeLeft=false;
   const ungroupTarget=$('tabUngroupDrop');
   const tabStrip=$('tabs');
+  let groupGesture=null,groupClickSuppressed=null,fileHover=null,fileHoverTimer=0;
   const groupUndoJson=()=>JSON.stringify({
     groups:state.groups,assignments:state.assignments,order:state.order
   });
@@ -275,7 +276,12 @@
     const name=document.createElement('span');name.className='group-chip-label';name.textContent=g.name;
     const count=document.createElement('span');count.className='group-chip-count';count.textContent=String(tabs.length);
     node.append(name,count);
-    node.addEventListener('click',()=>toggleCollapsed(g.id));
+    node.addEventListener('click',event=>{
+      if(groupClickSuppressed?.id===g.id&&performance.now()<groupClickSuppressed.until){
+        event.preventDefault();return;
+      }
+      toggleCollapsed(g.id);
+    });
     node.addEventListener('contextmenu',event=>{
       event.preventDefault();
       window.minternetMenus?.group(g.id,{x:event.clientX,y:event.clientY});
@@ -733,6 +739,74 @@
     if(!gesture||(event.pointerId!=null&&gesture.pointerId!==event.pointerId))return;
     gesture=null;clearDropState();
   }
+  // Group chips move as complete units, without changing membership.
+  function groupDestination(x,y,movingId){
+    const strip=tabStrip.getBoundingClientRect();
+    if(y<strip.top-12||y>strip.bottom+12||x<strip.left-12||x>strip.right+12)return null;
+    const chips=[...tabStrip.querySelectorAll('.group-chip[data-group-id]')].filter(n=>n.dataset.groupId!==movingId);
+    if(!chips.length)return null;
+    const target=chips.find(n=>x<n.getBoundingClientRect().left+n.getBoundingClientRect().width/2);
+    return target?{node:target,after:false}:{node:chips[chips.length-1],after:true};
+  }
+  function clearGroupMarker(){
+    tabStrip.querySelectorAll('.group-reorder-before,.group-reorder-after').forEach(n=>n.classList.remove('group-reorder-before','group-reorder-after'));
+  }
+  tabStrip.addEventListener('pointerdown',event=>{
+    const chip=event.target.closest('.group-chip[data-group-id]');
+    if(!chip||event.button!==0||event.isPrimary===false)return;
+    groupGesture={id:chip.dataset.groupId,pointerId:event.pointerId,x:event.clientX,y:event.clientY,active:false};
+  });
+  document.addEventListener('pointermove',event=>{
+    const g=groupGesture;
+    if(!g||event.pointerId!==g.pointerId)return;
+    if(!g.active&&Math.hypot(event.clientX-g.x,event.clientY-g.y)<8)return;
+    if(!g.active){g.active=true;try{tabStrip.setPointerCapture(event.pointerId);}catch{}}
+    event.preventDefault();clearGroupMarker();
+    const destination=groupDestination(event.clientX,event.clientY,g.id);
+    destination?.node.classList.add(destination.after?'group-reorder-after':'group-reorder-before');
+  },{capture:true,passive:false});
+  function finishGroup(event,cancel=false){
+    const g=groupGesture;
+    if(!g||(event.pointerId!=null&&event.pointerId!==g.pointerId))return;
+    groupGesture=null;clearGroupMarker();
+    if(!g.active)return;
+    groupClickSuppressed={id:g.id,until:performance.now()+350};
+    try{if(tabStrip.hasPointerCapture(g.pointerId))tabStrip.releasePointerCapture(g.pointerId);}catch{}
+    if(cancel)return;
+    event.preventDefault();
+    const destination=groupDestination(event.clientX,event.clientY,g.id);
+    if(destination&&model.moveGroupRelative(state,g.id,destination.node.dataset.groupId,destination.after))persist();
+  }
+  document.addEventListener('pointerup',event=>finishGroup(event),true);
+  document.addEventListener('pointercancel',event=>finishGroup(event,true),true);
+  window.addEventListener('blur',()=>finishGroup({},true));
+  // External files are not browser-tab reorder gestures. Only activate the
+  // target; leave file bytes and the website's own drop handling untouched.
+  function externalFileTarget(event){
+    if(!Array.from(event.dataTransfer?.types||[]).includes('Files'))return null;
+    const id=Number(event.target.closest('[data-tab-id]')?.dataset.tabId);
+    return latest.tabs.some(t=>t.id===id)?id:null;
+  }
+  function clearFileHover(){clearTimeout(fileHoverTimer);fileHover=null;}
+  function activateFileTab(id){if(latest.activeId!==id)void api.command('activate',id).catch(()=>{});}
+  tabStrip.addEventListener('dragover',event=>{
+    const id=externalFileTarget(event);
+    if(id===null){clearFileHover();return;}
+    event.preventDefault();
+    if(event.dataTransfer)event.dataTransfer.dropEffect='copy';
+    if(fileHover===id)return;
+    clearFileHover();fileHover=id;
+    fileHoverTimer=setTimeout(()=>{if(fileHover===id)activateFileTab(id);},250);
+  });
+  tabStrip.addEventListener('dragleave',event=>{
+    if(!event.relatedTarget||!tabStrip.contains(event.relatedTarget))clearFileHover();
+  });
+  tabStrip.addEventListener('drop',event=>{
+    const id=externalFileTarget(event);
+    clearFileHover();
+    if(id===null)return;
+    event.preventDefault();event.stopPropagation();activateFileTab(id);
+  });
   tabStrip.addEventListener('pointerdown',beginPointer);
   // Capture does not depend on HTML DataTransfer and keeps tracking over the
   // group chip, ordinary tabs, blank strip or ungroup affordance.

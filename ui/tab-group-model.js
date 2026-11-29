@@ -52,6 +52,16 @@
     if (Object.hasOwn(attrs,'collapsed')) g.collapsed=Boolean(attrs.collapsed);
     return true;
   }
+  function moveGroupRelative(state,movingId,targetId,after=false){
+    if(movingId===targetId)return false;
+    const moving=get(state,movingId),target=get(state,targetId);
+    if(!moving||!target)return false;
+    const next=state.groups.filter(group=>group.id!==movingId);
+    next.splice(next.indexOf(target)+(after?1:0),0,moving);
+    if(next.every((group,index)=>group===state.groups[index]))return false;
+    state.groups=next;
+    return true;
+  }
   function remove(state,id) {
     const index=state.groups.findIndex(g=>g.id===id);
     if(index<0)return false;
@@ -135,6 +145,6 @@
       others.find(t=>isVisibleTab(state,t.id))?.id ?? null;
   }
   return { colors, MAX_GROUPS, blank, hydrate, serialize, get, findTab, create, update, remove,
-    assign, assignMany, prune, sortedTabs, insertAfter, moveRelative, moveBlockRelative,
+    assign, assignMany, prune, sortedTabs, insertAfter, moveRelative, moveBlockRelative, moveGroupRelative,
     tabsIn, isVisibleTab, visibleFallback };
 });

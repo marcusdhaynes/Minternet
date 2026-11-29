@@ -3,6 +3,13 @@ const byId = id => document.getElementById(id);
 const api = window.minternet;
 let snapshot = { tabs: [], activeId: null, extensionsCount: 0 };
 let lastUrl = 'about:blank';
+let reloadFeedbackUntil=0,reloadFeedbackTimer=0,reloadFeedbackTab=null;
+function paintReload(active){
+  const button=byId('reload');
+  const spinning=Boolean(active?.loading || (active?.id===reloadFeedbackTab && performance.now()<reloadFeedbackUntil));
+  button.classList.toggle('refresh-spinning',spinning);
+  if(spinning)button.setAttribute('aria-busy','true');else button.removeAttribute('aria-busy');
+}
 let addressFocused = false;
 // Navigation has to commit before old-homepage load callbacks may replace
 // what the user typed. Preserve their submitted address until new URL arrives.
@@ -393,9 +400,7 @@ function render(data) {
     byId('back').disabled = !active?.canBack;
   byId('forward').disabled = !active?.canForward;
   byId('reload').disabled = !active || active.secretTab || active.url === 'about:blank';
-  byId('reload').classList.toggle('refresh-spinning',Boolean(active?.loading));
-  if(!active?.loading)byId('reload').removeAttribute('aria-busy');
-  else byId('reload').setAttribute('aria-busy','true');
+  paintReload(active);
   const isBlank = !active || (active.url === 'about:blank'&&!active.secretTab);
   byId('homeScreen').hidden = !isBlank;
   byId('address').setAttribute('aria-label', active?.url?.startsWith('http://') ? 'Insecure HTTP address' : 'Search or enter address');
@@ -417,7 +422,16 @@ function render(data) {
 }
 api.onState(render);
 api.onFocusAddress(() => byId('address').focus());
-const bind = (id, name) => byId(id).addEventListener('click', () => {if(name==='reload')byId('reload').classList.add('refresh-spinning');void command(name);});
+const bind = (id, name) => byId(id).addEventListener('click', () => {
+  if(name==='reload'){
+    reloadFeedbackTab=snapshot.activeId;
+    reloadFeedbackUntil=performance.now()+900;
+    paintReload(snapshot.tabs.find(t=>t.id===snapshot.activeId));
+    clearTimeout(reloadFeedbackTimer);
+    reloadFeedbackTimer=setTimeout(()=>paintReload(snapshot.tabs.find(t=>t.id===snapshot.activeId)),920);
+  }
+  void command(name);
+});
 for (const [id, name] of [
   ['newTab','new'],['newPrivate','new-private'],['dashboardButton','deselect'],
   ['reload','reload'],
@@ -569,15 +583,19 @@ if(window.__TAURI__){
   topRow?.addEventListener('pointerdown',event=>{
     if(event.button!==0 || event.detail>1 || event.target.closest(interactive))return;
     pendingDrag={id:event.pointerId,x:event.clientX,y:event.clientY};
+    try{topRow.setPointerCapture(event.pointerId);}catch{}
   });
-  topRow?.addEventListener('pointermove',event=>{
+  document.addEventListener('pointermove',event=>{
     if(!pendingDrag||event.pointerId!==pendingDrag.id)return;
     if(Math.hypot(event.clientX-pendingDrag.x,event.clientY-pendingDrag.y)<4)return;
     pendingDrag=null;
+    try{if(topRow.hasPointerCapture(event.pointerId))topRow.releasePointerCapture(event.pointerId);}catch{}
+    event.preventDefault();
     void api.command('window-drag').catch(()=>{});
-  });
+  },{capture:true,passive:false});
   for(const type of ['pointerup','pointercancel','lostpointercapture'])
-    topRow?.addEventListener(type,()=>{pendingDrag=null;});
+    document.addEventListener(type,()=>{pendingDrag=null;},true);
+  window.addEventListener('blur',()=>{pendingDrag=null;});
   topRow?.addEventListener('dblclick',event=>{
     if(event.button!==0||event.target.closest(interactive))return;
     event.preventDefault();

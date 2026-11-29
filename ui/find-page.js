@@ -8,10 +8,12 @@
   const call=(name,arg)=>window.minternet.command(name,arg);
   let visible=false,searchTimer=0;
   async function open(){
-    if(visible){input.focus();input.select();return;}
     visible=true;bar.hidden=false;document.documentElement.classList.add('find-open');
-    try{await call('find-bar-set',true);}catch{}
+    // Focus synchronously; the native command also reclaims the chrome WebView.
     input.focus({preventScroll:true});input.select();
+    try{await call('find-bar-set',true);}catch{}
+    if(!visible)return;
+    if(document.activeElement!==input){input.focus({preventScroll:true});input.select();}
     if(input.value)search();
   }
   async function close(){

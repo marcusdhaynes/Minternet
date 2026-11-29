@@ -3785,6 +3785,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                 return NewWindowResponse::Deny;
             }
             if url.as_str()=="https://minternet-find.invalid/__open" {
+                if let Some(chrome)=for_popup.get_webview("chrome"){let _=chrome.set_focus();}
                 let _=for_popup.emit_to("chrome","minternet:find-open",json!({}));
                 return NewWindowResponse::Deny;
             }
@@ -8555,6 +8556,12 @@ async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Re
             *app.state::<FindBarState>().0.lock().map_err(|e|e.to_string())?=visible;
             invalidate_layout(&app);
             refresh_layout(&app);
+            if visible {
+                if let Some(chrome)=app.get_webview("chrome"){
+                    let _=chrome.set_focus();
+                    let _=chrome.eval("document.getElementById('findQuery')?.focus({preventScroll:true})");
+                }
+            }
             return Ok(json!({"ok":true,"visible":visible}));
         }
         "find-page" => {
@@ -9047,6 +9054,10 @@ async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Re
             let mut reloaded=false;
             if let Some(label)=label {
                 if let Some(view)=app.get_webview(&label){
+                    if let Ok(mut browser)=app.state::<Mutex<Browser>>().lock(){
+                        if let Some(tab)=browser.tabs.iter_mut().find(|t|t.id==id){tab.loading=true;}
+                    }
+                    notify(&app);
                     reloaded=view.reload().is_ok();
                 }
             }
