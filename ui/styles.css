@@ -1495,16 +1495,17 @@ html.minternet-overlay-active .group-editor-backdrop {
 .bookmark-emoji img{filter:drop-shadow(0 1px 1px #070c1755);}
 .bookmark-item .bookmark-emoji.bookmark-site-fallback{background:transparent!important;}
 
-/* Precisely centered Bookmark Bar artwork, with NO decorative
-   borders, outlines, bevels or square backgrounds on ANY favicon/folder. */
+/* Original compact Bookmark Bar dimensions, with a subtle rounded gold outline.
+   An outline does not affect layout or change assigned icon artwork. */
 .bookmark-bar .bookmark-item .bookmark-emoji{
   display:grid!important;place-items:center!important;place-content:center!important;
   flex:0 0 18px!important;width:18px!important;min-width:18px!important;
   height:19px!important;margin:0!important;padding:0!important;
   font-size:13px;line-height:1!important;text-align:center;
   letter-spacing:0;box-sizing:border-box;
-  background:transparent!important;border:0!important;outline:0!important;
-  box-shadow:none!important;border-radius:0!important;
+  background:transparent!important;border:0!important;
+  outline:1px solid rgba(205,169,90,.55)!important;outline-offset:-1px;
+  box-shadow:none!important;border-radius:4px!important;
 }
 .bookmark-bar .bookmark-item .bookmark-emoji img{
   display:block;margin:auto!important;width:15px;height:15px;
@@ -2707,16 +2708,6 @@ html.minternet-startup-armed .startup-curtain{
 /* Independent password protection, with optional inline credential form. */
 .vault-password-toggle{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;padding:5px 8px;border-bottom:1px solid #ffffff16;font-size:11px;color:inherit}.vault-password-switch{display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap}.vault-password-switch input{accent-color:#9878e8;margin:0}.vault-password-form{flex:1 0 100%;display:flex;flex-wrap:wrap;align-items:center;gap:5px}.vault-password-form p{flex:1 0 100%;margin:0;font-size:11px;opacity:.85}.vault-password-form input{min-width:0;flex:1 1 125px}.vault-password-toggle small{font-size:10px;opacity:.85;min-width:0}.vault-password-form[hidden],.vault-password-form input[hidden],.secret-close-lock[hidden]{display:none!important}
 
-/* Minternet 022: explicit folder silhouette behind the assigned artwork. */
-.bookmark-bar .bookmark-folder-composite{position:relative;display:grid;place-items:center;flex:0 0 25px;width:25px;height:21px;isolation:isolate;pointer-events:none;}
-.bookmark-bar .bookmark-folder-composite .bookmark-folder-vector{display:block!important;position:absolute;inset:0;width:25px;height:21px;}
-.bookmark-bar .bookmark-folder-composite .bookmark-folder-vector::before{width:13px;height:8px;}
-.bookmark-bar .bookmark-folder-composite .bookmark-folder-vector::after{top:5px;bottom:0;}
-.bookmark-bar .bookmark-item .bookmark-folder-composite .bookmark-folder-custom{position:relative!important;z-index:4;transform:translateY(2px);width:19px!important;min-width:19px!important;height:17px!important;flex:none!important;font-size:16px;box-shadow:none!important;background:transparent!important;}
-.bookmark-bar .bookmark-item .bookmark-folder-composite .bookmark-folder-custom img{width:17px;height:17px;object-fit:contain;}
-.bookmark-bar .bookmark-folder-composite .bookmark-folder-custom::before,.bookmark-bar .bookmark-folder-composite .bookmark-folder-custom::after{display:none!important;}
-.bookmark-bar .bookmark-item[data-bookmark-kind="folder"] .bookmark-folder-default{width:23px!important;min-width:23px!important;flex-basis:23px!important;font-size:19px;}
-.bookmark-bar .bookmark-folder-default .bookmark-folder-vector{width:23px;height:19px;}
 .tabs .group-chip{cursor:grab;touch-action:none;}
 .tabs .group-chip:active{cursor:grabbing;}
 .tabs .group-chip.group-reorder-before{outline:2px solid #d9c3ff;outline-offset:-1px;box-shadow:-3px 0 #d9c3ff;}

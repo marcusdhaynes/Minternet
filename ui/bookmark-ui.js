@@ -574,19 +574,7 @@
       const el = document.createElement('button');
       el.className = 'bookmark-item';
       el.type = 'button';
-      const artwork=iconNode(item);
-      if(item.kind==='folder'&&artwork.classList.contains('bookmark-folder-custom')){
-        const folder=document.createElement('span');
-        folder.className='bookmark-folder-composite';
-        const shell=document.createElement('span');
-        shell.className='bookmark-folder-vector';
-        shell.setAttribute('aria-hidden','true');
-        const sheen=document.createElement('span');
-        sheen.className='bookmark-folder-sheen';
-        shell.append(sheen);
-        folder.append(shell,artwork);
-        el.append(folder);
-      }else el.append(artwork);
+      el.append(iconNode(item));
       if (item.name) {
         const name = document.createElement('span');
         name.className = 'bookmark-caption';
