@@ -2715,3 +2715,80 @@ html.minternet-startup-armed .startup-curtain{
 .tab-row{user-select:none;touch-action:none;}
 /* Refresh is intentional, functional progress feedback, not a decorative motion. */
 #reload.refresh-spinning .reload-glyph{animation:minternet-refresh-turn .8s linear infinite;}
+
+/* Minternet 022 — graphite / amethyst finish.
+   Paint-only: leave native chrome dimensions, icon footprints, tab widths,
+   drop hit areas and all existing behavior unchanged. No new blur or motion. */
+:root {
+  --minternet-finish-top:#222333;
+  --minternet-finish-base:#141824;
+  --minternet-finish-edge:#474052;
+  --minternet-finish-highlight:#c4afe9;
+  --minternet-finish-muted:#b6bcd2;
+}
+.chrome {
+  background:linear-gradient(180deg,var(--minternet-finish-top),var(--minternet-finish-base));
+  border-bottom-color:var(--minternet-finish-edge);
+  box-shadow:inset 0 1px 0 #ffffff0e,0 1px 3px #0005;
+}
+.tab-row {
+  background-image:linear-gradient(180deg,#ffffff05,#00000012);
+}
+.tabs .tab:not(.group-member):not(.private-tab):not(.tor-tab):not(.unloaded-tab):not(.secret-tab) {
+  background:linear-gradient(180deg,#ffffff0b,#ffffff04);
+}
+.tabs .tab:not(.group-member):not(.private-tab):not(.tor-tab):not(.unloaded-tab):not(.secret-tab):hover {
+  background:linear-gradient(180deg,#ffffff17,#ffffff0b);
+}
+.tabs .tab.selected:not(.group-member):not(.private-tab):not(.tor-tab):not(.unloaded-tab):not(.secret-tab) {
+  background:linear-gradient(180deg,#4a415c,#302b40);
+  border-color:#8977ab;
+  box-shadow:inset 0 1px 0 #c4afe9a0,inset 0 -1px 0 #c4afe966;
+}
+.tabs .tab.selected.pinned-tab:not(.private-tab):not(.tor-tab):not(.secret-tab):not(.unloaded-tab) {
+  border-top-color:var(--minternet-finish-highlight);
+}
+.tabs .split-supertab .split-super-pane.current {
+  background:#c4afe92c;
+  box-shadow:inset 0 -1px #c4afe9ae;
+}
+.tabs .split-supertab .split-super-divider {
+  background:#b6a2d075;
+}
+:root:not(.private-active):not(.tor-active):not(.secret-active) .address-wrap,
+:root:not(.private-active):not(.tor-active):not(.secret-active) .address-wrap:focus-within {
+  background:linear-gradient(180deg,#10131e,#171a28);
+  border-color:#554d67;
+  box-shadow:inset 0 1px 2px #0005;
+}
+.address-wrap input::placeholder{color:#9b9eb7;}
+.chrome .icon-btn:not(:disabled),.chrome .win-btn{color:var(--minternet-finish-muted);}
+.chrome .icon-btn:not(:disabled):hover,.chrome .win-btn:not(.close-window):hover{
+  color:#f4edff;background-color:#b9a2eb22;
+}
+.chrome .win-btn.close-window:hover{color:#fff;background-color:#b83248;}
+.chrome #tor.tor-selected{color:#d9b4ff;}
+.chrome .new-private-tab{color:#d4bbff;}
+.bookmark-bar {
+  background:linear-gradient(180deg,#1c1d2b,#161925);
+  border-top-color:#454052;
+}
+.bookmark-bar .bookmark-item:hover,.bookmark-bar .bookmark-item:focus-visible{
+  background:#b8a5dc1b;
+}
+.find-bar{
+  background:#1b1e2c;border-top-color:#494359;
+}
+.find-bar input{background:#111520;border-color:#5c536e;}
+.find-bar input:focus-visible{outline:1px solid #c4afe9;outline-offset:0;}
+.minternet-context-menu,.minternet-context-menu .system-popup-child{
+  background:linear-gradient(155deg,#302b3e,#191c2a);
+  border-color:#6a5d80;
+  box-shadow:0 8px 22px #0008,inset 0 1px #c4afe91f;
+}
+.minternet-context-menu .system-popup-row:hover,
+.minternet-context-menu .system-popup-row:focus-visible,
+.minternet-context-menu .system-popup-has-child:hover>.system-popup-row {
+  background:#a78bdc30;
+  box-shadow:inset 2px 0 var(--minternet-finish-highlight);
+}
