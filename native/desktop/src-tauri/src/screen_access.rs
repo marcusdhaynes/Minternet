@@ -17,7 +17,7 @@
 //! device_secrets, never in app JSON or localStorage.
 use std::sync::Mutex;
 use serde_json::{json,Value};
-use tauri::{AppHandle,Manager};
+use tauri::{AppHandle,Manager,Emitter};
 
 const SUPABASE_URL:&str="https://tbrqqjrzknhdnwcpkqro.supabase.co";
 const ANON_KEY:&str="sb_publishable_BlALANbrrBPf_0IHiuL7HQ_55P6XiTS";
@@ -49,7 +49,8 @@ fn load_config(app:&AppHandle){
     let Ok(bytes)=std::fs::read(path) else{return};
     let Ok(value)=serde_json::from_slice::<Value>(&bytes) else{return};
     let state=app.state::<ScreenAccessState>();
-    if let Ok(mut inner)=state.0.lock(){
+    let locked=state.0.lock();
+    if let Ok(mut inner)=locked{
         inner.enabled=value.get("enabled").and_then(Value::as_bool).unwrap_or(false);
         inner.email=value.get("email").and_then(Value::as_str).unwrap_or("").to_string();
         if inner.status.is_empty(){inner.status="Ready".into();}
@@ -219,7 +220,8 @@ fn poll_loop(app:AppHandle){
         std::thread::sleep(std::time::Duration::from_secs(4));
         let (enabled,hosting)={
             let state=app.state::<ScreenAccessState>();
-            match state.0.lock(){Ok(g)=>(g.enabled,g.hosting),Err(_)=>continue}
+            let locked=state.0.lock();
+            match locked{Ok(g)=>(g.enabled,g.hosting),Err(_)=>continue}
         };
         if !enabled||hosting||!signed_in(){continue;}
         let Ok(token)=access_token(&app) else{
@@ -339,10 +341,62 @@ mod session{
         if buffer.len()<3||from>=buffer.len(){return None;}
         (from..buffer.len()).find(|&i|start_code_at(buffer,i).is_some())
     }
+    // ogg::PacketReader requires Read + Seek, but a live FFmpeg pipe is not
+    // seekable. This adapter caches bytes as they are read so the reader's
+    // short relative seeks (used when it over-reads a page header) can be
+    // served from the cache; forward seeks read ahead through the pipe.
+    struct SeekablePipe<T:Read>{
+        inner:T,buf:Vec<u8>,pos:usize,eof:bool,
+    }
+    impl<T:Read> Read for SeekablePipe<T>{
+        fn read(&mut self,mut out:&mut [u8])->std::io::Result<usize>{
+            if self.pos<self.buf.len(){
+                let n=(self.buf.len()-self.pos).min(out.len());
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos+n]);
+                self.pos+=n;
+                return Ok(n);
+            }
+            if self.eof{return Ok(0);}
+            let n=self.inner.read(&mut out)?;
+            if n==0{self.eof=true;}else{
+                self.buf.extend_from_slice(&out[..n]);
+                self.pos+=n;
+            }
+            Ok(n)
+        }
+    }
+    impl<T:Read> std::io::Seek for SeekablePipe<T>{
+        fn seek(&mut self,seek_from:std::io::SeekFrom)->std::io::Result<u64>{
+            let target:i64=match seek_from{
+                std::io::SeekFrom::Start(n)=>n as i64,
+                std::io::SeekFrom::Current(n)=>self.pos as i64+n,
+                std::io::SeekFrom::End(n)=>{
+                    if !self.eof{return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "cannot seek from end of a live pipe"));}
+                    self.buf.len() as i64+n
+                },
+            };
+            if target<0{return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,"seek before start"));}
+            let target=target as usize;
+            while target>self.buf.len()&&!self.eof{
+                let mut chunk=[0u8;8192];
+                match self.inner.read(&mut chunk){
+                    Ok(0)=>{self.eof=true;},
+                    Ok(n)=>{self.buf.extend_from_slice(&chunk[..n]);},
+                    Err(e)=>return Err(e),
+                }
+            }
+            self.pos=target.min(self.buf.len());
+            Ok(self.pos as u64)
+        }
+    }
     fn opus_packets(read:impl Read+Send+'static,
         tx:tokio::sync::mpsc::Sender<Vec<u8>>){
         std::thread::spawn(move||{
-            let mut reader=ogg::PacketReader::new(read);
+            let seekable=SeekablePipe{inner:read,buf:Vec::new(),pos:0,eof:false};
+            let mut reader=ogg::PacketReader::new(seekable);
             while let Ok(Some(packet))=reader.read_packet(){
                 if packet.data.starts_with(b"OpusHead")||
                    packet.data.starts_with(b"OpusTags"){continue;}
@@ -467,9 +521,9 @@ mod session{
         }));
         let offer=peer.create_offer(None).await.map_err(|e|e.to_string())?;
         peer.set_local_description(offer).await.map_err(|e|e.to_string())?;
-        let mut gather=peer.gathering_complete_promise();
+        let mut gather_rx=peer.gathering_complete_promise().await;
         let _=tokio::time::timeout(std::time::Duration::from_secs(10),
-            gather.recv()).await;
+            gather_rx.recv()).await;
         let local=peer.local_description().await.ok_or("No local description")?;
         let token2=token.clone();
         let rid=request_id.to_string();
