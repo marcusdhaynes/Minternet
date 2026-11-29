@@ -112,7 +112,7 @@
       sub('▣  Split View',[
         item('Snap This Tab Into Split',()=>window.minternet?.command('split-add',tabId)),
         item('Return This Tab To Single View',()=>window.minternet?.command('split-remove',tabId)),
-        item('Exit Split View',()=>window.minternet?.command('split-clear'))
+        item('Exit Split View',()=>window.minternet?.command('split-clear',tabId))
       ]),
       sep(),
       item('⇣  Unload All Other Tabs',()=>window.minternet?.command('unload-others',tabId)),

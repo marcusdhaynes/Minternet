@@ -325,6 +325,7 @@ struct Snapshot {
     extensions_count: usize,
     split_ids: Vec<u32>,
     split_left: bool,
+    split_layouts: Vec<SavedSplit>,
 }
 
 // Opening the folder alone never authorizes opening individual sites.
@@ -767,7 +768,60 @@ struct SplitState(Mutex<Vec<u32>>);
 // false: full left + two right; true: two left + full right.
 struct SplitThreeLeft(Mutex<bool>);
 struct SplitRatios(Mutex<(f64,f64)>);
-struct UndoState { tabs: Vec<Tab>, active_id:u32, split_ids:Vec<u32>, split_left:bool, ratios:(f64,f64), ui:Option<Value> }
+// Only one layout is composited at a time. Other independent SuperTabs keep
+// their own membership and ratios without opening extra native controllers.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all="camelCase")]
+struct SavedSplit { ids:Vec<u32>, split_left:bool, ratios:(f64,f64) }
+#[derive(Default)]
+struct SplitArchive(Mutex<Vec<SavedSplit>>);
+fn current_split(app:&tauri::AppHandle)->SavedSplit{
+    SavedSplit{
+        ids:app.state::<SplitState>().0.lock().map(|s|s.clone()).unwrap_or_default(),
+        split_left:app.state::<SplitThreeLeft>().0.lock().map(|s|*s).unwrap_or(false),
+        ratios:app.state::<SplitRatios>().0.lock().map(|s|*s).unwrap_or((0.5,0.5)),
+    }
+}
+fn set_current_split(app:&tauri::AppHandle,layout:SavedSplit){
+    if let Ok(mut ids)=app.state::<SplitState>().0.lock(){*ids=layout.ids;}
+    if let Ok(mut left)=app.state::<SplitThreeLeft>().0.lock(){*left=layout.split_left;}
+    if let Ok(mut ratios)=app.state::<SplitRatios>().0.lock(){*ratios=layout.ratios;}
+}
+fn empty_split()->SavedSplit{SavedSplit{ids:Vec::new(),split_left:false,ratios:(0.5,0.5)}}
+fn all_split_layouts(app:&tauri::AppHandle)->Vec<SavedSplit>{
+    let current=current_split(app);
+    let mut layouts=app.state::<SplitArchive>().0.lock().map(|a|a.clone()).unwrap_or_default();
+    if current.ids.len()>1{layouts.push(current);}
+    layouts
+}
+fn select_split_layout(app:&tauri::AppHandle,id:u32){
+    let current=current_split(app);
+    if current.ids.contains(&id){return;}
+    let replacement={
+        let state=app.state::<SplitArchive>();
+        let Ok(mut archive)=state.0.lock() else{return;};
+        if let Some(at)=archive.iter().position(|layout|layout.ids.contains(&id)){
+            let selected=archive.remove(at);
+            if current.ids.len()>1{archive.push(current);}
+            Some(selected)
+        }else{None}
+    };
+    if let Some(layout)=replacement{set_current_split(app,layout);invalidate_layout(app);}
+}
+fn archive_current_split(app:&tauri::AppHandle){
+    let layout=current_split(app);
+    if layout.ids.len()>1{
+        if let Ok(mut archive)=app.state::<SplitArchive>().0.lock(){archive.push(layout);}
+    }
+    set_current_split(app,empty_split());
+}
+fn remove_archived_pane(app:&tauri::AppHandle,id:u32){
+    if let Ok(mut archive)=app.state::<SplitArchive>().0.lock(){
+        for layout in archive.iter_mut(){remove_split_pane(&mut layout.ids,id,&mut layout.split_left);}
+        archive.retain(|layout|layout.ids.len()>1);
+    }
+}
+struct UndoState { tabs: Vec<Tab>, active_id:u32, split_ids:Vec<u32>, split_left:bool, ratios:(f64,f64), archived:Vec<SavedSplit>, ui:Option<Value> }
 struct UndoHistory(Mutex<VecDeque<UndoState>>);
 
 fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {
@@ -791,7 +845,8 @@ fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {
     let split_ids=app.state::<SplitState>().0.lock().map(|s|s.clone()).unwrap_or_default();
     let ratios=app.state::<SplitRatios>().0.lock().map(|r|*r).unwrap_or((0.5,0.5));
     let split_left=app.state::<SplitThreeLeft>().0.lock().map(|v|*v).unwrap_or(false);
-    let snapshot=UndoState{tabs,active_id,split_ids,split_left,ratios,ui};
+    let archived=app.state::<SplitArchive>().0.lock().map(|a|a.clone()).unwrap_or_default();
+    let snapshot=UndoState{tabs,active_id,split_ids,split_left,ratios,archived,ui};
     let history=app.state::<UndoHistory>();
     if let Ok(mut list)=history.0.lock(){
         if list.len()>=100{list.pop_front();}
@@ -837,6 +892,7 @@ fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
     *app.state::<SplitState>().0.lock().map_err(|e|e.to_string())?=entry.split_ids;
     *app.state::<SplitThreeLeft>().0.lock().map_err(|e|e.to_string())?=entry.split_left;
     *app.state::<SplitRatios>().0.lock().map_err(|e|e.to_string())?=entry.ratios;
+    *app.state::<SplitArchive>().0.lock().map_err(|e|e.to_string())?=entry.archived;
     invalidate_layout(app);
     save_pinned(app)?;
     activated(app)?;
@@ -912,7 +968,7 @@ impl Browser {
         Snapshot {
             active_id: self.active_id,
             extensions_count: 0,
-            split_ids:Vec::new(),split_left:false,
+            split_ids:Vec::new(),split_left:false,split_layouts:Vec::new(),
             tabs: self.tabs.iter().map(|t| PublicTab {
                 id:t.id,
                 title:if t.secret_id.is_some(){"Secret Tab".into()}else{t.title.clone()},
@@ -1135,6 +1191,7 @@ fn save_session(app: &tauri::AppHandle) -> Result<(),String> {
     let split=app.state::<SplitState>().0.lock().map_err(|e|e.to_string())?.clone();
     let left=*app.state::<SplitThreeLeft>().0.lock().map_err(|e|e.to_string())?;
     let ratios=*app.state::<SplitRatios>().0.lock().map_err(|e|e.to_string())?;
+    let archived=app.state::<SplitArchive>().0.lock().map_err(|e|e.to_string())?.clone();
     let data={
         let store=app.state::<Mutex<Browser>>();
         let browser=store.lock().map_err(|e|e.to_string())?;
@@ -1155,7 +1212,9 @@ fn save_session(app: &tauri::AppHandle) -> Result<(),String> {
             .or_else(||persistent.len().checked_sub(1));
         let persistent_ids=persistent.iter().map(|tab|tab.id).collect::<Vec<_>>();
         let layout=session_split_layout(&split,left,ratios,&persistent_ids);
-        json!({"version":1,"tabs":tabs,"active":active,"split":layout})
+        let layouts=archived.iter().map(|saved|session_split_layout(&saved.ids,saved.split_left,saved.ratios,&persistent_ids))
+            .filter(|saved|saved["slots"].as_array().is_some_and(|ids|ids.len()>1)).collect::<Vec<_>>();
+        json!({"version":1,"tabs":tabs,"active":active,"split":layout,"archivedSplits":layouts})
     };
     let file=session_file(app)?;
     let bytes=serde_json::to_vec(&data).map_err(|e|e.to_string())?;
@@ -1238,9 +1297,23 @@ fn restore_session(app: &tauri::AppHandle) {
         .unwrap_or(0);
     drop(browser);
     let (ids,left,ratios)=restored_split_layout(&data,&restored_ids);
+    let mut used:HashSet<u32>=ids.iter().copied().collect();
+    if let Ok(mut archive)=app.state::<SplitArchive>().0.lock(){
+        archive.clear();
+        if let Some(layouts)=data["archivedSplits"].as_array(){
+            for layout in layouts{
+                let (members,side,ratio)=restored_split_layout(&json!({"split":layout}),&restored_ids);
+                if members.len()>1&&members.iter().all(|id|!used.contains(id)){
+                    used.extend(members.iter().copied());
+                    archive.push(SavedSplit{ids:members,split_left:side,ratios:ratio});
+                }
+            }
+        }
+    }
     if let Ok(mut split)=app.state::<SplitState>().0.lock(){*split=ids;}
     if let Ok(mut side)=app.state::<SplitThreeLeft>().0.lock(){*side=left;}
     if let Ok(mut saved)=app.state::<SplitRatios>().0.lock(){*saved=ratios;};
+    if let Some(active)=restored_active{select_split_layout(app,active);}
 }
 
 fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
@@ -1248,11 +1321,13 @@ fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
         .map(|split|split.clone()).unwrap_or_default();
     let left=app.state::<SplitThreeLeft>().0.lock()
         .map(|side|*side).unwrap_or(false);
+    let layouts=all_split_layouts(app);
     let browser=app.state::<Mutex<Browser>>();
     let b=browser.lock().map_err(|e|e.to_string())?;
     let mut state=b.snapshot();
     state.split_ids=if ids.len()>1{ids}else{Vec::new()};
     state.split_left=left;
+    state.split_layouts=layouts;
     Ok(state)
 }
 
@@ -1285,12 +1360,14 @@ fn notify(app: &tauri::AppHandle) {
         .map(|split|split.clone()).unwrap_or_default();
     let left=app.state::<SplitThreeLeft>().0.lock()
         .map(|side|*side).unwrap_or(false);
+    let layouts=all_split_layouts(app);
     let state = {
         let storage = app.state::<Mutex<Browser>>();
         let Ok(mut b) = storage.lock() else { return };
         let mut state = b.snapshot();
         state.split_ids=if ids.len()>1{ids}else{Vec::new()};
         state.split_left=left;
+        state.split_layouts=layouts;
         if b.last_notified.as_ref() == Some(&state) { return; }
         b.last_notified = Some(state.clone());
         state
@@ -2291,6 +2368,14 @@ fn prune_splits(app:&tauri::AppHandle){
                 remove_split_pane(&mut split,id,&mut left);
             }
         };
+    }
+    if let Ok(mut archive)=app.state::<SplitArchive>().0.lock(){
+        for layout in archive.iter_mut(){
+            for id in layout.ids.clone().into_iter().filter(|id|!ids.contains(id)){
+                remove_split_pane(&mut layout.ids,id,&mut layout.split_left);
+            }
+        }
+        archive.retain(|layout|layout.ids.len()>1);
     }
     invalidate_layout(app);
 }
@@ -5431,6 +5516,7 @@ fn activated(app: &tauri::AppHandle) -> Result<(), String> {
         display_active(app);
         return Ok(());
     };
+    select_split_layout(app,id);
     let pending_secret={
         let store=app.state::<Mutex<Browser>>();
         store.lock().ok().and_then(|b|b.tabs.iter().find(|t|t.id==id)
@@ -8410,13 +8496,16 @@ async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Re
         "split-status" => {
             let ids=app.state::<SplitState>().0.lock().map_err(|e|e.to_string())?.clone();
             let split_left=app.state::<SplitThreeLeft>().0.lock().map(|s|*s).unwrap_or(false);
-            return Ok(json!({"ids":ids,"splitLeft":split_left}));
+            let active=app.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?.active_id;
+            return Ok(if ids.contains(&active){json!({"ids":ids,"splitLeft":split_left})}else{json!({"ids":[],"splitLeft":false})});
         }
         "split-add" => {
             let id=value.as_u64().or_else(||value.get("id").and_then(Value::as_u64))
                 .ok_or("Expected tab ID")? as u32;
             let nx=value.get("x").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0,1.0);
             let ny=value.get("y").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0,1.0);
+            let layouts=all_split_layouts(&app);
+            let occupied:HashSet<u32>=layouts.iter().flat_map(|layout|layout.ids.iter().copied()).collect();
             let (previous,companion)={
                 let state=app.state::<Mutex<Browser>>();
                 let b=state.lock().map_err(|e|e.to_string())?;
@@ -8426,10 +8515,18 @@ async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Re
                 // When the dragged tab is already active, pair it with another
                 // existing page of the same privacy mode instead of displaying
                 // a nonfunctional single-pane split.
-                let companion=b.tabs.iter().find(|t|t.id!=id&&t.url!=HOME&&t.private==tab.private)
+                let companion=b.tabs.iter().find(|t|t.id!=id&&t.url!=HOME&&t.private==tab.private&&t.secret_id.is_none()&&!occupied.contains(&t.id))
                     .map(|t|t.id);
-                (b.active_id,companion)
+                let previous=b.active().filter(|t|t.url!=HOME&&t.secret_id.is_none()&&t.private==tab.private).map(|t|t.id).unwrap_or(0);
+                (previous,companion)
             };
+            let current=current_split(&app);
+            if occupied.contains(&id)&&!current.ids.contains(&id){return Err("This tab already belongs to another SuperTab".into());}
+            if !current.ids.contains(&previous){
+                if occupied.contains(&id){return Err("Select that SuperTab before adding panes".into());}
+                if (previous==0||previous==id)&&companion.is_none(){return Err("Open a second webpage before creating split view".into());}
+                archive_current_split(&app);
+            }
             {
                 let state=app.state::<SplitState>();
                 let mut split=state.0.lock().map_err(|e|e.to_string())?;
@@ -8476,6 +8573,7 @@ async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Re
         }
         "split-remove" => {
             let id=value.as_u64().ok_or("Expected tab ID")? as u32;
+            remove_archived_pane(&app,id);
             {
                 let state=app.state::<SplitState>();
                 let mut split=state.0.lock().map_err(|e|e.to_string())?;
@@ -8488,8 +8586,9 @@ async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Re
             return Ok(json!({"ok":true}));
         }
         "split-clear" => {
-            app.state::<SplitState>().0.lock().map_err(|e|e.to_string())?.clear();
-            *app.state::<SplitThreeLeft>().0.lock().map_err(|e|e.to_string())?=false;
+            let id=value.as_u64().map(|n|n as u32).unwrap_or(app.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?.active_id);
+            if current_split(&app).ids.contains(&id){set_current_split(&app,empty_split());}
+            else{app.state::<SplitArchive>().0.lock().map_err(|e|e.to_string())?.retain(|layout|!layout.ids.contains(&id));}
             invalidate_layout(&app);
             display_active(&app);
             return Ok(json!({"ok":true}));
@@ -8949,6 +9048,7 @@ async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Re
                 labels
             };
             *app.state::<SplitState>().0.lock().map_err(|e|e.to_string())?=Vec::new();
+            app.state::<SplitArchive>().0.lock().map_err(|e|e.to_string())?.clear();
             prune_splits(&app);
             for label in labels.iter(){
                 if let Some(view)=app.get_webview(label){let _=view.close();}
@@ -8987,6 +9087,7 @@ async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Re
             };
             if name=="unload-tab" {
                 forget_private_login_copy(&app,id);
+                remove_archived_pane(&app,id);
                 {
                     let state=app.state::<SplitState>();
                     let mut split=state.0.lock().map_err(|e|e.to_string())?;
@@ -9202,6 +9303,7 @@ fn main() {
         .manage(ZoomState(Mutex::new(1.0)))
         .manage(VolumeState::default())
         .manage(SplitState::default())
+        .manage(SplitArchive::default())
         .manage(SplitThreeLeft(Mutex::new(false)))
         .manage(SplitRatios(Mutex::new((0.5,0.5))))
         .manage(UndoHistory(Mutex::new(VecDeque::new())))

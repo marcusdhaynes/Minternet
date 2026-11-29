@@ -118,8 +118,12 @@
     if(!group)return false;
     return updateGroup(id,{collapsed:!group.collapsed,visible:true});
   }
+  function splitLayouts(data){
+    return Array.isArray(data.splitLayouts)?data.splitLayouts:[{ids:data.splitIds,splitLeft:data.splitLeft}];
+  }
   function supertabMembers(tabId){
-    const ids=window.MinternetSuperTab?.ordered(latest.splitIds,latest.splitLeft)||[];
+    const layout=splitLayouts(latest).find(l=>l.ids?.includes(tabId));
+    const ids=window.MinternetSuperTab?.ordered(layout?.ids,layout?.splitLeft)||[];
     const live=ids.filter(id=>latest.tabs.some(tab=>tab.id===id));
     // A supertab is one movable/groupable item, not separate split panes.
     return live.length>1&&live.includes(tabId)?live:[tabId];
@@ -371,17 +375,20 @@
       state.restoredOrder=null;
     }
     eligibleFallback();
-    const splitIds=window.MinternetSuperTab?.ordered(data.splitIds,data.splitLeft)||[];
-    const splitSet=new Set(splitIds);
-    const splitTabs=splitIds.map(id=>data.tabs.find(tab=>tab.id===id)).filter(Boolean);
-    if(splitTabs.length<2)splitSet.clear();
-    // Only a supertab whose panes all share one group is shown inside it.
-    // Do not display copies of split panes elsewhere in the tab strip.
-    const firstGroup=splitTabs.length>1?model.findTab(state,splitTabs[0].id):null;
-    const splitGroup=firstGroup&&splitTabs.every(tab=>
-      model.findTab(state,tab.id)?.id===firstGroup.id)?firstGroup:null;
+    const tabById=new Map(data.tabs.map(tab=>[tab.id,tab]));
+    const splitsByTab=new Map();
+    for(const layout of splitLayouts(data)){
+      const ids=window.MinternetSuperTab?.ordered(layout.ids,layout.splitLeft)||[];
+      const splitTabs=ids.map(id=>tabById.get(id)).filter(Boolean);
+      if(splitTabs.length<2||splitTabs.some(tab=>splitsByTab.has(tab.id)))continue;
+      const firstGroup=model.findTab(state,splitTabs[0].id);
+      const group=firstGroup&&splitTabs.every(tab=>model.findTab(state,tab.id)?.id===firstGroup.id)?firstGroup:null;
+      const entry={tabs:splitTabs,group,node:null};
+      for(const tab of splitTabs)splitsByTab.set(tab.id,entry);
+    }
+    const splitSet=new Set(splitsByTab.keys());
     const signature=JSON.stringify([
-      data.activeId,data.splitIds||[],Boolean(data.splitLeft),
+      data.activeId,splitLayouts(data),
       data.tabs.map(t=>[t.id,t.title,t.url,t.private,t.pinned,t.loading,t.suspended,t.audioPlaying,t.audioMuted,t.secretTab,t.secretPending,t.syncId,
         t.secretTab?window.minternetSecretTabNames?.get(t.id):'']),
       state.order,
@@ -393,18 +400,19 @@
     // Save the current slot order so group membership survives native restarts.
     try {const stored=JSON.parse(model.serialize(state));Object.assign(stored,savedTabSlots(data.tabs));const updated=JSON.stringify(stored);if(updated!==lastStoredGroupJson){localStorage.setItem(KEY,updated);lastStoredGroupJson=updated;}}catch{}
     const items=[];
-    let superNode=null;
-    const takeSuper=()=>{
-      if(!superNode){
-        superNode=window.MinternetSuperTab.build(splitTabs,data.activeId,
+    const takeSuper=entry=>{
+      const splitTabs=entry.tabs;
+      if(!entry.node){
+        const superNode=window.MinternetSuperTab.build(splitTabs,data.activeId,
           window.minternetRenderSplitIcon,
           id=>window.minternet?.command('activate',id),
           (id,point)=>window.minternetMenus?.tab(id,point));
         attachTabMenu(superNode,splitTabs[0].id);
+        entry.node=superNode;
       }
-      superNode.classList.remove('group-member');
-      superNode.style.removeProperty('--group-accent');
-      return superNode;
+      entry.node.classList.remove('group-member');
+      entry.node.style.removeProperty('--group-accent');
+      return entry.node;
     };
     // Chrome/Firefox-style pinned tabs precede groups and show no close X.
     for(const tab of model.sortedTabs(state,data.tabs).filter(t=>t.pinned&&!splitSet.has(t.id))){
@@ -414,22 +422,21 @@
     for(const g of state.groups){
       if(!g.visible)continue;
       const allMembers=model.tabsIn(state,g.id,data.tabs).filter(t=>!t.pinned);
-      const members=allMembers.filter(t=>!splitSet.has(t.id));
-      const containsSuper=splitGroup?.id===g.id;
-      // A split supertab counts as one visible group item, regardless of its
-      // two, three or four underlying panes.
-      const visualMembers=containsSuper?[...members,splitTabs[0]]:members;
+      const visualMembers=allMembers.filter(tab=>{
+        const entry=splitsByTab.get(tab.id);
+        return !entry||(entry.group?.id===g.id&&entry.tabs[0].id===tab.id);
+      });
       items.push(takeChip(g,visualMembers));
       if(!g.collapsed){
-        let placedSuper=false;
+        const placed=new Set();
         for(const tab of allMembers){
-          if(splitSet.has(tab.id)){
-            if(containsSuper&&!placedSuper){
-              const node=takeSuper();
+          const entry=splitsByTab.get(tab.id);
+          if(entry){
+            if(entry.group?.id===g.id&&!placed.has(entry)){
+              const node=takeSuper(entry);
               node.classList.add('group-member');
               node.style.setProperty('--group-accent',groupColor(g));
-              items.push(node);
-              placedSuper=true;
+              items.push(node);placed.add(entry);
             }
             continue;
           }
@@ -438,17 +445,14 @@
           item.style.setProperty('--group-accent',groupColor(g));
           items.push(item);
         }
-        // Decorative end-cap follows the full group, including a supertab.
         if(visualMembers.length)items.push(takeEndCap(g));
       }
     }
-    let placedUngroupedSuper=false;
+    const placedUngrouped=new Set();
     for(const tab of model.sortedTabs(state,data.tabs)){
-      if(splitSet.has(tab.id)){
-        if(!splitGroup&&!placedUngroupedSuper){
-          items.push(takeSuper());
-          placedUngroupedSuper=true;
-        }
+      const entry=splitsByTab.get(tab.id);
+      if(entry){
+        if(!entry.group&&!placedUngrouped.has(entry)){items.push(takeSuper(entry));placedUngrouped.add(entry);}
         continue;
       }
       if(tab.pinned||model.findTab(state,tab.id))continue;

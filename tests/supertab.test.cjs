@@ -71,14 +71,14 @@ test('native snapshots, groups and tab menus treat panes as exactly one supertab
  assert.match(native,/state\.split_ids=if ids\.len\(\)>1/);
  assert.match(group,/MinternetSuperTab\.build\(splitTabs/);
  assert.match(group,/!splitSet\.has\(t\.id\)/);
- assert.match(group,/const members=allMembers\.filter\(t=>!splitSet\.has\(t\.id\)\)/);
+ assert.match(group,/const visualMembers=allMembers\.filter\(tab=>/);
  assert.match(group,/attachTabMenu\(superNode,splitTabs\[0\]\.id\)/);
- assert.match(group,/const containsSuper=splitGroup\?\.id===g\.id/);
+ assert.match(group,/entry\.group\?\.id===g\.id/);
  assert.match(group,/node\.classList\.add\('group-member'\)/);
  assert.match(group,/supertabMembers\(finished\.id\)\.length===1/);
  assert.match(group,/model\.moveBlockRelative\(state,ids,last\.id,true\)/);
  assert.match(group,/model\.assignMany\(state,ids,groupId\)/);
- assert.match(group,/splitSet\.has\(tab\.id\)/);
+ assert.match(group,/splitsByTab\.get\(tab\.id\)/);
  assert.match(menu,/#tabs \.split-super-pane\[data-tab-id\]/);
  assert.match(html,/src="\.\/supertab\.js"/);
  for(const id of ['supertabIconGap','supertabSidePadding']){
@@ -101,8 +101,8 @@ test('super tabs drag from the full surface and render as one item inside groups
  assert.match(group,/attachTabMenu\(superNode,splitTabs\[0\]\.id\)/);
  assert.match(css,/\.tabs \.tab\.split-supertab,\.tabs \.split-supertab \.split-super-pane\{/);
  assert.match(css,/cursor:grab;user-select:none/);
- assert.match(group,/const visualMembers=containsSuper\?\[\.\.\.members,splitTabs\[0\]\]:members/);
- assert.match(group,/const node=takeSuper\(\)/);
+ assert.match(group,/entry\.tabs\[0\]\.id===tab\.id/);
+ assert.match(group,/const node=takeSuper\(entry\)/);
 });
 
 test('split pane badge is flush, compact, and supports captured drag back to the tab strip',()=>{
@@ -166,4 +166,17 @@ test('dragging highlights only the current target and keeps native split handles
  assert.match(native,/native_surface::raise_split_control\(&view\)/);
  assert.match(surface,/SWP_NOACTIVATE\|SWP_NOMOVE\|SWP_NOSIZE/);
  assert.match(read('ui/split-badge.css'),/\.split-badge\.drop-target/);
+});
+
+test('independent SuperTabs use archive, per-layout ratios, and all-layout rendering',()=>{
+ const native=read('native/desktop/src-tauri/src/main.rs');
+ const group=read('ui/tab-group-ui.js');
+ assert.match(native,/struct SplitArchive\(Mutex<Vec<SavedSplit>>\)/);
+ assert.match(native,/select_split_layout\(app,id\)/);
+ assert.match(native,/archive_current_split\(&app\)/);
+ assert.match(native,/archivedSplits/);
+ assert.match(native,/state\.split_layouts=layouts/);
+ assert.match(group,/for\(const layout of splitLayouts\(data\)\)/);
+ assert.match(group,/const placedUngrouped=new Set\(\)/);
+ new (require('node:vm').Script)(group);
 });
