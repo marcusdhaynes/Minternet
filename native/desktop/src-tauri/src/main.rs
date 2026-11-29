@@ -3870,8 +3870,18 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                 return NewWindowResponse::Deny;
             }
             if url.as_str()=="https://minternet-find.invalid/__open" {
-                if let Some(chrome)=for_popup.get_webview("chrome"){let _=chrome.set_focus();}
-                let _=for_popup.emit_to("chrome","minternet:find-open",json!({}));
+                // WebView2 NewWindowRequested is a COM callback. Re-entering
+                // its controller synchronously to move focus can hang or
+                // terminate the host. Leave the callback before changing focus.
+                let handle=for_popup.clone();
+                std::thread::spawn(move||{
+                    std::thread::sleep(Duration::from_millis(16));
+                    let task=handle.clone();
+                    let _=handle.run_on_main_thread(move||{
+                        if let Some(chrome)=task.get_webview("chrome"){let _=chrome.set_focus();}
+                        let _=task.emit_to("chrome","minternet:find-open",json!({}));
+                    });
+                });
                 return NewWindowResponse::Deny;
             }
             if url.as_str()=="https://minternet-surface.invalid/__repair" {
@@ -9335,6 +9345,8 @@ fn main() {
                     arg.starts_with("--minternet-")&&(arg.ends_with("-smoke")||arg.ends_with("-reopen")));
             if real_launch {install_panic_diagnostics(app.handle());}
             let previous_crash=real_launch&&start_crash_guard(app.handle());
+            let recovery_launch=real_launch&&(previous_crash||
+                std::env::args().any(|arg|arg=="--minternet-recovery"));
             // Uninstall migration: discard retired Privacy Shield settings only.
             // Other profile data (cookies, logins, extensions, history) is untouched.
             if let Ok(folder)=app.path().app_data_dir(){
@@ -9370,6 +9382,15 @@ fn main() {
                 b.add(false)?;
             } else {
                 restore_session(app.handle());
+            }
+            // A crash recovery launch keeps every restored tab and split layout,
+            // but does not recreate the renderer that might have crashed.
+            // A user can click any saved tab to resume it normally.
+            if recovery_launch {
+                if let Ok(mut browser)=app.state::<Mutex<Browser>>().lock(){
+                    browser.active_id=0;
+                    browser.last_notified=None;
+                }
             }
             // Restore and select the actual last active tab BEFORE the first
             // Windows window is visible. Cover it with trusted native chrome
@@ -9515,9 +9536,9 @@ fn main() {
                                     });
                                 });
                             }
-                            if previous_crash {
+                            if recovery_launch {
                                 let _=view.eval(r#"setTimeout(() =>
-                                    window.minternetToast?.('Restoring your last active tab after an interrupted session.'),400)"#);
+                                    window.minternetToast?.('Recovery mode: all saved tabs are retained. Select a tab to resume.'),400)"#);
                             }
                             if tor_browser_smoke {
                                 // Use the real chrome->native IPC route to create
@@ -9924,8 +9945,21 @@ fn main() {
                 navigate_tab(app.handle(),id,Some(address),true)
                     .map_err(std::io::Error::other)?;
             }else{
-                // Restored pinned URLs need their real WebView2 on launch.
-                activated(app.handle()).map_err(std::io::Error::other)?;
+                // A failed saved-page activation is not a reason to abort
+                // the entire application or discard the persisted session.
+                if activated(app.handle()).is_err(){
+                    #[cfg(windows)]
+                    {
+                        if let Ok(mut gate)=app.state::<StartupPresentation>().0.lock(){*gate=None;}
+                    }
+                    if let Ok(mut browser)=app.state::<Mutex<Browser>>().lock(){browser.active_id=0;}
+                    if let Ok(mut cache)=app.state::<Mutex<LayoutCache>>().lock(){cache.overlay_open=false;cache.size_and_home=None;}
+                    if let Some(chrome)=app.get_webview("chrome"){
+                        let _=chrome.eval("window.minternetStartupCurtain?.finish?.();document.documentElement.classList.remove('minternet-startup-armed');document.getElementById('startupCurtain')?.setAttribute('hidden','');");
+                    }
+                    let _=window.show();
+                    display_active(app.handle());
+                }
             }
             #[cfg(windows)]
             if startup_gate{schedule_startup_tab_recovery(app.handle());}

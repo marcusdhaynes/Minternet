@@ -46,21 +46,23 @@ test('No WebView2 controller destruction or password JS injection occurs directl
   assert.equal((load.match(/fill_saved_credential\(/g)||[]).length,1);
 });
 
-test('Crash recovery restores the saved active tab behind the protected startup curtain',()=>{
+test('Crash recovery retains saved tabs but avoids reopening the failed renderer automatically',()=>{
   const main=read('native/desktop/src-tauri/src/main.rs');
   assert.match(main,/fn start_crash_guard\(/);
   assert.match(main,/fn clear_crash_guard\(/);
   assert.match(main,/install_panic_diagnostics\(app\.handle\(\)\)/);
-  assert.match(main,/if previous_crash \{/);
+  assert.match(main,/let recovery_launch=real_launch&&\(previous_crash\|\|/);
   const startup=main.slice(main.indexOf('restore_session(app.handle());'),
     main.indexOf('let builder = WindowBuilder::new(app, "main")'));
-  assert.doesNotMatch(startup,/active_id\s*=\s*0/);
+  assert.match(startup,/if recovery_launch \{[\s\S]*?browser\.active_id=0/);
+  assert.doesNotMatch(startup,/browser\.tabs\.clear\(|SplitArchive.*\.clear\(/);
+  assert.match(main,/--minternet-recovery/);
   assert.match(startup,/let initial_site=if real_launch/);
   assert.match(startup,/cache\.overlay_open=true/);
   assert.match(main,/\.visible\(!startup_gate\)/);
   assert.match(main,/finish_restored_chrome/);
   assert.match(main,/clear_crash_guard\(&handle\)/);
-  assert.match(main,/Restoring your last active tab after an interrupted session/);
+  assert.match(main,/Recovery mode: all saved tabs are retained/);
   assert.doesNotMatch(main,/Previous session ended unexpectedly/);
   const lifecycle=read('native/desktop/src-tauri/src/session_lifecycle.rs');
   assert.match(lifecycle,/minternet-running\.v2\./);
@@ -90,4 +92,14 @@ test('Browser defaults to low-churn idle cleanup, bounded session polling and as
   assert.doesNotMatch(chrome,/img\.decoding='sync'/);
   const groups=read('ui/tab-group-ui.js');
   assert.match(groups,/updated!==lastStoredGroupJson/);
+});
+
+test('Find focus is deferred until after the native new-window callback',()=>{
+ const main=read('native/desktop/src-tauri/src/main.rs');
+ const start=main.indexOf('if url.as_str()=="https://minternet-find.invalid/__open"');
+ const block=main.slice(start,main.indexOf('if url.as_str()=="https://minternet-surface.invalid/__repair"',start));
+ assert.match(block,/std::thread::spawn/);
+ assert.match(block,/run_on_main_thread/);
+ assert.match(block,/chrome\.set_focus\(\)/);
+ assert.ok(block.indexOf('run_on_main_thread')<block.indexOf('chrome.set_focus()'));
 });
