@@ -85,7 +85,8 @@ fn snapshot(app:&AppHandle)->Value{
 fn set_status(app:&AppHandle,status:&str,hosting:bool,viewer:&str){
     {
         let state=app.state::<ScreenAccessState>();
-        if let Ok(mut inner)=state.0.lock(){
+        let locked=state.0.lock();
+        if let Ok(mut inner)=locked{
             inner.status=status.to_string();
             inner.hosting=hosting;
             inner.viewer=viewer.to_string();
