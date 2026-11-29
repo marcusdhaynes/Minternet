@@ -12,13 +12,17 @@ function chunk(start,end){
  const a=main.indexOf(start),b=main.indexOf(end,a+start.length);
  assert.ok(a>=0&&b>a,'section missing: '+start);return main.slice(a,b);
 }
-test('reopens last active tab on normal and interrupted launches, not an empty dashboard',()=>{
+test('normal launches restore last active tab; recovery launches retain tabs without automatically reopening a crashing renderer',()=>{
  const startup=chunk('restore_session(app.handle());','let builder = WindowBuilder::new(app, "main")');
- assert.doesNotMatch(startup,/active_id\s*=\s*0/);
+ const recovery=startup.match(/if recovery_launch \{\s*if let Ok\(mut browser\)=[^\n]+\{\s*browser\.active_id=0;\s*browser\.last_notified=None;\s*\}\s*\}/);
+ assert.ok(recovery,'recovery-only deselection must be explicitly guarded');
+ assert.doesNotMatch(startup.replace(recovery[0],''),/active_id\s*=\s*0/);
+ assert.doesNotMatch(startup,/browser\.tabs\.clear\(|archive\.clear\(/);
  const launch=chunk('if let Some((address,_private))=new_window_target','window.on_window_event(move |event|');
  assert.match(launch,/activated\(app\.handle\(\)\)/);
- assert.match(main,/Restoring your last active tab after an interrupted session/);
- assert.doesNotMatch(main,/Select a tab to reopen it/);
+ assert.match(launch,/if activated\(app\.handle\(\)\)\.is_err\(\)/);
+ assert.match(main,/let recovery_launch=real_launch&&\(previous_crash\|\|/);
+ assert.match(main,/Recovery mode: all saved tabs are retained/);
 });
 test('saved active index maps to the actual surviving tab, not the filtered array position',()=>{
  const saved=chunk('fn save_session(', 'fn snapshot(app:');
