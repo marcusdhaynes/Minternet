@@ -1513,6 +1513,7 @@ html.minternet-overlay-active .group-editor-backdrop {
 }
 .bookmark-bar .bookmark-item[data-bookmark-kind="folder"] .bookmark-emoji{
   outline:1px solid rgba(205,169,90,.55)!important;outline-offset:-1px;
+  background-color:rgba(205,169,90,.20)!important;
   border-radius:4px!important;
   font-size:14.3px; /* Folder glyph remains 10% larger than its original 13px. */
 }
