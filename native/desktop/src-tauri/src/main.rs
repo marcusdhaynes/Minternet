@@ -3034,8 +3034,7 @@ fn schedule_startup_bounds_reconciliation(app:&tauri::AppHandle){
                     let candidates = {
                         let state = task.state::<Mutex<Browser>>();
                         state.lock().ok().map(|browser|browser.tabs.iter()
-                            .filter(|tab|foreground.contains(&tab.id)&&!tab.loading
-                                &&is_real_page_url(&tab.url)&&tab.view.is_some())
+                            .filter(|tab|foreground.contains(&tab.id) && !tab.loading && is_real_page_url(&tab.url)&&tab.view.is_some())
                             .map(|tab|(tab.id,tab.url.clone())).collect::<Vec<_>>())
                             .unwrap_or_default()
                     };
@@ -6157,7 +6156,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 value.as_u64().map(|n|n as u32).unwrap_or(browser.active_id)
             }else{browser.active_id}
         };
-        if id!=0{
+        if id!=0 && !(name=="reload" && visible_split(&app).len()>1){
             // Recover a missing listener before any page or history operation.
             // A failed repair returns an error; no navigation can bypass Tor.
             let _=restore_tor_proxy(&app,id,false).await?;
@@ -9164,7 +9163,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                     let result=(||->Result<(),String>{
                         // Never route a Tor pane through ordinary networking.
                         #[cfg(any(windows,target_os="linux"))]
-                        if tor{tor_transport::proxy_url(id)?;}
+                        if tor{tor_transport::proxy_url(id)?;if !tor_transport::network_ready(){return Err("Tor connection is not ready".into());}}
                         #[cfg(not(any(windows,target_os="linux")))]
                         if tor{return Err("Tor is unavailable on this platform".into());}
                         if let Some(view)=label.as_deref().and_then(|label|app.get_webview(label)){
