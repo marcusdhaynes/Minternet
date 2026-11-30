@@ -80,6 +80,17 @@ fn local_authorized(app:&AppHandle,generation:u64)->bool{
     let ok=state.0.lock().map(|s|s.enabled&&s.generation==generation&&!s.account_id.is_empty()).unwrap_or(false);
     ok
 }
+// The order supplied by signaling must not let malformed or revoked requests
+// prevent another already-authorized friend from connecting.
+fn pending_requests(rows:&Value)->impl Iterator<Item=(&str,&str,&str)> {
+    rows.as_array().into_iter().flatten().filter_map(|r|{
+        if r.get("incoming").and_then(Value::as_bool)!=Some(true)||r.get("has_offer").and_then(Value::as_bool)!=Some(false){return None;}
+        let id=r.get("id").and_then(Value::as_str).filter(|s|!s.is_empty())?;
+        let contact=r.get("contact_id").and_then(Value::as_str).filter(|s|!s.is_empty())?;
+        let name=r.get("requester_name").and_then(Value::as_str).unwrap_or("A friend");
+        Some((id,contact,name))
+    })
+}
 fn has_grant(rows:&Value,contact:&str)->bool{
     rows.as_array().map(|rows|rows.iter().any(|r|r.get("id").and_then(Value::as_str)==Some(contact)&&r.get("state").and_then(Value::as_str)==Some("accepted")&&r.get("screen_access").and_then(Value::as_bool)==Some(true))).unwrap_or(false)
 }
@@ -305,17 +316,18 @@ fn poll_loop(app:AppHandle){
         let Ok(rows)=rpc(&token,"confluence_browser_request_list",json!({})) else{update_ready(&app,generation,false,"Host offline: signaling unavailable.");continue};
         if !local_authorized(&app,generation){continue;}
         update_ready(&app,generation,true,"Online · approved friends can connect.");
-        let Some(rows)=rows.as_array() else{continue};
-        let Some(request)=rows.iter().find(|r|
-            r.get("incoming").and_then(Value::as_bool)==Some(true)&&
-            r.get("has_offer").and_then(Value::as_bool)==Some(false)) else{continue};
-        let Some(id)=request.get("id").and_then(Value::as_str).map(str::to_string) else{continue};
-        let Some(contact)=request.get("contact_id").and_then(Value::as_str).map(str::to_string) else{continue};
-        if authorized_request(&app,generation,&id,&contact).is_err(){continue;}
-        let name=request.get("requester_name").and_then(Value::as_str)
-            .unwrap_or("A friend").to_string();
-        tauri::async_runtime::block_on(
-            session::run(app.clone(),id,name,contact,generation));
+        // Check standing grants once per queue scan, then revalidate the actual
+        // selected request before starting capture. No request grants access.
+        let Ok(contacts)=rpc(&token,"confluence_contacts_v3",json!({})) else{
+            update_ready(&app,generation,false,"Host offline: privileges could not be verified.");continue;
+        };
+        if !local_authorized(&app,generation){continue;}
+        for (id,contact,name) in pending_requests(&rows){
+            if !local_authorized(&app,generation){break;}
+            if !has_grant(&contacts,contact)||authorized_request(&app,generation,id,contact).is_err(){continue;}
+            tauri::async_runtime::block_on(session::run(app.clone(),id.to_owned(),name.to_owned(),contact.to_owned(),generation));
+            break;
+        }
     }
 }
 
@@ -592,10 +604,15 @@ mod session{
         }else{None};
         let ended=Arc::new(AtomicBool::new(false));
         let ended_cb=Arc::clone(&ended);
+        let disconnect_since=Arc::new(Mutex::new(None::<std::time::Instant>));
+        let disconnect_cb=Arc::clone(&disconnect_since);
         peer.on_peer_connection_state_change(Box::new(move|s|{
-            if matches!(s,RTCPeerConnectionState::Failed|
-                RTCPeerConnectionState::Closed|RTCPeerConnectionState::Disconnected){
+            if matches!(s,RTCPeerConnectionState::Failed|RTCPeerConnectionState::Closed){
                 ended_cb.store(true,Ordering::Relaxed);
+            }
+            if let Ok(mut since)=disconnect_cb.lock(){
+                if s==RTCPeerConnectionState::Disconnected{if since.is_none(){*since=Some(std::time::Instant::now());}}
+                else if s==RTCPeerConnectionState::Connected{*since=None;}
             }
             Box::pin(async{})
         }));
@@ -685,6 +702,13 @@ mod session{
                     // Independent interval cannot be starved by continuous video frames.
                     let app2=app.clone();let rid=request_id.to_string();let cid=contact.to_string();
                     if !matches!(tokio::task::spawn_blocking(move||authorized_request(&app2,generation,&rid,&cid)).await,Ok(Ok(_))){break;}
+                    // A brief network interruption is not a deliberate host stop.
+                    // Keep the existing peer alive for a bounded grace period,
+                    // while continuing to verify permissions on every tick.
+                    let outage=disconnect_since.lock().map(|s|s.map(|t|t.elapsed())).unwrap_or(Some(std::time::Duration::from_secs(8)));
+                    if outage.map(|d|d>=std::time::Duration::from_secs(8)).unwrap_or(false){break;}
+                    if outage.is_some(){session_status(app,generation,"Network interrupted · waiting for recovery.",true,viewer);}
+                    else{session_status(app,generation,&format!("{viewer} is viewing this screen."),true,viewer);}
                 },
             }
         }
@@ -700,5 +724,10 @@ mod permission_tests {
  use super::*;
  #[test] fn saved_consent_is_account_bound_and_explicit(){assert!(!stored_consent(&json!({"enabled":true,"consentVersion":2})));assert!(!stored_consent(&json!({"enabled":true,"consentVersion":3})));assert!(!stored_consent(&json!({"enabled":false,"consentVersion":3,"accountId":"a"})));assert!(stored_consent(&json!({"enabled":true,"consentVersion":3,"accountId":"a"})));}
  #[test] fn authentication_requires_real_account(){assert!(token_account(&json!({"user":{"id":"a"}})).is_ok());assert!(token_account(&json!({"user":{"id":"a","is_anonymous":true}})).is_err());assert!(token_account(&json!({})).is_err());}
+ #[test] fn pending_requests_skip_invalid_outgoing_and_already_offered(){
+  let rows=json!([{"incoming":true,"has_offer":false,"id":"bad"},{"incoming":false,"has_offer":false,"id":"out","contact_id":"x"},{"incoming":true,"has_offer":true,"id":"offered","contact_id":"x"},{"incoming":true,"has_offer":false,"id":"revoked","contact_id":"r"},{"incoming":true,"has_offer":false,"id":"valid","contact_id":"v","requester_name":"Friend"}]);
+  let contacts=json!([{"id":"r","state":"accepted","screen_access":false},{"id":"v","state":"accepted","screen_access":true}]);
+  assert_eq!(pending_requests(&rows).filter(|(_,contact,_)|has_grant(&contacts,contact)).collect::<Vec<_>>(),vec![("valid","v","Friend")]);
+ }
  #[test] fn only_exact_accepted_screen_grant(){let rows=json!([{"id":"a","state":"accepted","screen_access":true},{"id":"b","state":"accepted","screen_access":false},{"id":"c","state":"pending","screen_access":true}]);assert!(has_grant(&rows,"a"));assert!(!has_grant(&rows,"b"));assert!(!has_grant(&rows,"c"));assert!(!has_grant(&rows,"d"));}
 }
