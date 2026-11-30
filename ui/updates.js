@@ -349,11 +349,14 @@
     message.setAttribute('role','status');message.setAttribute('aria-live','polite');
     const kind=installState?.kind||lastStatus?.kind;
     const short=checking?'Checking releases…':info?(info.cached?'Last verified update available':'Update available'):
-      kind==='pending'?(pipeline.kind==='failed'?'Latest build failed':'New build pending'):
+      kind==='pending'?'':
       kind==='verified'?'Latest published release installed':kind==='unpublished'?'No verified Windows release':
       kind==='verification-unknown'?'Release/build status unverified':kind==='offline'?'Connection unavailable':status||'Checking status…';
     message.textContent=installState?.message||short;message.title=installState?.message||status||'';
     message.dataset.state=installState?.kind==='error'||kind==='offline'?'error':checking||installBusy?'checking':info?'available':kind==='verified'?'current':'pending';
+    // The progress strip already communicates pending/building/failed states.
+    // Keep the live region for native installation events, without taking space.
+    message.style.display=message.textContent?'':'none';
     el.append(message);
     const controls=document.createElement('div');controls.className='updates-actions';
     const check=document.createElement('button');check.type='button';check.className='updates-check-button';
@@ -632,7 +635,7 @@
       const section=$('updatesSection');
       if(section){
         const status=section.querySelector('[role="status"]');
-        if(status){status.textContent=installState.message;status.title=installState.message;status.dataset.state=installBusy?'checking':'error';}
+        if(status){status.textContent=installState.message;status.title=installState.message;status.style.display='';status.dataset.state=installBusy?'checking':'error';}
         const button=section.querySelector('.updates-install-button');
         if(button){button.disabled=installBusy;button.textContent=installBusy?'Installing…':'Retry Install';}
         const check=section.querySelector('.updates-check-button');if(check)check.disabled=installBusy;
