@@ -155,7 +155,7 @@ fn system_curl(url:&str,limit:u64)->Result<Command,String>{
     Ok(command)
 }
 fn remote_bytes(url:&str,limit:u64)->Result<Vec<u8>,String>{
-    let primary=(||{
+    let primary:Result<Vec<u8>,String>=(||{
         let mut data=Vec::new();
         remote(url)?.into_reader().take(limit+1).read_to_end(&mut data)
             .map_err(|e|format!("GitHub response interrupted: {e}"))?;
@@ -184,7 +184,7 @@ fn remote_json(url:&str)->Result<Value,String>{
 }
 #[cfg(windows)]
 fn download_exe(app:&AppHandle,url:&str,path:&Path)->Result<u64,String>{
-    let primary=(||{
+    let primary:Result<u64,String>=(||{
         let mut response=remote(url)?.into_reader().take(MAX_EXE+1);
         let mut output=fs::File::create(path).map_err(|e|e.to_string())?;
         let bytes=std::io::copy(&mut response,&mut output).map_err(|e|format!("Download interrupted: {e}"))?;
