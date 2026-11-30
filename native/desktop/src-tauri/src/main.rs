@@ -6055,7 +6055,7 @@ async fn prepare_new_tor_tab(app:&tauri::AppHandle,id:u32)->Result<(),String>{
 fn browser_snapshot(app: tauri::AppHandle) -> Result<Snapshot,String> { snapshot(&app) }
 
 #[tauri::command]
-async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Result<Value, String> {
+async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: String, value: Value) -> Result<Value, String> {
     // Tor is deliberately opt-in. Never create a Tor WebView while bootstrapping,
     // and never replace a failed Tor connection with a direct network route.
     if name=="tor-browser-smoke-failure" {
@@ -6259,6 +6259,7 @@ async fn browser_action(app: tauri::AppHandle, name: String, value: Value) -> Re
         return Err("Marmaladeum media libraries are managed by the standalone browser extension.".into());
     }
     if matches!(name.as_str(),"screen-access-get"|"screen-access-sign-in"|"screen-access-sign-out"|"screen-access-set-enabled"){
+        if webview.label()!="chrome"{return Err("Screen access is controlled only by trusted local browser chrome.".into());}
         return screen_access::action(&app,&name,&value);
     }
     if matches!(name.as_str(),"site-media-get"|"site-media-set"|"site-media-revoke"){

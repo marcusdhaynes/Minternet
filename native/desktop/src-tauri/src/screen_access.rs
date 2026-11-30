@@ -10,7 +10,7 @@
 //! streams until the viewer disconnects or the request is cancelled.
 //!
 //! The host user never clicks anything per session: the one-time sign-in
-//! plus the friend's standing Confluence permissions are the consent.
+//! plus explicit local persistent-host opt-in and the friend's standing Confluence privileges are the consent.
 //! No website can invoke this module; it is controlled only from the
 //! trusted browser chrome (Settings -> Confluence screen access). The
 //! Supabase refresh token is stored in Windows Credential Manager via
@@ -26,6 +26,7 @@ const SECRET_KIND:&str="screenaccess";
 #[derive(Default)]
 struct Inner {
     enabled:bool,
+    generation:u64,
     email:String,
     status:String,
     hosting:bool,
@@ -51,7 +52,7 @@ fn load_config(app:&AppHandle){
     let state=app.state::<ScreenAccessState>();
     let locked=state.0.lock();
     if let Ok(mut inner)=locked{
-        inner.enabled=value.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        inner.enabled=value.get("consentVersion").and_then(Value::as_u64)==Some(2)&&value.get("enabled").and_then(Value::as_bool)==Some(true);
         inner.email=value.get("email").and_then(Value::as_str).unwrap_or("").to_string();
         if inner.status.is_empty(){inner.status="Ready".into();}
     }
@@ -64,8 +65,25 @@ fn save_config(app:&AppHandle)->Result<(),String>{
     };
     let path=config_path(app)?;
     if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
-    std::fs::write(path,serde_json::to_vec(&json!({"enabled":enabled,"email":email}))
+    std::fs::write(path,serde_json::to_vec(&json!({"enabled":enabled,"email":email,"consentVersion":2}))
         .map_err(|e|e.to_string())?).map_err(|e|e.to_string())
+}
+fn local_authorized(app:&AppHandle,generation:u64)->bool{
+    let state=app.state::<ScreenAccessState>();
+    let ok=state.0.lock().map(|s|s.enabled&&s.generation==generation&&!s.email.is_empty()).unwrap_or(false);
+    ok
+}
+fn has_grant(rows:&Value,contact:&str)->bool{
+    rows.as_array().map(|rows|rows.iter().any(|r|r.get("id").and_then(Value::as_str)==Some(contact)&&r.get("state").and_then(Value::as_str)==Some("accepted")&&r.get("screen_access").and_then(Value::as_bool)==Some(true))).unwrap_or(false)
+}
+fn authorized_request(app:&AppHandle,generation:u64,id:&str,contact:&str)->Result<Value,String>{
+    if !local_authorized(app,generation){return Err("Local hosting is disabled".into());}
+    let token=access_token(app)?;
+    let contacts=rpc(&token,"confluence_contacts_v3",json!({}))?;
+    if !has_grant(&contacts,contact){return Err("Access privilege revoked".into());}
+    let rows=rpc(&token,"confluence_screen_request_read",json!({"p_id":id}))?;
+    if !local_authorized(app,generation){return Err("Local hosting is disabled".into());}
+    rows.as_array().and_then(|a|a.first().cloned()).ok_or("Connection ended or authorization expired".into())
 }
 fn signed_in()->bool{
     matches!(super::device_secrets::read(SECRET_KIND),Ok(Some(_)))
@@ -97,7 +115,7 @@ fn set_status(app:&AppHandle,status:&str,hosting:bool,viewer:&str){
 
 fn auth_token_request(grant:&str,body:Value)->Result<Value,String>{
     let url=format!("{SUPABASE_URL}/auth/v1/token?grant_type={grant}");
-    let response=ureq::post(&url)
+    let response=ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build().post(&url)
         .set("apikey",ANON_KEY)
         .set("Content-Type","application/json")
         .send_json(body)
@@ -140,7 +158,7 @@ fn access_token(app:&AppHandle)->Result<String,String>{
 }
 fn rpc(access:&str,name:&str,args:Value)->Result<Value,String>{
     let url=format!("{SUPABASE_URL}/rest/v1/rpc/{name}");
-    let response=ureq::post(&url)
+    let response=ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build().post(&url)
         .set("apikey",ANON_KEY)
         .set("Authorization",&format!("Bearer {access}"))
         .set("Content-Type","application/json")
@@ -170,11 +188,12 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
             {
                 let state=app.state::<ScreenAccessState>();
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
-                inner.enabled=true;
+                inner.enabled=false;
+                inner.generation=inner.generation.wrapping_add(1);
                 inner.email=email;
             }
             save_config(app)?;
-            set_status(app,"Signed in. Watching for screen requests.",false,"");
+            set_status(app,"Signed in. Enable persistent hosting once to allow approved friends.",false,"");
             Ok(snapshot(app))
         },
         "screen-access-sign-out"=>{
@@ -183,6 +202,7 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
                 let state=app.state::<ScreenAccessState>();
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
                 inner.enabled=false;
+                inner.generation=inner.generation.wrapping_add(1);
                 inner.email.clear();
                 inner.access_token.clear();
                 inner.access_expires_at=0;
@@ -193,13 +213,15 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
         },
         "screen-access-set-enabled"=>{
             let enabled=value.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            if enabled&&(!cfg!(windows)||!signed_in()||value.get("consentVersion").and_then(Value::as_u64)!=Some(2)){return Err("Explicit local persistent-host consent and sign-in required.".into());}
             {
                 let state=app.state::<ScreenAccessState>();
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
                 inner.enabled=enabled;
+                inner.generation=inner.generation.wrapping_add(1);
             }
             save_config(app)?;
-            set_status(app,if enabled{"Watching for screen requests."}else{"Paused."},false,"");
+            set_status(app,if enabled{"Online · approved friends can connect."}else{"Offline · sharing stopped."},false,"");
             Ok(snapshot(app))
         },
         _=>Err("Unsupported screen access command".into()),
@@ -219,10 +241,10 @@ pub fn start(app:AppHandle){
 fn poll_loop(app:AppHandle){
     loop{
         std::thread::sleep(std::time::Duration::from_secs(4));
-        let (enabled,hosting)={
+        let (enabled,hosting,generation)={
             let state=app.state::<ScreenAccessState>();
             let locked=state.0.lock();
-            match locked{Ok(g)=>(g.enabled,g.hosting),Err(_)=>continue}
+            match locked{Ok(g)=>(g.enabled,g.hosting,g.generation),Err(_)=>continue}
         };
         if !enabled||hosting||!signed_in(){continue;}
         let Ok(token)=access_token(&app) else{
@@ -230,16 +252,18 @@ fn poll_loop(app:AppHandle){
             std::thread::sleep(std::time::Duration::from_secs(20));
             continue;
         };
-        let Ok(rows)=rpc(&token,"confluence_screen_request_list",json!({})) else{continue};
+        let Ok(rows)=rpc(&token,"confluence_browser_request_list",json!({})) else{continue};
         let Some(rows)=rows.as_array() else{continue};
         let Some(request)=rows.iter().find(|r|
             r.get("incoming").and_then(Value::as_bool)==Some(true)&&
             r.get("has_offer").and_then(Value::as_bool)==Some(false)) else{continue};
         let Some(id)=request.get("id").and_then(Value::as_str).map(str::to_string) else{continue};
+        let Some(contact)=request.get("contact_id").and_then(Value::as_str).map(str::to_string) else{continue};
+        if authorized_request(&app,generation,&id,&contact).is_err(){continue;}
         let name=request.get("requester_name").and_then(Value::as_str)
             .unwrap_or("A friend").to_string();
         tauri::async_runtime::block_on(
-            session::run(app.clone(),id,name));
+            session::run(app.clone(),id,name,contact,generation));
     }
 }
 
@@ -408,23 +432,24 @@ mod session{
     struct Capture{child:Child}
     impl Drop for Capture{fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();}}
 
-    pub async fn run(app:AppHandle,request_id:String,requester:String){
+    pub async fn run(app:AppHandle,request_id:String,requester:String,contact:String,generation:u64){
         let viewer=requester.clone();
         set_status(&app,&format!("Starting capture for {viewer}…"),true,&viewer);
-        if let Err(error)=run_inner(&app,&request_id,&viewer).await{
+        if let Err(error)=run_inner(&app,&request_id,&viewer,&contact,generation).await{
             set_status(&app,&format!("Screen access session failed: {error}"),false,"");
         }else{
-            set_status(&app,"Session ended. Watching for screen requests.",false,"");
+            set_status(&app,if local_authorized(&app,generation){"Session ended. Online for approved friends."}else{"Offline."},false,"");
         }
     }
-    async fn run_inner(app:&AppHandle,request_id:&str,viewer:&str)->Result<(),String>{
-        let token=access_token(app)?;
+    async fn run_inner(app:&AppHandle,request_id:&str,viewer:&str,contact:&str,generation:u64)->Result<(),String>{
+        authorized_request(app,generation,request_id,contact)?;
         let ffmpeg=ffmpeg_path(app)?;
         // Video capture: DXGI (ddagrab) first, GDI (gdigrab) fallback.
         let (_placeholder_tx,mut video_rx)=tokio::sync::mpsc::channel::<Vec<u8>>(1);
         let mut video:Option<Capture>=None;
         let mut first_frame:Option<Vec<u8>>=None;
         for attempt in ["ddagrab","gdigrab"]{
+            if !local_authorized(app,generation){return Err("Local hosting disabled".into());}
             let args:Vec<&str>=if attempt=="ddagrab"{
                 vec!["-hide_banner","-loglevel","error","-f","lavfi",
                     "-i","ddagrab=output_idx=0:framerate=30",
@@ -526,10 +551,11 @@ mod session{
         let _=tokio::time::timeout(std::time::Duration::from_secs(10),
             gather_rx.recv()).await;
         let local=peer.local_description().await.ok_or("No local description")?;
-        let token2=token.clone();
+        authorized_request(app,generation,request_id,contact)?;
+        let token2=access_token(app)?;
         let rid=request_id.to_string();
         let posted=tokio::task::spawn_blocking(move||
-            rpc(&token2,"confluence_screen_request_offer",
+            rpc(&token2,"confluence_browser_request_offer",
                 json!({"p_id":rid,"p_offer":local.sdp})))
             .await.map_err(|e|e.to_string())??;
         if posted!=Value::Bool(true){
@@ -540,14 +566,8 @@ mod session{
         let mut answered=false;
         for _ in 0..80{
             if ended.load(Ordering::Relaxed){break;}
-            let token3=token.clone();
-            let rid=request_id.to_string();
-            let rows=tokio::task::spawn_blocking(move||
-                rpc(&token3,"confluence_screen_request_read",json!({"p_id":rid})))
-                .await.map_err(|e|e.to_string())??;
-            let Some(row)=rows.as_array().and_then(|a|a.first().cloned()) else{
-                return Err("Screen request was cancelled".into());
-            };
+            let app2=app.clone();let rid=request_id.to_string();let cid=contact.to_string();
+            let row=tokio::task::spawn_blocking(move||authorized_request(&app2,generation,&rid,&cid)).await.map_err(|e|e.to_string())??;
             if let Some(answer)=row.get("answer").and_then(Value::as_str){
                 peer.set_remote_description(
                     RTCSessionDescription::answer(answer.to_string())
@@ -559,6 +579,7 @@ mod session{
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         }
         if !answered{return Err("The viewer did not answer in time".into());}
+        authorized_request(app,generation,request_id,contact)?;
         set_status(app,&format!("{viewer} is viewing this screen."),true,viewer);
         if let Some(frame)=first_frame.take(){
             let _=video_track.write_sample(&Sample{
@@ -574,8 +595,9 @@ mod session{
         }
         let mut audio_rx=audio_rx;
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30*60);
-        let mut checks=0u32;
-        while !ended.load(Ordering::Relaxed)&&std::time::Instant::now()<deadline{
+        let mut check=tokio::time::interval(std::time::Duration::from_secs(2));
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !ended.load(Ordering::Relaxed)&&std::time::Instant::now()<deadline&&local_authorized(app,generation){
             tokio::select!{
                 frame=video_rx.recv()=>{
                     match frame{
@@ -601,24 +623,20 @@ mod session{
                             ..Default::default()}).await.is_err(){break;}
                     }
                 },
-                _=tokio::time::sleep(std::time::Duration::from_secs(2))=>{
-                    checks+=1;
-                    if checks%2==0{
-                        // End when the viewer cancels (row deleted).
-                        let token4=token.clone();
-                        let rid=request_id.to_string();
-                        if let Ok(rows)=tokio::task::spawn_blocking(move||
-                            rpc(&token4,"confluence_screen_request_read",
-                                json!({"p_id":rid}))).await{
-                            if let Ok(rows)=rows{
-                                if rows.as_array().map(|a|a.is_empty())==Some(true){break;}
-                            }
-                        }
-                    }
+                _=check.tick()=>{
+                    // Independent interval cannot be starved by continuous video frames.
+                    let app2=app.clone();let rid=request_id.to_string();let cid=contact.to_string();
+                    if !matches!(tokio::task::spawn_blocking(move||authorized_request(&app2,generation,&rid,&cid)).await,Ok(Ok(_))){break;}
                 },
             }
         }
         let _=peer.close().await;
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod permission_tests {
+ use super::*;
+ #[test] fn only_exact_accepted_screen_grant(){let rows=json!([{"id":"a","state":"accepted","screen_access":true},{"id":"b","state":"accepted","screen_access":false},{"id":"c","state":"pending","screen_access":true}]);assert!(has_grant(&rows,"a"));assert!(!has_grant(&rows,"b"));assert!(!has_grant(&rows,"c"));assert!(!has_grant(&rows,"d"));}
 }

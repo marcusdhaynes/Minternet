@@ -12,11 +12,7 @@
   section.className='screen-access-settings';
   section.innerHTML=`
     <h3 style="margin:14px 0 6px">Confluence screen access</h3>
-    <p style="margin:0 0 8px;max-width:52ch">Sign in once with the Somniel
-      account you use in Confluence. After that, a friend you have given
-      access permissions in Confluence can view this screen when they press
-      Access &mdash; no prompt and no click needed here. Sharing always
-      includes system sound.</p>
+    <p style="margin:0 0 8px;max-width:52ch">Sign in with the same Somniel account as Confluence and explicitly enable persistent hosting once on this device. While Minternet is running, individually approved friends can connect through Access, including after restarting the browser. Sharing includes the desktop and system sound when available. Use the toolbar indicator to stop sharing at any time.</p>
     <div class="screen-access-form">
       <label style="display:block;margin:6px 0">Email
         <input id="screenAccessEmail" type="email" autocomplete="username"
@@ -31,11 +27,13 @@
       </div>
       <label style="display:flex;gap:8px;align-items:center;margin:8px 0">
         <input id="screenAccessEnabled" type="checkbox">
-        Allow permitted friends to view this screen</label>
+        Enable persistent desktop hosting for approved friends (including after restart)</label>
       <p id="screenAccessStatus" role="status" style="margin:6px 0"></p>
     </div>`;
   const footer=panel.querySelector('.bookmark-settings-foot');
   if(footer)panel.insertBefore(section,footer);else panel.append(section);
+  const indicator=document.getElementById('screenAccessIndicator');
+  if(indicator)indicator.onclick=async()=>{try{render(await command('screen-access-set-enabled',{enabled:false}));}catch(error){status.textContent=String(error?.message||error);}};
   const $=id=>section.querySelector('#'+id);
   const email=$('screenAccessEmail'),password=$('screenAccessPassword'),
     signIn=$('screenAccessSignIn'),signOut=$('screenAccessSignOut'),
@@ -47,6 +45,7 @@
     signOut.disabled=!state.signedIn;
     enabled.checked=!!state.enabled;
     enabled.disabled=!state.signedIn;
+    if(indicator){indicator.hidden=!state.enabled&&!state.hosting;indicator.textContent=state.hosting?'● Sharing · Stop':'● Host online · Stop';indicator.title=state.hosting?'Screen sharing with '+(state.viewer||'an approved friend')+' — click to stop':'Persistent Confluence hosting enabled — click to take offline';indicator.style.color=state.hosting?'#ff5757':'#36b37e';}
     status.textContent=state.hosting
       ? `${state.viewer||'A friend'} is viewing this screen now.`
       : (state.status||'');
@@ -68,13 +67,13 @@
   });
   enabled.addEventListener('change',async()=>{
     try{render(await command('screen-access-set-enabled',
-      {enabled:enabled.checked}));}
-    catch(error){status.textContent=String(error?.message||error);}
+      {enabled:enabled.checked,consentVersion:2}));}
+    catch(error){status.textContent=String(error?.message||error);await refresh();}
   });
   if(window.__TAURI__?.event?.listen){
     void window.__TAURI__.event.listen('minternet:screen-access',
       event=>render(event.payload));
   }
-  setInterval(()=>{if(!panel.hidden)void refresh();},3000);
+  setInterval(()=>{void refresh();},3000);
   void refresh();
 })();
