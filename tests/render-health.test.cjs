@@ -100,3 +100,25 @@ test('real GPU process loss rebinds the compositor without discarding user data'
  assert.match(surface,/controller\.SetBounds\(nudge\)/);
  assert.match(surface,/controller\.SetBounds\(original\)/);
 });
+
+test('supertab refresh dispatches each visible pane and isolates failures',()=>{
+ const main=read('native/desktop/src-tauri/src/main.rs');
+ const reload=main.slice(main.indexOf('        "reload" => {'),main.indexOf('        "privacy" => {'));
+ assert.match(reload,/let members=visible_split\(&app\)/);
+ assert.match(reload,/members\.iter\(\)\.filter_map/);
+ assert.match(reload,/for \(id,url,label,tor\) in pages/);
+ assert.match(reload,/view\.reload\(\)\.is_ok\(\)/);
+ assert.match(reload,/failures\+=1/);
+ assert.match(reload,/tor_transport::proxy_url\(id\)/);
+});
+test('foreground split members receive independent render recovery',()=>{
+ const main=read('native/desktop/src-tauri/src/main.rs');
+ const health=read('native/desktop/src-tauri/src/render_health.rs');
+ const visual=read('native/desktop/src-tauri/src/render_visual.rs');
+ assert.match(main,/if split\.len\(\)>1\{return split;\}/);
+ assert.match(main,/for \(id, url\) in candidates/);
+ assert.match(main,/let active=is_foreground_tab\(app,id\)/);
+ assert.match(main,/cache\.shown\.remove\(created\.label\(\)\)/);
+ assert.match(health,/!super::is_foreground_tab\(&task,id\)/);
+ assert.match(visual,/!super::is_foreground_tab\(app,id\)/);
+});
