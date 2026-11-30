@@ -162,7 +162,6 @@ button:focus-visible, input:focus-visible, a:focus-visible {
   gap: 0;
 }
 .history-controls .icon-btn { font-size: 16px; }
-#screenAccessIndicator[hidden] { display: none !important; }
 .icon-btn:disabled { opacity: .3; cursor: default; background: transparent; }
 .address-wrap {
   display: flex;
@@ -2795,3 +2794,29 @@ html.minternet-startup-armed .startup-curtain{
   background:#a78bdc30;
   box-shadow:inset 2px 0 var(--minternet-finish-highlight);
 }
+
+/* Confluence is a compact icon-only browser extension control. */
+.toolbar-actions #screenAccessIndicator{display:grid;place-items:center;width:22px;height:22px;min-width:22px;flex:0 0 22px;padding:0;margin:0;border:0;background:transparent;border-radius:4px;color:#aebad4;cursor:pointer;}
+#screenAccessIndicator svg{display:block;pointer-events:none;}
+.toolbar-actions #screenAccessIndicator:hover,.toolbar-actions #screenAccessIndicator[aria-expanded="true"]{background:#425371;}
+#screenAccessIndicator[data-state="waiting"],.confluence-popup[data-state="waiting"] [data-dot]{color:#e8b65b;}
+#screenAccessIndicator[data-state="ready"],.confluence-popup[data-state="ready"] [data-dot]{color:#49d69a;}
+#screenAccessIndicator[data-state="sharing"],.confluence-popup[data-state="sharing"] [data-dot]{color:#ff656d;}
+#screenAccessIndicator[data-state="unavailable"]{color:#778298;}
+.confluence-popup{position:fixed;z-index:1000001;box-sizing:border-box;width:min(254px,calc(100vw - 8px));padding:9px;display:flex;flex-direction:column;gap:6px;overflow:auto;background:#22283b;color:#e7edff;border:1px solid #53617d;border-radius:8px;box-shadow:0 8px 24px #0008;font-size:11px;}
+.confluence-popup[hidden],.confluence-popup [hidden]{display:none!important;}
+.confluence-popup-header,.confluence-popup-state{display:flex;align-items:center;gap:6px;}
+.confluence-popup-header{justify-content:space-between;font-size:13px;}
+.confluence-popup [data-dot]{display:block;width:7px;height:7px;border-radius:50%;background:currentColor;color:#aebad4;flex:none;}
+.confluence-popup p,.confluence-popup small{margin:0;overflow-wrap:anywhere;color:#bfcbe2;}
+.confluence-popup button{border:0;border-radius:5px;background:#ffffff0b;color:inherit;text-align:left;padding:6px 8px;font:inherit;cursor:pointer;}
+.confluence-popup button:hover,.confluence-popup button:focus-visible{background:#ffffff20;}
+.confluence-popup button:disabled{opacity:.5;cursor:default;}
+.confluence-popup[data-state="sharing"] [data-toggle]{color:#ff9ba1;}
+/* Private eye, Tor onion, dashboard, then window controls. */
+.tab-row > .new-private-tab{order:3;}
+.tab-row > #tor{order:4;align-self:flex-end;width:23px;min-width:23px;height:20px;flex:0 0 23px;margin:0 0 1px;padding:0;border:0;background:transparent;border-radius:0;color:#d1afcd;-webkit-app-region:no-drag;cursor:pointer;}
+.tab-row > #tor:hover{background:transparent;color:#f1d6ff;filter:drop-shadow(0 0 3px #8450c0);}
+.tab-row > #tor svg{display:block;width:17px;height:17px;pointer-events:none;}
+.tab-row > .dashboard-tab-button{order:5;}
+.tab-row > .window-actions{order:6;}
