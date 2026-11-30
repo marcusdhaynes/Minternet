@@ -130,7 +130,10 @@ test('native pane focus changes the active tab without navigating or stealing fo
  assert.match(focus,/controller.add_GotFocus/);
  assert.doesNotMatch(focus,/navigate_tab\(|display_active\(|set_focus\(/);
  assert.match(native,/attach_split_pane_focus\(app,id,&created\)/);
- assert.match(native,/"reload" => \{\s*let \(id,url,label\)=\{[\s\S]*?b.active\(\)/);
+ const reload=native.slice(native.indexOf('        "reload" => {'),native.indexOf('        "privacy" => {'));
+ assert.match(reload,/let members=visible_split\(&app\)/);
+ assert.match(reload,/if members\.len\(\)>1/);
+ assert.match(reload,/let \(id,url,label\)=\{[\s\S]*?b.active\(\)/);
 });
 
 

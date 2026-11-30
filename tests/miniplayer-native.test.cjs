@@ -10,7 +10,9 @@ test('media toolbar uses the native Windows Open File dialog on a normal button 
   const html=read('ui/index.html'),launcher=read('ui/media-launch.js');
   const native=read('native/desktop/src-tauri/src/main.rs');
   const cargo=read('native/desktop/src-tauri/Cargo.toml');
-  assert.ok(html.indexOf('id="mediaPlayerButton"')<html.indexOf('id="tor"'));
+  assert.ok(html.indexOf('id="newPrivate"')<html.indexOf('id="tor"'));
+  assert.ok(html.indexOf('id="tor"')<html.indexOf('class="window-actions"'));
+  assert.ok(html.indexOf('class="toolbar-actions"')<html.indexOf('id="mediaPlayerButton"'));
   assert.match(html,/<button id="mediaPlayerButton"/);
   assert.doesNotMatch(html,/id="minternetMediaPicker"/);
   assert.doesNotMatch(launcher,/createObjectURL|picker\.click\(\)|getElementById\('minternetMediaPicker'\)/);

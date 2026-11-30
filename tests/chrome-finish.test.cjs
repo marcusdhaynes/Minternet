@@ -3,7 +3,10 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path');
 const css=fs.readFileSync(path.join(__dirname,'../ui/styles.css'),'utf8');
 test('graphite finish is paint-only and preserves native toolbar geometry',()=>{
-  const finish=css.slice(css.indexOf('/* Minternet 022 — graphite / amethyst finish.'));
+  const start=css.indexOf('/* Minternet 022 — graphite / amethyst finish.');
+  const end=css.indexOf('/* End graphite / amethyst finish. */',start);
+  assert.ok(end>start,'paint-only finish has an explicit boundary');
+  const finish=css.slice(start,end);
   assert.ok(finish.startsWith('/* Minternet 022'));
   const rules=finish.replace(/\/\*[\s\S]*?\*\//g,'');
   assert.doesNotMatch(rules,/(?:^|[;{])\s*(?:height|width|min-height|min-width|max-height|max-width|padding(?:-[a-z]+)?|margin(?:-[a-z]+)?|gap|display|position|flex(?:-[a-z]+)?|transform|animation|backdrop-filter|filter|pointer-events)\s*:/m);

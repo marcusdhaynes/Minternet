@@ -2796,6 +2796,8 @@ html.minternet-startup-armed .startup-curtain{
   box-shadow:inset 2px 0 var(--minternet-finish-highlight);
 }
 
+/* End graphite / amethyst finish. */
+
 /* Confluence is a compact icon-only browser extension control. */
 .toolbar-actions #screenAccessIndicator{display:grid;place-items:center;width:22px;height:22px;min-width:22px;flex:0 0 22px;padding:0;margin:0;border:0;background:transparent;border-radius:4px;color:#aebad4;cursor:pointer;}
 #screenAccessIndicator svg{display:block;pointer-events:none;}
