@@ -66,11 +66,9 @@ fn stored_consent(value:&Value)->bool{
     value.get("consentVersion").and_then(Value::as_u64)==Some(3)&&value.get("enabled").and_then(Value::as_bool)==Some(true)&&value.get("accountId").and_then(Value::as_str).map(|s|!s.is_empty()).unwrap_or(false)
 }
 fn save_config(app:&AppHandle)->Result<(),String>{
-    let (enabled,email,account_id)={
-        let state=app.state::<ScreenAccessState>();
-        let inner=state.0.lock().map_err(|e|e.to_string())?;
-        (inner.enabled,inner.email.clone(),inner.account_id.clone())
-    };
+    let state=app.state::<ScreenAccessState>();
+    let inner=state.0.lock().map_err(|e|e.to_string())?;
+    let (enabled,email,account_id)=(inner.enabled,inner.email.clone(),inner.account_id.clone());
     let path=config_path(app)?;
     if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
     let temporary=path.with_extension("tmp");
@@ -122,6 +120,12 @@ fn set_status(app:&AppHandle,status:&str,hosting:bool,viewer:&str){
     let _=app.emit_to("chrome","minternet:screen-access",snapshot(app));
 }
 
+fn session_status(app:&AppHandle,generation:u64,status:&str,hosting:bool,viewer:&str){
+    {let state=app.state::<ScreenAccessState>();let Ok(mut inner)=state.0.lock() else{return};
+     if inner.generation!=generation||!inner.enabled{return;}
+     inner.status=status.to_string();inner.hosting=hosting;inner.viewer=viewer.to_string();}
+    let _=app.emit_to("chrome","minternet:screen-access",snapshot(app));
+}
 fn update_ready(app:&AppHandle,generation:u64,ready:bool,message:&str){
     {let state=app.state::<ScreenAccessState>();let Ok(mut inner)=state.0.lock() else{return};
      if inner.generation!=generation||!inner.enabled{return;}
@@ -157,7 +161,7 @@ fn store_tokens(app:&AppHandle,payload:&Value,auth_generation:u64,new_login:bool
     let mut inner=state.0.lock().map_err(|e|e.to_string())?;
     if inner.auth_generation!=auth_generation{return Err("Authentication superseded by a local account change".into());}
     if !new_login&&!inner.account_id.is_empty()&&inner.account_id!=id{
-        inner.enabled=false;inner.ready=false;inner.generation=inner.generation.wrapping_add(1);
+        inner.enabled=false;inner.ready=false;inner.hosting=false;inner.viewer.clear();inner.generation=inner.generation.wrapping_add(1);
         return Err("Stored consent belongs to another account".into());
     }
     // Hold the same state lock used by sign-out while replacing credentials.
@@ -236,7 +240,7 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
                 inner.enabled=false;
                 inner.generation=inner.generation.wrapping_add(1);
                 inner.auth_generation=inner.auth_generation.wrapping_add(1);
-                inner.ready=false;
+                inner.ready=false;inner.hosting=false;inner.viewer.clear();
                 inner.account_id.clear();
                 inner.email.clear();
                 inner.access_token.clear();
@@ -256,7 +260,7 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
                 if enabled&&inner.account_id.is_empty(){return Err("Sign in before enabling hosting".into());}
                 inner.enabled=enabled;
-                inner.ready=false;
+                inner.ready=false;inner.hosting=false;inner.viewer.clear();
                 inner.generation=inner.generation.wrapping_add(1);
             }
             if let Err(e)=save_config(app){
@@ -291,7 +295,8 @@ fn poll_loop(app:AppHandle){
             let locked=state.0.lock();
             match locked{Ok(g)=>(g.enabled,g.hosting,g.generation),Err(_)=>continue}
         };
-        if !enabled||hosting||!signed_in(){continue;}
+        if !enabled||hosting{continue;}
+        if !signed_in(){update_ready(&app,generation,false,"Host offline: local credentials unavailable.");continue;}
         let Ok(token)=access_token(&app) else{
             update_ready(&app,generation,false,"Host authentication unavailable; retrying.");
             std::thread::sleep(std::time::Duration::from_secs(20));
@@ -482,11 +487,11 @@ mod session{
     pub async fn run(app:AppHandle,request_id:String,requester:String,contact:String,generation:u64){
         let viewer=requester.clone();
         if !local_authorized(&app,generation){return;}
-        set_status(&app,&format!("Starting capture for {viewer}…"),true,&viewer);
+        session_status(&app,generation,&format!("Starting capture for {viewer}…"),true,&viewer);
         let result=run_inner(&app,&request_id,&viewer,&contact,generation).await;
         if local_authorized(&app,generation){
-            if let Err(error)=result{set_status(&app,&format!("Screen access session failed: {error}"),false,"");}
-            else{set_status(&app,"Session ended. Online for approved friends.",false,"");}
+            if let Err(error)=result{session_status(&app,generation,&format!("Screen access session failed: {error}"),false,"");}
+            else{session_status(&app,generation,"Session ended. Online for approved friends.",false,"");}
         }
     }
     async fn run_inner(app:&AppHandle,request_id:&str,viewer:&str,contact:&str,generation:u64)->Result<(),String>{
@@ -554,7 +559,7 @@ mod session{
         }
         let audio_live=audio_capture.is_some();
         if !audio_live{
-            set_status(app,"Sharing video; system audio unavailable on this PC.",
+            session_status(app,generation,"Sharing video; system audio unavailable on this PC.",
                 true,viewer);
         }
         // WebRTC host peer.
@@ -610,7 +615,7 @@ mod session{
         if posted!=Value::Bool(true){
             return Err("The screen request expired before sharing started".into());
         }
-        set_status(app,&format!("{viewer} is connecting…"),true,viewer);
+        session_status(app,generation,&format!("{viewer} is connecting…"),true,viewer);
         // Wait for the viewer's answer.
         let mut answered=false;
         for _ in 0..80{
@@ -629,7 +634,7 @@ mod session{
         }
         if !answered{return Err("The viewer did not answer in time".into());}
         authorized_request(app,generation,request_id,contact)?;
-        set_status(app,&format!("{viewer} is viewing this screen."),true,viewer);
+        session_status(app,generation,&format!("{viewer} is viewing this screen."),true,viewer);
         if !local_authorized(app,generation){return Err("Local hosting stopped".into());}
         if let Some(frame)=first_frame.take(){
             let _=video_track.write_sample(&Sample{
