@@ -27,6 +27,9 @@ const SECRET_KIND:&str="screenaccess";
 struct Inner {
     enabled:bool,
     generation:u64,
+    auth_generation:u64,
+    account_id:String,
+    ready:bool,
     email:String,
     status:String,
     hosting:bool,
@@ -52,25 +55,31 @@ fn load_config(app:&AppHandle){
     let state=app.state::<ScreenAccessState>();
     let locked=state.0.lock();
     if let Ok(mut inner)=locked{
-        inner.enabled=value.get("consentVersion").and_then(Value::as_u64)==Some(2)&&value.get("enabled").and_then(Value::as_bool)==Some(true);
+        inner.account_id=value.get("accountId").and_then(Value::as_str).unwrap_or("").to_string();
+        inner.enabled=stored_consent(&value)&&signed_in();
+        inner.ready=false;
         inner.email=value.get("email").and_then(Value::as_str).unwrap_or("").to_string();
         if inner.status.is_empty(){inner.status="Ready".into();}
     }
 }
+fn stored_consent(value:&Value)->bool{
+    value.get("consentVersion").and_then(Value::as_u64)==Some(3)&&value.get("enabled").and_then(Value::as_bool)==Some(true)&&value.get("accountId").and_then(Value::as_str).map(|s|!s.is_empty()).unwrap_or(false)
+}
 fn save_config(app:&AppHandle)->Result<(),String>{
-    let (enabled,email)={
+    let (enabled,email,account_id)={
         let state=app.state::<ScreenAccessState>();
         let inner=state.0.lock().map_err(|e|e.to_string())?;
-        (inner.enabled,inner.email.clone())
+        (inner.enabled,inner.email.clone(),inner.account_id.clone())
     };
     let path=config_path(app)?;
     if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
-    std::fs::write(path,serde_json::to_vec(&json!({"enabled":enabled,"email":email,"consentVersion":2}))
-        .map_err(|e|e.to_string())?).map_err(|e|e.to_string())
+    let temporary=path.with_extension("tmp");
+    std::fs::write(&temporary,serde_json::to_vec(&json!({"enabled":enabled,"email":email,"accountId":account_id,"consentVersion":3})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    std::fs::rename(&temporary,&path).map_err(|e|e.to_string())
 }
 fn local_authorized(app:&AppHandle,generation:u64)->bool{
     let state=app.state::<ScreenAccessState>();
-    let ok=state.0.lock().map(|s|s.enabled&&s.generation==generation&&!s.email.is_empty()).unwrap_or(false);
+    let ok=state.0.lock().map(|s|s.enabled&&s.generation==generation&&!s.account_id.is_empty()).unwrap_or(false);
     ok
 }
 fn has_grant(rows:&Value,contact:&str)->bool{
@@ -91,14 +100,14 @@ fn signed_in()->bool{
 fn snapshot(app:&AppHandle)->Value{
     let state=app.state::<ScreenAccessState>();
     let inner=state.0.lock().ok();
-    let (enabled,email,status,hosting,viewer)=match &inner{
+    let (enabled,email,status,hosting,viewer,ready)=match &inner{
         Some(g)=>(g.enabled,g.email.clone(),
             if g.status.is_empty(){"Ready".to_string()}else{g.status.clone()},
-            g.hosting,g.viewer.clone()),
-        None=>(false,String::new(),"Unavailable".into(),false,String::new()),
+            g.hosting,g.viewer.clone(),g.ready),
+        None=>(false,String::new(),"Unavailable".into(),false,String::new(),false),
     };
     json!({"enabled":enabled,"signedIn":signed_in(),"email":email,
-        "status":status,"hosting":hosting,"viewer":viewer})
+        "status":status,"hosting":hosting,"viewer":viewer,"ready":ready,"supported":cfg!(windows)})
 }
 fn set_status(app:&AppHandle,status:&str,hosting:bool,viewer:&str){
     {
@@ -113,6 +122,12 @@ fn set_status(app:&AppHandle,status:&str,hosting:bool,viewer:&str){
     let _=app.emit_to("chrome","minternet:screen-access",snapshot(app));
 }
 
+fn update_ready(app:&AppHandle,generation:u64,ready:bool,message:&str){
+    {let state=app.state::<ScreenAccessState>();let Ok(mut inner)=state.0.lock() else{return};
+     if inner.generation!=generation||!inner.enabled{return;}
+     inner.ready=ready;if !inner.hosting{inner.status=message.to_string();}}
+    let _=app.emit_to("chrome","minternet:screen-access",snapshot(app));
+}
 fn auth_token_request(grant:&str,body:Value)->Result<Value,String>{
     let url=format!("{SUPABASE_URL}/auth/v1/token?grant_type={grant}");
     let response=ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build().post(&url)
@@ -128,34 +143,42 @@ fn auth_token_request(grant:&str,body:Value)->Result<Value,String>{
         })?;
     response.into_json::<Value>().map_err(|e|e.to_string())
 }
-fn store_tokens(app:&AppHandle,payload:&Value)->Result<(),String>{
-    let refresh=payload.get("refresh_token").and_then(Value::as_str)
-        .ok_or("Sign-in response had no refresh token")?;
-    super::device_secrets::write(SECRET_KIND,refresh)?;
-    let access=payload.get("access_token").and_then(Value::as_str).unwrap_or("");
+fn token_account(payload:&Value)->Result<&str,String>{
+    let user=payload.get("user").ok_or("Authentication response missing account")?;
+    if user.get("is_anonymous").and_then(Value::as_bool)==Some(true){return Err("Anonymous hosting is not supported".into());}
+    user.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or("Authentication response missing account identity".into())
+}
+fn store_tokens(app:&AppHandle,payload:&Value,auth_generation:u64,new_login:bool)->Result<String,String>{
+    let id=token_account(payload)?;
+    let refresh=payload.get("refresh_token").and_then(Value::as_str).ok_or("Authentication response missing refresh token")?;
+    let access=payload.get("access_token").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or("Authentication response missing access token")?;
     let expires_in=payload.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
     let state=app.state::<ScreenAccessState>();
     let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+    if inner.auth_generation!=auth_generation{return Err("Authentication superseded by a local account change".into());}
+    if !new_login&&!inner.account_id.is_empty()&&inner.account_id!=id{
+        inner.enabled=false;inner.ready=false;inner.generation=inner.generation.wrapping_add(1);
+        return Err("Stored consent belongs to another account".into());
+    }
+    // Hold the same state lock used by sign-out while replacing credentials.
+    super::device_secrets::write(SECRET_KIND,refresh)?;
+    inner.account_id=id.to_string();
     inner.access_token=access.to_string();
     inner.access_expires_at=now_secs()+expires_in.saturating_sub(60);
-    Ok(())
-}
-fn access_token(app:&AppHandle)->Result<String,String>{
-    {
-        let state=app.state::<ScreenAccessState>();
-        let inner=state.0.lock().map_err(|e|e.to_string())?;
-        if !inner.access_token.is_empty()&&inner.access_expires_at>now_secs(){
-            return Ok(inner.access_token.clone());
-        }
-    }
-    let refresh=super::device_secrets::read(SECRET_KIND)?
-        .ok_or("Not signed in")?;
-    let payload=auth_token_request("refresh_token",json!({"refresh_token":refresh}))?;
-    store_tokens(app,&payload)?;
-    let state=app.state::<ScreenAccessState>();
-    let inner=state.0.lock().map_err(|e|e.to_string())?;
     Ok(inner.access_token.clone())
 }
+fn access_token(app:&AppHandle)->Result<String,String>{
+    let generation={
+        let state=app.state::<ScreenAccessState>();
+        let inner=state.0.lock().map_err(|e|e.to_string())?;
+        if !inner.access_token.is_empty()&&inner.access_expires_at>now_secs(){return Ok(inner.access_token.clone());}
+        inner.auth_generation
+    };
+    let refresh=super::device_secrets::read(SECRET_KIND)?.ok_or("Not signed in")?;
+    let payload=auth_token_request("refresh_token",json!({"refresh_token":refresh}))?;
+    store_tokens(app,&payload,generation,false)
+}
+
 fn rpc(access:&str,name:&str,args:Value)->Result<Value,String>{
     let url=format!("{SUPABASE_URL}/rest/v1/rpc/{name}");
     let response=ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build().post(&url)
@@ -182,12 +205,22 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
             if email.is_empty()||password.is_empty(){
                 return Err("Enter the email and password for the Somniel account.".into());
             }
-            let payload=auth_token_request("password",
-                json!({"email":email,"password":password}))?;
-            store_tokens(app,&payload)?;
+            let generation={
+                let state=app.state::<ScreenAccessState>();
+                let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+                inner.enabled=false;inner.ready=false;inner.generation=inner.generation.wrapping_add(1);
+                inner.auth_generation=inner.auth_generation.wrapping_add(1);
+                inner.access_token.clear();inner.access_expires_at=0;inner.account_id.clear();inner.email.clear();
+                super::device_secrets::remove(SECRET_KIND)?;
+                inner.auth_generation
+            };
+            save_config(app)?;
+            let payload=auth_token_request("password",json!({"email":email,"password":password}))?;
+            store_tokens(app,&payload,generation,true)?;
             {
                 let state=app.state::<ScreenAccessState>();
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+                if inner.auth_generation!=generation{return Err("Sign-in was cancelled".into());}
                 inner.enabled=false;
                 inner.generation=inner.generation.wrapping_add(1);
                 inner.email=email;
@@ -197,15 +230,18 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
             Ok(snapshot(app))
         },
         "screen-access-sign-out"=>{
-            let _=super::device_secrets::remove(SECRET_KIND);
             {
                 let state=app.state::<ScreenAccessState>();
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
                 inner.enabled=false;
                 inner.generation=inner.generation.wrapping_add(1);
+                inner.auth_generation=inner.auth_generation.wrapping_add(1);
+                inner.ready=false;
+                inner.account_id.clear();
                 inner.email.clear();
                 inner.access_token.clear();
                 inner.access_expires_at=0;
+                super::device_secrets::remove(SECRET_KIND)?;
             }
             save_config(app)?;
             set_status(app,"Signed out.",false,"");
@@ -213,15 +249,24 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
         },
         "screen-access-set-enabled"=>{
             let enabled=value.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-            if enabled&&(!cfg!(windows)||!signed_in()||value.get("consentVersion").and_then(Value::as_u64)!=Some(2)){return Err("Explicit local persistent-host consent and sign-in required.".into());}
+            if enabled&&(!cfg!(windows)||!signed_in()||value.get("consentVersion").and_then(Value::as_u64)!=Some(3)){return Err("Explicit local persistent-host consent and sign-in required.".into());}
+            if enabled{access_token(app)?;}
             {
                 let state=app.state::<ScreenAccessState>();
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+                if enabled&&inner.account_id.is_empty(){return Err("Sign in before enabling hosting".into());}
                 inner.enabled=enabled;
+                inner.ready=false;
                 inner.generation=inner.generation.wrapping_add(1);
             }
-            save_config(app)?;
-            set_status(app,if enabled{"Online · approved friends can connect."}else{"Offline · sharing stopped."},false,"");
+            if let Err(e)=save_config(app){
+                let state=app.state::<ScreenAccessState>();
+                if let Ok(mut inner)=state.0.lock(){inner.enabled=false;inner.ready=false;inner.generation=inner.generation.wrapping_add(1);}
+                // A failed consent write must not revive the previous enabled config.
+                let _=config_path(app).and_then(|path|std::fs::remove_file(path).map_err(|e|e.to_string()));
+                return Err(e);
+            }
+            set_status(app,if enabled{"Checking host connectivity…"}else{"Offline · sharing stopped."},false,"");
             Ok(snapshot(app))
         },
         _=>Err("Unsupported screen access command".into()),
@@ -248,11 +293,13 @@ fn poll_loop(app:AppHandle){
         };
         if !enabled||hosting||!signed_in(){continue;}
         let Ok(token)=access_token(&app) else{
-            set_status(&app,"Sign-in expired. Sign in again in Settings.",false,"");
+            update_ready(&app,generation,false,"Host authentication unavailable; retrying.");
             std::thread::sleep(std::time::Duration::from_secs(20));
             continue;
         };
-        let Ok(rows)=rpc(&token,"confluence_browser_request_list",json!({})) else{continue};
+        let Ok(rows)=rpc(&token,"confluence_browser_request_list",json!({})) else{update_ready(&app,generation,false,"Host offline: signaling unavailable.");continue};
+        if !local_authorized(&app,generation){continue;}
+        update_ready(&app,generation,true,"Online · approved friends can connect.");
         let Some(rows)=rows.as_array() else{continue};
         let Some(request)=rows.iter().find(|r|
             r.get("incoming").and_then(Value::as_bool)==Some(true)&&
@@ -434,11 +481,12 @@ mod session{
 
     pub async fn run(app:AppHandle,request_id:String,requester:String,contact:String,generation:u64){
         let viewer=requester.clone();
+        if !local_authorized(&app,generation){return;}
         set_status(&app,&format!("Starting capture for {viewer}…"),true,&viewer);
-        if let Err(error)=run_inner(&app,&request_id,&viewer,&contact,generation).await{
-            set_status(&app,&format!("Screen access session failed: {error}"),false,"");
-        }else{
-            set_status(&app,if local_authorized(&app,generation){"Session ended. Online for approved friends."}else{"Offline."},false,"");
+        let result=run_inner(&app,&request_id,&viewer,&contact,generation).await;
+        if local_authorized(&app,generation){
+            if let Err(error)=result{set_status(&app,&format!("Screen access session failed: {error}"),false,"");}
+            else{set_status(&app,"Session ended. Online for approved friends.",false,"");}
         }
     }
     async fn run_inner(app:&AppHandle,request_id:&str,viewer:&str,contact:&str,generation:u64)->Result<(),String>{
@@ -523,6 +571,7 @@ mod session{
                 ..Default::default()}],
             ..Default::default()};
         let peer=api.new_peer_connection(config).await.map_err(|e|e.to_string())?;
+        let result:Result<(),String>=async{
         let video_track=Arc::new(TrackLocalStaticSample::new(
             RTCRtpCodecCapability{mime_type:"video/H264".to_owned(),..Default::default()},
             "video".to_owned(),"confluence".to_owned()));
@@ -581,6 +630,7 @@ mod session{
         if !answered{return Err("The viewer did not answer in time".into());}
         authorized_request(app,generation,request_id,contact)?;
         set_status(app,&format!("{viewer} is viewing this screen."),true,viewer);
+        if !local_authorized(app,generation){return Err("Local hosting stopped".into());}
         if let Some(frame)=first_frame.take(){
             let _=video_track.write_sample(&Sample{
                 data:Bytes::from(frame),
@@ -602,6 +652,7 @@ mod session{
                 frame=video_rx.recv()=>{
                     match frame{
                         Some(data)=>{
+                            if !local_authorized(app,generation){break;}
                             if video_track.write_sample(&Sample{
                                 data:Bytes::from(data),
                                 duration:std::time::Duration::from_millis(33),
@@ -616,6 +667,8 @@ mod session{
                         None=>std::future::pending().await,
                     }
                 }=>{
+                    if packet.is_none(){audio_rx=None;continue;}
+                    if !local_authorized(app,generation){break;}
                     if let (Some(data),Some(track))=(packet,&audio_track){
                         if track.write_sample(&Sample{
                             data:Bytes::from(data),
@@ -630,13 +683,17 @@ mod session{
                 },
             }
         }
-        let _=peer.close().await;
         Ok(())
+        }.await;
+        let _=peer.close().await;
+        result
     }
 }
 
 #[cfg(test)]
 mod permission_tests {
  use super::*;
+ #[test] fn saved_consent_is_account_bound_and_explicit(){assert!(!stored_consent(&json!({"enabled":true,"consentVersion":2})));assert!(!stored_consent(&json!({"enabled":true,"consentVersion":3})));assert!(!stored_consent(&json!({"enabled":false,"consentVersion":3,"accountId":"a"})));assert!(stored_consent(&json!({"enabled":true,"consentVersion":3,"accountId":"a"})));}
+ #[test] fn authentication_requires_real_account(){assert!(token_account(&json!({"user":{"id":"a"}})).is_ok());assert!(token_account(&json!({"user":{"id":"a","is_anonymous":true}})).is_err());assert!(token_account(&json!({})).is_err());}
  #[test] fn only_exact_accepted_screen_grant(){let rows=json!([{"id":"a","state":"accepted","screen_access":true},{"id":"b","state":"accepted","screen_access":false},{"id":"c","state":"pending","screen_access":true}]);assert!(has_grant(&rows,"a"));assert!(!has_grant(&rows,"b"));assert!(!has_grant(&rows,"c"));assert!(!has_grant(&rows,"d"));}
 }

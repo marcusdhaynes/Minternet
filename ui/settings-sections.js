@@ -48,6 +48,8 @@
   move(tabs,'navigationHistoryHoldDelay','.auto-unload-setting');
   const downloads=section('Downloads');
   move(downloads,'downloadFolderPath','.browser-path-setting');
+  const remoteAccess=section('Confluence');
+  move(remoteAccess,'screenAccessSettings');
   const audio=section('Audio');
   move(audio,'volumeIncrement10','.volume-increments-setting');
   move(audio,'volumeMax','.auto-unload-setting');
