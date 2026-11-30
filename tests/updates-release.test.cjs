@@ -24,8 +24,18 @@ function harness(respond,installedVersion='0.3.0') {
   vm.runInNewContext(source,context,{filename:'updates.js'});
   return {updates:window.MuseUpdates,get requests(){return requests;}};
 }
+// Legacy positive fixtures used placeholder URLs and omitted asset sizes.
+// Supply realistic publication metadata for those explicitly synthetic fixtures.
+function publicationFixture(r){
+  if(!r||r.draft||r.prerelease||!Array.isArray(r.assets))return r;
+  const exe=r.assets.find(a=>a.name==='Minternet-Windows-Portable-'+r.tag_name+'.exe');
+  if(!exe||exe.size!==undefined)return r;
+  const prefix='https://github.com/marcusdhaynes/Minternet/releases/download/'+r.tag_name+'/';
+  return {...r,assets:[{...exe,size:30000000,browser_download_url:prefix+exe.name},
+    {name:'SHA256SUMS.txt',size:126,browser_download_url:prefix+'SHA256SUMS.txt'}]};
+}
 function response(status,data) {
-  return {ok:status>=200&&status<300,status,json:async()=>data};
+  return {ok:status>=200&&status<300,status,json:async()=>Array.isArray(data)?data.map(publicationFixture):publicationFixture(data)};
 }
 test('update version uses installed native package, not stale web v0.1.0',async()=>{
   const h=harness(()=>response(200,{tag_name:'v0.3.0-build.9-g123abc',assets:[
@@ -262,4 +272,18 @@ test('a failed status-feed refresh clears a previously visible queued phase',asy
   assert.equal(h.updates.livePipeline.title,'Update Initiating');
   await h.updates.refreshLiveFeed();
   assert.equal(h.updates.livePipeline.title,'Live Status Unavailable');
+});
+
+test('manual update check rejects an exact EXE if the checksum is absent',async()=>{
+  const tag='v0.3.0-build.2000-g12345678';
+  const name='Minternet-Windows-Portable-'+tag+'.exe';
+  const r={tag_name:tag,assets:[{name,size:30000000,
+    browser_download_url:'https://github.com/marcusdhaynes/Minternet/releases/download/'+tag+'/'+name}]};
+  const h=harness(url=>response(200,url.includes('/latest')?r:[r]));
+  assert.equal(await h.updates.checkForUpdate(),null);
+  assert.equal(h.updates.lastStatus.kind,'unpublished');
+});
+test('version comparison rejects trailing invalid version text',()=>{
+ const h=harness(()=>response(200,{}));
+ assert.equal(h.updates.isNewer('99.0.0-garbage','0.3.0'),false);
 });

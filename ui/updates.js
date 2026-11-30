@@ -35,11 +35,12 @@
   let pollSeconds=storedPollSeconds();
   let installed='0.1.0'; // Only the web/demo fallback; native version comes from Rust.
   let lastStatus=null;
-  let checking=null;
+  let checking=null,manualCheck=null,installState=null,installBusy=false,lastDirectRunAt=0;
+  let detailsOpen=false;
   const $=id=>document.getElementById(id);
   const clean=v=>String(v||'').trim().replace(/^v/i,'');
   function versionParts(v){
-    const m=/^(\d+)\.(\d+)\.(\d+)(?:-build\.(\d+)(?:-g[0-9a-f]+)?)?/i.exec(clean(v));
+    const m=/^(\d+)\.(\d+)\.(\d+)(?:-build\.(\d+)(?:-g[0-9a-f]+)?)?$/i.exec(clean(v));
     return m?[Number(m[1]),Number(m[2]),Number(m[3]),Number(m[4]||0)]:null;
   }
   function isNewer(candidate,current){
@@ -61,7 +62,10 @@
   function cached(){
     try{
       const parsed=JSON.parse(localStorage.getItem(CACHE_KEY)||'null');
-      if(parsed&&parsed.release&&versionParts(parsed.release.version))return parsed.release;
+      if(parsed&&parsed.release&&versionParts(parsed.release.version)){
+        const r=parsed.release, prefix='https://github.com/'+REPO+'/releases/download/'+r.tag+'/';
+        if(!window.__TAURI__||(r.downloadUrl===prefix+'Minternet-Windows-Portable-'+r.tag+'.exe'&&r.checksumUrl===prefix+'SHA256SUMS.txt'))return r;
+      }
     }catch{}
     return null;
   }
@@ -71,14 +75,17 @@
   function convertRelease(data){
     if(!data||data.draft||data.prerelease||!versionParts(data.tag_name))return null;
     const assets=Array.isArray(data.assets)?data.assets:[];
-    const asset=assets.find(a=>/\.exe$/i.test(a.name||'') && /Minternet-Windows-Portable/i.test(a.name||''))
-      ||assets.find(a=>/\.exe$/i.test(a.name||''));
-    // Only a fully published Windows build is actionable by the Windows app.
-    if(window.__TAURI__ && !asset)return null;
+    const tag=String(data.tag_name);
+    const prefix='https://github.com/'+REPO+'/releases/download/'+tag+'/';
+    const name='Minternet-Windows-Portable-'+tag+'.exe';
+    const asset=assets.find(a=>a.name===name&&a.browser_download_url===prefix+name&&
+      Number(a.size)>=100000&&Number(a.size)<50000000);
+    const checksum=assets.find(a=>a.name==='SHA256SUMS.txt'&&a.browser_download_url===prefix+'SHA256SUMS.txt'&&Number(a.size)>0);
+    if(window.__TAURI__ && (!asset||!checksum))return null;
     return {
       version:clean(data.tag_name),tag:String(data.tag_name),
       notes:String(data.body||''),url:String(data.html_url||RELEASES),
-      downloadUrl:asset?.browser_download_url||null
+      downloadUrl:asset?.browser_download_url||null,checksumUrl:checksum?.browser_download_url||null
     };
   }
   async function request(path){
@@ -192,8 +199,10 @@
        !asset('SHA256SUMS.txt'))return null;
     return convertRelease(release);
   }
-  const preferredRelease=info=>readyFromPipeline&&
-    (!info||isNewer(readyFromPipeline.version,info.version))?readyFromPipeline:info;
+  const preferredRelease=info=>{
+    const best=readyFromPipeline&&(!info||isNewer(readyFromPipeline.version,info.version))?readyFromPipeline:info;
+    return best&&isNewer(best.version,installed)?best:null;
+  };
   async function refreshPipelineStatus(){
     if(pipelineCheck)return pipelineCheck;
     pipelineCheck=(async()=>{
@@ -201,7 +210,7 @@
       try{
         const result=await request(WINDOWS_RUNS);
         const runs=Array.isArray(result.data?.workflow_runs)?result.data.workflow_runs:[];
-        const run=runs.find(r=>r?.head_branch==='main');
+        const run=runs.find(r=>r?.head_sha===lastStatus?.sourceSha)||runs.find(r=>r?.head_branch==='main');
         let next=classifyPipelineRun(run,lastStatus?.sourceSha);
         if(next.kind==='publishing'){
           const tag=expectedTagForRun(run);
@@ -237,39 +246,29 @@
     if(!window.__TAURI__)return;
     const panel=document.createElement('div');panel.className='updates-live-pipeline';
     panel.dataset.state=pipeline.kind;
-    const header=document.createElement('div');header.className='updates-live-head';
-    const heading=document.createElement('strong');heading.textContent='Live Windows Update';
-    const phase=document.createElement('span');phase.textContent=pipeline.title;
-    phase.className='updates-live-phase';header.append(heading,phase);
-    const stages=document.createElement('div');stages.className='updates-live-steps';
-    const at={initiating:0,building:1,publishing:1,failed:1,ready:2,current:2};
-    const index=Object.prototype.hasOwnProperty.call(at,pipeline.kind)?at[pipeline.kind]:-1;
-    ['Initiating','Building','Ready'].forEach((name,i)=>{
-      const chip=document.createElement('span');chip.textContent=name;
-      chip.dataset.step=index<0||i>index?'waiting':i<index?'complete':
-        pipeline.kind==='failed'?'failed':'active';
-      stages.append(chip);
+    const phase=document.createElement('span');phase.className='updates-live-phase';
+    const short={initiating:'Queued',building:'Building',publishing:'Publishing',failed:'Build failed',ready:'Ready',current:'Current',pending:'Pending',unavailable:'Status unavailable',unknown:'Checking'};
+    phase.textContent=short[pipeline.kind]||pipeline.title;
+    phase.title=pipeline.detail||'';
+    const steps=document.createElement('div');steps.className='updates-live-steps';
+    const index=({initiating:0,building:1,publishing:1,failed:1,ready:2,current:2})[pipeline.kind]??-1;
+    ['Queued','Building','Ready'].forEach((name,i)=>{
+      const chip=document.createElement('span');chip.title=name;chip.setAttribute('aria-label',name);
+      chip.dataset.step=index<0||i>index?'waiting':i<index?'complete':pipeline.kind==='failed'?'failed':'active';
+      steps.append(chip);
     });
-    const note=document.createElement('div');note.className='updates-live-detail';
-    note.textContent=pipeline.detail||'';
-    const footer=document.createElement('div');footer.className='updates-live-foot';
-    const meta=document.createElement('span');meta.textContent=pipeline.meta||'';
-    footer.append(meta);
+    panel.append(phase,steps);
     if(pipeline.link){
-      const anchor=document.createElement('a');anchor.href=pipeline.link;
-      anchor.target='_blank';anchor.rel='noopener';anchor.textContent='View Build';
-      footer.append(anchor);
+      const anchor=document.createElement('a');anchor.href=pipeline.link;anchor.target='_blank';
+      anchor.rel='noopener';anchor.textContent='Build ↗';anchor.title=pipeline.meta||'View build';panel.append(anchor);
     }
-    const interval=document.createElement('div');interval.className='updates-live-refresh';
-    interval.textContent='Checks for new updates every '+pollSeconds+
-      (pollSeconds===1?' second':' seconds')+' · verified release feed';
-    panel.append(header,stages,note,footer,interval);el.append(panel);
+    el.append(panel);
   }
   async function checkForUpdate(){
     if(checking)return checking;
     checking=(async()=>{
-      await getInstalledVersion();
       try{
+        await getInstalledVersion();
         const found=await findPublishedRelease();
         if(found.unpublished){
           lastStatus={kind:'unpublished',message:'No verified Windows release is published yet.'};
@@ -307,112 +306,103 @@
     })().finally(()=>{checking=null;});
     return checking;
   }
-  async function applyUpdate(info){
-    if(window.__TAURI__){
-      if(!window.minternet?.command){
-        window.minternetToast?.('Native update service is unavailable.');
-        return;
-      }
-      const section=$('updatesSection');
-      if(section)renderSection(section,info,'Preparing verified update…');
-      let result;
-      try{result=await window.minternet.command('update-install');}
-      catch(error){result={message:'Update could not start. Retry from Updates. '+String(error?.message||error)};}
-      if(result?.message){
-        if(section)renderSection(section,info,result.message);
-        window.minternetToast?.(result.message);
-      }
-      // A separate native helper performs replacement/relaunch. Do not
-      // navigate away, fake installation, or open GitHub in another browser.
-      return;
-    }
-    // The web companion is deployed through GitHub Pages.
-    window.location.reload();
+  function redraw(){
+    const el=$('updatesSection');
+    if(el)renderSection(el,displayedRelease,lastStatus?.message||pipeline.detail,Boolean(manualCheck));
   }
-  // Compact Settings presentation retained from the modern Nov 13 interface.
-  // Never replace the verified native updater or its version comparison.
+  async function applyUpdate(info){
+    if(!window.__TAURI__){window.location.reload();return;}
+    if(installBusy||!info||!isNewer(info.version,installed))return;
+    if(!window.minternet?.command){window.minternetToast?.('Native update service unavailable.');return;}
+    installBusy=true;installState={kind:'checking',message:'Preparing update…'};
+    redraw();
+    try{
+      const result=await window.minternet.command('update-install');
+      if(result?.started!==true)throw Error(result?.message||'Native updater did not start.');
+    }catch(error){
+      installBusy=false;installState={kind:'error',message:String(error?.message||error)};
+      redraw();window.minternetToast?.(installState.message);
+    }
+  }
   function renderSection(el,info,status,checking=false){
+    // Polling must never replace a focused input or open release notes.
+    const focused=el.contains?.(document.activeElement)?document.activeElement:null;
+    if(focused?.id==='updatesPollSeconds')return;
+    if(focused?.matches?.('button,a,summary'))return;
+    const existingNotes=el.querySelector?.('.updates-release-notes');
+    if(existingNotes?.open)return;
     el.replaceChildren();
     const versions=document.createElement('div');versions.className='updates-versions';
     function versionRow(label,value){
       const row=document.createElement('div');row.className='updates-version-row';
       const caption=document.createElement('span');caption.textContent=label;
-      const number=document.createElement('strong');number.textContent=value;
+      const number=document.createElement('strong');number.textContent=value;number.title=value;
       row.append(caption,number);return row;
     }
-    versions.append(versionRow('Installed Version','v'+installed));
-    if(lastStatus?.releaseVersion)
-      versions.append(versionRow('Latest Published Release','v'+lastStatus.releaseVersion));
-    if(info)versions.append(versionRow('Available Update','v'+info.version));
-    if(lastStatus?.kind==='pending' && lastStatus.sourceSha)
-      versions.append(versionRow('Latest Source (Pending Release)',lastStatus.sourceSha.slice(0,8)));
+    const latest=info?.version||lastStatus?.releaseVersion;
+    versions.append(versionRow(latest===installed?'Installed · Latest':'Installed','v'+installed));
+    if(latest&&latest!==installed)versions.append(versionRow('Available','v'+latest));
     el.append(versions);
     renderPipeline(el);
-    // Control lives in Updates (not a separate global Settings menu). A
-    // change immediately reschedules the singleton background poll.
-    const pollRow=document.createElement('label');
-    pollRow.className='updates-poll-setting';
-    pollRow.setAttribute('for','updatesPollSeconds');
-    const pollLabel=document.createElement('span');
-    pollLabel.textContent='Check Every';
-    const pollInput=document.createElement('input');
-    pollInput.id='updatesPollSeconds';
-    pollInput.type='number';
-    pollInput.min=String(MIN_POLL_SECONDS);
-    pollInput.max=String(MAX_POLL_SECONDS);
-    pollInput.step='1';
-    pollInput.value=String(pollSeconds);
-    pollInput.setAttribute('inputmode','numeric');
-    pollInput.setAttribute('aria-label','Automatic update check interval in seconds');
-    pollInput.addEventListener('change',()=>{
-      const value=normalizePollSeconds(pollInput.value);
-      setPollSeconds(value);
-      pollInput.value=String(pollSeconds);
-    });
-    const unit=document.createElement('span');unit.textContent='seconds';
-    pollRow.append(pollLabel,pollInput,unit);
-    el.append(pollRow);
     const message=document.createElement('div');message.className='updates-current-status';
     message.setAttribute('role','status');message.setAttribute('aria-live','polite');
-    message.textContent=status||'';
-    message.dataset.state=checking?'checking':
-      lastStatus?.kind==='offline'?'error':
-      lastStatus?.kind==='unpublished'?'unpublished':
-      lastStatus?.kind==='pending'?'pending':
-      lastStatus?.kind==='verification-unknown'?'unknown':info?'available':'current';
+    const kind=installState?.kind||lastStatus?.kind;
+    const short=checking?'Checking releases…':info?(info.cached?'Last verified update available':'Update available'):
+      kind==='pending'?(pipeline.kind==='failed'?'Latest build failed':'New build pending'):
+      kind==='verified'?'Latest published release installed':kind==='unpublished'?'No verified Windows release':
+      kind==='verification-unknown'?'Release/build status unverified':kind==='offline'?'Connection unavailable':status||'Checking status…';
+    message.textContent=installState?.message||short;message.title=installState?.message||status||'';
+    message.dataset.state=installState?.kind==='error'||kind==='offline'?'error':checking||installBusy?'checking':info?'available':kind==='verified'?'current':'pending';
     el.append(message);
-    if(info?.notes){
-      const notes=document.createElement('details');notes.className='updates-release-notes';
-      const summary=document.createElement('summary');summary.textContent="What's New";
-      const body=document.createElement('p');body.textContent=info.notes;
-      notes.append(summary,body);el.append(notes);
-    }
-    if(lastStatus?.kind==='unpublished'){
-      const link=document.createElement('a');link.href=RELEASES;
-      link.target='_blank';link.rel='noopener';link.textContent='View GitHub Releases';
-      el.append(link);
-    }
     const controls=document.createElement('div');controls.className='updates-actions';
-    const check=document.createElement('button');check.type='button';
-    check.className='updates-check-button';
-    check.textContent=checking?'Checking…':'Check for Updates';
-    check.disabled=Boolean(checking);check.addEventListener('click',()=>{void mountSection(el);});
+    const check=document.createElement('button');check.type='button';check.className='updates-check-button';
+    check.textContent=checking?'Checking…':'Check Now';check.disabled=Boolean(checking||installBusy);
+    check.addEventListener('click',()=>{check.blur?.();void mountSection(el);});
     controls.append(check);
     if(info){
-      const update=document.createElement('button');update.type='button';
-      update.className='updates-install-button';
-      update.textContent=info.cached?'Install Last Verified Update':
-        window.__TAURI__?'Install & Restart · v'+info.version:'Get v'+info.version;
-      update.addEventListener('click',()=>{void applyUpdate(info);});controls.append(update);
+      const update=document.createElement('button');update.type='button';update.className='updates-install-button';
+      update.textContent=installBusy?'Installing…':installState?.kind==='error'?'Retry Install':window.__TAURI__?'Install & Restart':'Get Update';
+      update.disabled=installBusy||Boolean(checking);
+      update.addEventListener('click',()=>{update.blur?.();void applyUpdate(info);});controls.append(update);
     }
-    el.append(controls);
+    const pollRow=document.createElement('label');pollRow.className='updates-poll-setting';
+    pollRow.setAttribute('for','updatesPollSeconds');
+    const pollLabel=document.createElement('span');pollLabel.textContent='Every';
+    const pollInput=document.createElement('input');pollInput.id='updatesPollSeconds';
+    pollInput.type='number';pollInput.min=String(MIN_POLL_SECONDS);pollInput.max=String(MAX_POLL_SECONDS);
+    pollInput.step='1';pollInput.value=String(pollSeconds);pollInput.setAttribute('inputmode','numeric');
+    pollInput.setAttribute('aria-label','Automatic update check interval in seconds');
+    pollInput.addEventListener('change',()=>{setPollSeconds(normalizePollSeconds(pollInput.value));pollInput.value=String(pollSeconds);});
+    pollInput.addEventListener('blur',()=>{if(el.contains?.(pollInput))redraw();});
+    const unit=document.createElement('span');unit.textContent='s';pollRow.append(pollLabel,pollInput,unit);
+    controls.append(pollRow);el.append(controls);
+    const details=document.createElement('details');details.className='updates-details';details.open=detailsOpen;
+    const summary=document.createElement('summary');summary.textContent='Details';
+    details.append(summary);
+    details.addEventListener('toggle',()=>{detailsOpen=details.open;});
+    if(lastStatus?.sourceSha)details.append(versionRow('Source',lastStatus.sourceSha.slice(0,8)));
+    for(const value of [pipeline.meta,pipeline.detail,status]){
+      if(!value)continue;const p=document.createElement('p');p.textContent=value;details.append(p);
+    }
+    if(info?.notes){const notes=document.createElement('details');notes.className='updates-release-notes';
+      const title=document.createElement('summary');title.textContent="What's New";
+      const body=document.createElement('p');body.textContent=info.notes;notes.append(title,body);details.append(notes);}
+    const link=document.createElement('a');link.href=RELEASES;link.target='_blank';link.rel='noopener';link.textContent='GitHub Releases';
+    details.append(link);el.append(details);
   }
   async function mountSection(el){
-    renderSection(el,null,'Checking GitHub Releases…',true);
-    const info=await checkForUpdate();
-    await refreshPipelineStatus();
-    displayedRelease=preferredRelease(info);
-    renderSection(el,displayedRelease,lastStatus?.message||'Unable to verify update status.');
+    if(manualCheck)return manualCheck;
+    if(installBusy)return;
+    manualCheck=(async()=>{
+      renderSection(el,displayedRelease,'Checking GitHub Releases…',true);
+      // Avoid a slow automatic feed poll racing the manual result.
+      if(pollInFlight)await pollInFlight;
+      const info=await checkForUpdate();
+      await refreshPipelineStatus();
+      displayedRelease=preferredRelease(info);
+      if(displayedRelease&&!isDismissed(displayedRelease.version))mountRibbon(displayedRelease);
+    })().finally(()=>{manualCheck=null;renderSection(el,displayedRelease,lastStatus?.message||'Unable to verify update status.');});
+    return manualCheck;
   }
   function verifiedFeedRelease(value){
     if(!value||typeof value!=='object')return null;
@@ -472,6 +462,7 @@
   // This keeps 5s polling viable without exhausting GitHub's 60/hour API cap.
   async function refreshLiveFeed(el){
     if(pollInFlight)return pollInFlight;
+    if(manualCheck)return null;
     pollInFlight=(async()=>{
       const controller=new AbortController();
       const timeout=setTimeout(()=>controller.abort(),REQUEST_TIMEOUT);
@@ -498,9 +489,22 @@
         lastFeedPollAt=Date.now();
         if(signature===lastFeedSignature){
           if(stale&&!newerFeedRelease(release)){await fallbackLiveStatus();if(el)renderSection(el,displayedRelease,lastStatus?.message||pipeline.detail);}
+          // Pages publishes snapshots, not a continuously streaming status.
+          // Refresh active builds directly at a bounded cadence.
+          if(!stale&&['initiating','building','publishing','pending'].includes(pipeline.kind)&&Date.now()-lastDirectRunAt>=120000){
+            lastDirectRunAt=Date.now();await refreshPipelineStatus();
+            displayedRelease=preferredRelease(displayedRelease);
+            if(el)renderSection(el,displayedRelease,lastStatus?.message||pipeline.detail);
+            if(displayedRelease&&!isDismissed(displayedRelease.version))mountRibbon(displayedRelease);
+          }
           return release;
         }
         lastFeedSignature=signature;
+        // A delayed Pages snapshot must not replace newer direct knowledge.
+        if(release&&lastStatus?.releaseVersion&&isNewer(lastStatus.releaseVersion,release.version)){
+          if(stale)await fallbackLiveStatus();
+          return release;
+        }
         const newer=release&&isNewer(release.version,installed);
         if(release){
           const prior=cached();
@@ -620,10 +624,16 @@
   if(window.__TAURI__?.event?.listen){
     void window.__TAURI__.event.listen('minternet:update',event=>{
       const payload=event.payload||{};
+      if(!['checking','downloading','restarting','error'].includes(payload.kind))return;
+      installState={kind:payload.kind,message:String(payload.message||'')};
+      installBusy=payload.kind!=='error';
       const section=$('updatesSection');
       if(section){
         const status=section.querySelector('[role="status"]');
-        if(status)status.textContent=String(payload.message||'');
+        if(status){status.textContent=installState.message;status.title=installState.message;status.dataset.state=installBusy?'checking':'error';}
+        const button=section.querySelector('.updates-install-button');
+        if(button){button.disabled=installBusy;button.textContent=installBusy?'Installing…':'Retry Install';}
+        const check=section.querySelector('.updates-check-button');if(check)check.disabled=installBusy;
       }
       if(payload.kind==='error')window.minternetToast?.(String(payload.message||'Update failed'));
     }).catch(()=>{});
@@ -641,7 +651,7 @@
     const el=$('updatesSection');
     if(el){await mountSection(el);startPipelinePolling(el);}
     else await getInstalledVersion();
-    const info=preferredRelease(await checkForUpdate());
+    const info=el?displayedRelease:preferredRelease(await checkForUpdate());
     if(info&&!isDismissed(info.version))mountRibbon(info);
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>void init());
