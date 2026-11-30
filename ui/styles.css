@@ -2848,3 +2848,25 @@ html.minternet-startup-armed .startup-curtain{
 .bookmark-settings .updates-details{font-size:9px;color:#aaa9bf;line-height:1.3;}
 .bookmark-settings .updates-details summary{cursor:pointer;padding:1px 0;}
 .bookmark-settings .updates-details p{margin:3px 0;overflow-wrap:anywhere;}
+
+/* Shared compact Confluence controls, including the trusted device authorization form. */
+.confluence-popup.confluence-compact{width:min(236px,calc(100vw - 8px));padding:7px;gap:5px;}
+.confluence-compact .confluence-popup-state{display:flex;align-items:center;gap:5px;min-width:0;}
+.confluence-compact [data-dot]{display:block;width:7px;height:7px;border-radius:50%;background:currentColor;color:#aebad4;flex:none;}
+.confluence-compact[data-state="waiting"] [data-dot]{color:#e8b65b;}
+.confluence-compact[data-state="ready"] [data-dot]{color:#49d69a;}
+.confluence-compact[data-state="sharing"] [data-dot]{color:#ff656d;}
+.confluence-compact [data-account]{margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:9px;color:#aab6cd;}
+.confluence-compact [data-detail]{margin:0;font-size:10px;line-height:1.3;overflow-wrap:anywhere;color:#bfcbe2;}
+.confluence-compact [hidden]{display:none!important;}
+.screen-access-settings.confluence-compact{display:grid;gap:5px;padding:4px 1px;color:#e7edff;font-size:11px;}
+.confluence-compact .confluence-action-row{display:flex;align-items:center;gap:4px;flex-wrap:wrap;}
+.confluence-compact .confluence-action-row button{flex:1 1 auto;min-height:21px;min-width:0;padding:4px 6px;border:1px solid #53617d;border-radius:4px;background:#2d3449;color:#e7edff;font:inherit;font-size:10px;white-space:nowrap;cursor:pointer;text-align:center;}
+.confluence-compact .confluence-action-row button:hover:not(:disabled){background:#485474;}
+.confluence-compact .confluence-action-row button:disabled{opacity:.5;cursor:default;}
+.confluence-compact .confluence-action-row [data-primary],.confluence-compact [data-submit]{background:#51426f;border-color:#8570ad;}
+.confluence-compact[data-state="sharing"] [data-primary]{background:#63333d;border-color:#b36370;color:#ffdadc;}
+.confluence-compact [data-connect-form]{display:grid;grid-template-columns:1fr 1fr;gap:5px;padding-top:5px;border-top:1px solid #53617d;}
+.confluence-compact [data-connect-form] p,.confluence-compact [data-connect-form] .confluence-action-row{grid-column:1/-1;margin:0;font-size:10px;line-height:1.4;}
+.confluence-compact [data-connect-form] input{width:100%;min-width:0;height:23px;box-sizing:border-box;padding:3px 6px;border:1px solid #53617d;border-radius:4px;background:#202639;color:#e7edff;font:inherit;}
+#screenAccessIndicator[data-state="paused"]{color:#aebad4;}

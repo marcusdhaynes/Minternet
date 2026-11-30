@@ -1,7 +1,6 @@
 //! Confluence permission-based screen access host (Windows only).
 //!
-//! When the user signs in here once with their Somniel account and enables
-//! screen access, this module watches Supabase for Confluence screen
+//! When the user explicitly connects this device with their Somniel account, this module watches Supabase for Confluence screen
 //! requests from friends who already hold access permissions
 //! (app_confluence.screen_requests, created by the viewer's Access button).
 //! For each request it captures the desktop with the on-demand FFmpeg
@@ -9,8 +8,8 @@
 //! Opus), runs a WebRTC host peer, publishes the offer onto the request and
 //! streams until the viewer disconnects or the request is cancelled.
 //!
-//! The host user never clicks anything per session: the one-time sign-in
-//! plus explicit local persistent-host opt-in and the friend's standing Confluence privileges are the consent.
+//! The host user never clicks anything per session: explicit device connection
+//! and the friend's standing Confluence privileges are the consent.
 //! No website can invoke this module; it is controlled only from the
 //! trusted browser chrome (Settings -> Confluence screen access). The
 //! Supabase refresh token is stored in Windows Credential Manager via
@@ -215,6 +214,9 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
     match name{
         "screen-access-get"=>Ok(snapshot(app)),
         "screen-access-sign-in"=>{
+            if !cfg!(windows)||value.get("consentVersion").and_then(Value::as_u64)!=Some(3){
+                return Err("Explicit local device authorization is required.".into());
+            }
             let email=value.get("email").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let password=value.get("password").and_then(Value::as_str).unwrap_or("");
             if email.is_empty()||password.is_empty(){
@@ -223,7 +225,8 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
             let generation={
                 let state=app.state::<ScreenAccessState>();
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
-                inner.enabled=false;inner.ready=false;inner.generation=inner.generation.wrapping_add(1);
+                inner.enabled=false;inner.ready=false;inner.hosting=false;inner.viewer.clear();
+                inner.generation=inner.generation.wrapping_add(1);
                 inner.auth_generation=inner.auth_generation.wrapping_add(1);
                 inner.access_token.clear();inner.access_expires_at=0;inner.account_id.clear();inner.email.clear();
                 super::device_secrets::remove(SECRET_KIND)?;
@@ -236,12 +239,19 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
                 let state=app.state::<ScreenAccessState>();
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
                 if inner.auth_generation!=generation{return Err("Sign-in was cancelled".into());}
-                inner.enabled=false;
+                inner.enabled=true;
                 inner.generation=inner.generation.wrapping_add(1);
                 inner.email=email;
             }
-            save_config(app)?;
-            set_status(app,"Signed in. Enable persistent hosting once to allow approved friends.",false,"");
+            if let Err(e)=save_config(app){
+                if let Ok(mut inner)=app.state::<ScreenAccessState>().0.lock(){
+                    inner.enabled=false;inner.ready=false;
+                    inner.generation=inner.generation.wrapping_add(1);
+                }
+                let _=config_path(app).and_then(|p|std::fs::remove_file(p).map_err(|e|e.to_string()));
+                return Err(e);
+            }
+            set_status(app,"Checking host connectivity…",false,"");
             Ok(snapshot(app))
         },
         "screen-access-sign-out"=>{
