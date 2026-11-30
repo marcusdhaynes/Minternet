@@ -328,7 +328,8 @@
     // Polling must never replace a focused input or open release notes.
     const focused=el.contains?.(document.activeElement)?document.activeElement:null;
     if(focused?.id==='updatesPollSeconds')return;
-    if(focused?.matches?.('button,a,summary'))return;
+    const focusSelector=focused?.classList?.contains('updates-check-button')?'.updates-check-button':
+      focused?.classList?.contains('updates-install-button')?'.updates-install-button':null;
     const existingNotes=el.querySelector?.('.updates-release-notes');
     if(existingNotes?.open)return;
     el.replaceChildren();
@@ -341,7 +342,7 @@
     }
     const latest=info?.version||lastStatus?.releaseVersion;
     versions.append(versionRow(latest===installed?'Installed · Latest':'Installed','v'+installed));
-    if(latest&&latest!==installed)versions.append(versionRow('Available','v'+latest));
+    if(latest&&latest!==installed)versions.append(versionRow(isNewer(latest,installed)?'Available':'Published','v'+latest));
     el.append(versions);
     renderPipeline(el);
     const message=document.createElement('div');message.className='updates-current-status';
@@ -386,9 +387,10 @@
     }
     if(info?.notes){const notes=document.createElement('details');notes.className='updates-release-notes';
       const title=document.createElement('summary');title.textContent="What's New";
-      const body=document.createElement('p');body.textContent=info.notes;notes.append(title,body);details.append(notes);}
+      const body=document.createElement('p');body.textContent=info.notes;notes.append(title,body);notes.addEventListener('toggle',()=>{if(!notes.open)redraw();});details.append(notes);}
     const link=document.createElement('a');link.href=RELEASES;link.target='_blank';link.rel='noopener';link.textContent='GitHub Releases';
     details.append(link);el.append(details);
+    if(focusSelector)el.querySelector?.(focusSelector)?.focus?.({preventScroll:true});
   }
   async function mountSection(el){
     if(manualCheck)return manualCheck;
@@ -417,7 +419,7 @@
     return {
       version:value.version,tag,notes:String(value.notes||'').slice(0,2000),
       url:String(value.url||RELEASES),downloadUrl:value.downloadUrl,
-      sourceSha:value.sourceSha
+      sourceSha:value.sourceSha,checksumUrl:value.checksumUrl
     };
   }
   // Pages is an optimization, not a dependency. Direct checks remain
