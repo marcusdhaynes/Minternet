@@ -315,7 +315,9 @@
       }
       const section=$('updatesSection');
       if(section)renderSection(section,info,'Preparing verified update…');
-      const result=await window.minternet.command('update-install');
+      let result;
+      try{result=await window.minternet.command('update-install');}
+      catch(error){result={message:'Update could not start. Retry from Updates. '+String(error?.message||error)};}
       if(result?.message){
         if(section)renderSection(section,info,result.message);
         window.minternetToast?.(result.message);

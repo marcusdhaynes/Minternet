@@ -12,7 +12,7 @@
   section.className='screen-access-settings';
   section.innerHTML=`
     <h3 style="margin:14px 0 6px">Confluence screen access</h3>
-    <p style="margin:0 0 8px;max-width:52ch">Sign in with the same Somniel account as Confluence and explicitly enable persistent hosting once on this device. While Minternet is running, individually approved friends can connect through Access, including after restarting the browser. Sharing includes the desktop and system sound when available. Use the toolbar indicator to stop sharing at any time.</p>
+    <p style="margin:0 0 8px;max-width:52ch">Sign in with the same Somniel account as Confluence and explicitly enable persistent hosting once on this device. While Minternet is running, individually approved friends can connect through Access, including after restarting the browser. Sharing includes the desktop and system sound when available. While actively sharing, use the toolbar indicator to stop. To take the host offline at any time, uncheck persistent hosting here.</p>
     <div class="screen-access-form">
       <label style="display:block;margin:6px 0">Email
         <input id="screenAccessEmail" type="email" autocomplete="username"
@@ -45,7 +45,7 @@
     signOut.disabled=!state.signedIn;
     enabled.checked=!!state.enabled;
     enabled.disabled=!state.signedIn||state.supported===false;
-    if(indicator){indicator.hidden=!state.enabled&&!state.hosting;indicator.textContent=state.hosting?'● Sharing · Stop':state.ready?'● Host online · Stop':'● Host waiting · Stop';indicator.title=state.hosting?'Screen sharing with '+(state.viewer||'an approved friend')+' — click to stop':'Persistent Confluence hosting enabled — click to take offline';indicator.style.color=state.hosting?'#ff5757':state.ready?'#36b37e':'#d5a44b';}
+    if(indicator){indicator.hidden=!state.hosting;indicator.textContent='● Sharing';indicator.title='Screen sharing with '+(state.viewer||'an approved friend')+' — click to stop';indicator.style.color='#ff5757';}
     status.textContent=state.hosting
       ? `${state.viewer||'A friend'} is viewing this screen now.`
       : (state.status||'');

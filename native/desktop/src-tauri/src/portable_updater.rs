@@ -93,16 +93,14 @@ fn fetch_newest_published()->Result<Value,String>{
     // claim "up to date" based on an all-draft page.
     let mut candidates=Vec::new();
     let mut errors=Vec::new();
-    match remote(API).and_then(|response|response.into_json::<Value>()
-        .map_err(|err|format!("Invalid release metadata: {err}"))){
+    match remote_json(API){
         Ok(value)=>candidates.push(value),
         Err(error)=>errors.push(error),
     }
     let mut verified_pages=0u8;
     for page in 1..=10{
         let endpoint=format!("{RELEASE_LIST_API}&page={page}");
-        match remote(&endpoint).and_then(|response|response.into_json::<Value>()
-            .map_err(|err|format!("Invalid release metadata: {err}"))){
+        match remote_json(&endpoint){
             Ok(Value::Array(items))=>{
                 let has_verified=items.iter().any(installable);
                 let last_page=items.len()<100;
@@ -126,11 +124,88 @@ fn fetch_newest_published()->Result<Value,String>{
     )
 }
 fn remote(url:&str)->Result<ureq::Response,String>{
-    ureq::get(url)
+    let asset=url.starts_with("https://github.com/");
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(12))
+        .timeout_read(Duration::from_secs(45))
+        .timeout_write(Duration::from_secs(20))
+        .build().get(url)
         .set("User-Agent","Minternet-Portable-Updater")
-        .set("Accept","application/vnd.github+json")
-        .timeout(Duration::from_secs(30))
+        .set("Accept",if asset{"application/octet-stream"}else{"application/vnd.github+json"})
+        .timeout(Duration::from_secs(if asset{300}else{45}))
         .call().map_err(|e|format!("GitHub request failed: {e}"))
+}
+// Use the Windows-supplied HTTPS client as an independent transport fallback.
+// Do not read user curl configuration or allow insecure protocols/redirects.
+// The existing exact filename, executable header and SHA-256 checks still gate execution.
+#[cfg(windows)]
+fn system_curl(url:&str,limit:u64)->Result<Command,String>{
+    use std::os::windows::process::CommandExt;
+    if !url.starts_with("https://api.github.com/repos/marcusdhaynes/Minternet/releases")
+        && !url.starts_with("https://github.com/marcusdhaynes/Minternet/releases/download/"){
+        return Err("Untrusted update endpoint".into());
+    }
+    let root=std::env::var_os("SystemRoot").ok_or("Windows directory unavailable")?;
+    let mut command=Command::new(PathBuf::from(root).join("System32").join("curl.exe"));
+    command.creation_flags(0x08000000);
+    command.args(["-q","--fail","--silent","--show-error","--location",
+        "--proto","=https","--proto-redir","=https","--connect-timeout","12",
+        "--max-time","300","--max-filesize",&limit.to_string(),
+        "--user-agent","Minternet-Portable-Updater","--url",url]);
+    Ok(command)
+}
+fn remote_bytes(url:&str,limit:u64)->Result<Vec<u8>,String>{
+    let primary=(||{
+        let mut data=Vec::new();
+        remote(url)?.into_reader().take(limit+1).read_to_end(&mut data)
+            .map_err(|e|format!("GitHub response interrupted: {e}"))?;
+        if data.len() as u64>limit{return Err("Update response exceeds size limit".into());}
+        Ok(data)
+    })();
+    match primary {
+        Ok(data)=>Ok(data),
+        Err(error)=>{
+            #[cfg(windows)] {
+                let output=system_curl(url,limit)?.output()
+                    .map_err(|e|format!("{error}; Windows HTTPS fallback unavailable: {e}"))?;
+                if !output.status.success() || output.stdout.len() as u64>limit{
+                    return Err(format!("{error}; Windows HTTPS fallback failed: {}",String::from_utf8_lossy(&output.stderr).trim()));
+                }
+                return Ok(output.stdout);
+            }
+            #[cfg(not(windows))]
+            Err(error)
+        }
+    }
+}
+fn remote_json(url:&str)->Result<Value,String>{
+    serde_json::from_slice(&remote_bytes(url,16_000_000)?)
+        .map_err(|e|format!("Invalid release metadata: {e}"))
+}
+#[cfg(windows)]
+fn download_exe(app:&AppHandle,url:&str,path:&Path)->Result<u64,String>{
+    let primary=(||{
+        let mut response=remote(url)?.into_reader().take(MAX_EXE+1);
+        let mut output=fs::File::create(path).map_err(|e|e.to_string())?;
+        let bytes=std::io::copy(&mut response,&mut output).map_err(|e|format!("Download interrupted: {e}"))?;
+        output.flush().map_err(|e|e.to_string())?;
+        if !(100_000..=MAX_EXE).contains(&bytes){return Err("Downloaded EXE has an invalid size".into());}
+        Ok(bytes)
+    })();
+    match primary {
+        Ok(bytes)=>Ok(bytes),
+        Err(error)=>{
+            let _=fs::remove_file(path);
+            report(app,"downloading","Connection interrupted. Retrying with Windows HTTPS…");
+            let output=system_curl(url,MAX_EXE)?.arg("--output").arg(path).output()
+                .map_err(|e|format!("{error}; Windows HTTPS fallback unavailable: {e}"))?;
+            if !output.status.success(){
+                let _=fs::remove_file(path);
+                return Err(format!("{error}; Windows HTTPS fallback failed: {}",String::from_utf8_lossy(&output.stderr).trim()));
+            }
+            fs::metadata(path).map(|m|m.len()).map_err(|e|e.to_string())
+        }
+    }
 }
 fn sha256_file(path:&Path)->Result<String,String>{
     let mut file=fs::File::open(path).map_err(|e|e.to_string())?;
@@ -175,18 +250,17 @@ fn prepare(app:&AppHandle)->Result<(),String>{
     let release=fetch_newest_published()?;
     let (name,url,hash_url)=latest_asset(&release)?;
     report(app,"downloading","Downloading verified Windows update…");
-    let hashes=remote(&hash_url)?.into_string()
+    let hashes=String::from_utf8(remote_bytes(&hash_url,65_536)?)
         .map_err(|e|format!("Cannot read release checksum: {e}"))?;
     let expected=expected_hash(&hashes,&name)?;
     let folder=std::env::temp_dir().join(format!("Minternet-update-{}-{}",std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()));
     fs::create_dir_all(&folder).map_err(|e|e.to_string())?;
     let staged=folder.join("Minternet-update-helper.exe");
-    let mut response=remote(&url)?.into_reader().take(MAX_EXE+1);
-    let mut output=fs::File::create(&staged).map_err(|e|e.to_string())?;
-    let bytes=std::io::copy(&mut response,&mut output).map_err(|e|e.to_string())?;
-    output.flush().map_err(|e|e.to_string())?;
-    drop(output);
+    let bytes=download_exe(app,&url,&staged).map_err(|error|{
+        let _=fs::remove_dir_all(&folder);
+        error
+    })?;
     if !(100_000..=MAX_EXE).contains(&bytes){
         let _=fs::remove_file(&staged);
         return Err("Downloaded EXE has an invalid size".into());
