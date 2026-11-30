@@ -2387,6 +2387,16 @@ fn visible_split(app:&tauri::AppHandle)->Vec<u32>{
     if !list.contains(&b.active_id){return Vec::new();}
     list.into_iter().filter(|id|b.tabs.iter().any(|t|t.id==*id && t.url!=HOME)).take(4).collect()
 }
+// A visible supertab member is foreground content even when another pane owns focus.
+fn foreground_tab_ids(app:&tauri::AppHandle)->Vec<u32>{
+    let split=visible_split(app);
+    if split.len()>1{return split;}
+    app.state::<Mutex<Browser>>().lock().ok()
+        .and_then(|b|b.active().map(|t|t.id)).into_iter().collect()
+}
+fn is_foreground_tab(app:&tauri::AppHandle,id:u32)->bool{
+    foreground_tab_ids(app).contains(&id)
+}
 // Child WebView2 windows have their own OS z-order. CSS z-index alone cannot
 // paint above a later-created website WebView. On Windows WRY creates each
 // top-level child controller with the WRY_WEBVIEW class; the browser chrome
@@ -3020,18 +3030,16 @@ fn schedule_startup_bounds_reconciliation(app:&tauri::AppHandle){
                 // The probe reads an allowlisted bitmask only (no page data).
                 #[cfg(windows)]
                 if cycles % (if cycles < 60 { 15 } else { 3 }) == 0 {
-                    let candidate = {
+                    let foreground=foreground_tab_ids(&task);
+                    let candidates = {
                         let state = task.state::<Mutex<Browser>>();
-                        state.lock().ok().and_then(|browser| {
-                            browser.active().and_then(|tab| {
-                                if !tab.loading && is_real_page_url(&tab.url)
-                                    && tab.view.is_some() {
-                                    Some((tab.id, tab.url.clone()))
-                                } else { None }
-                            })
-                        })
+                        state.lock().ok().map(|browser|browser.tabs.iter()
+                            .filter(|tab|foreground.contains(&tab.id)&&!tab.loading
+                                &&is_real_page_url(&tab.url)&&tab.view.is_some())
+                            .map(|tab|(tab.id,tab.url.clone())).collect::<Vec<_>>())
+                            .unwrap_or_default()
                     };
-                    if let Some((id, url)) = candidate {
+                    for (id, url) in candidates {
                         render_health::schedule_blank_probe(&task,id,url.clone());
                         // DOM health cannot see a DirectComposition texture
                         // that has turned white while the webpage is alive.
@@ -3253,12 +3261,13 @@ fn recover_stalled_site_if_url(app:&tauri::AppHandle,id:u32,
                                expected_url:&str,reason:&'static str){
     #[cfg(windows)]
     {
+        let active=is_foreground_tab(app,id);
         let current={
             let state=app.state::<Mutex<Browser>>();
             let Ok(b)=state.lock() else{return};
             let Some(tab)=b.tabs.iter().find(|tab|tab.id==id)else{return};
-            if tab.url!=expected_url||!is_real_page_url(&tab.url){return;}
-            let active=b.active_id==id;
+            if tab.url!=expected_url||!is_real_page_url(&tab.url)||
+                (tab.secret_id.is_some()&&!tab.secret_revealed){return;}
             if matches!(reason,"blank-document"|"visual-white")&&
                 (!active||tab.loading){return;}
             (tab.url.clone(),tab.view.clone(),active)
@@ -4120,8 +4129,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                     }
                     // A completed navigation can still display an unrepainted
                     // WebView2 surface. Restore its bounds without reloading.
-                    let is_active=for_load.state::<Mutex<Browser>>().lock().ok()
-                        .is_some_and(|browser|browser.active_id==id);
+                    let is_active=is_foreground_tab(&for_load,id);
                     // Layout/shows from inside a WebView2 load callback can
                     // re-enter its COM controller. Queue a repaint instead.
                     if is_active {
@@ -4578,9 +4586,15 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     }
     let background=browser.active_id!=id;
     drop(browser);
-    // An unselected new WebView must never cover the current page, even when
-    // display_active skips a no-op visibility refresh for the selected tab.
-    if background {let _=created.hide();}
+    // A newly created pane may reuse a stale label after a renderer failure.
+    // Force the next layout to apply actual pane bounds and Show(), even if
+    // the geometry/visibility cache still describes the former controller.
+    if let Ok(mut cache)=app.state::<Mutex<LayoutCache>>().lock(){
+        cache.shown.remove(created.label());
+        cache.size_and_home=None;
+    }
+    // All visible split members are foreground; unrelated tabs remain hidden.
+    if background&&!is_foreground_tab(app,id){let _=created.hide();}
     #[cfg(windows)]
     attach_split_pane_focus(app,id,&created);
     Ok(())
@@ -5534,16 +5548,23 @@ fn activated(app: &tauri::AppHandle) -> Result<(), String> {
     };
     // Even activation of a suspended Secret Tab never loads it.
     if pending_secret {display_active(app);return Ok(());}
-    if url != HOME && !view_exists {
-        navigate_tab(app, id, Some(tauri::Url::parse(&url).map_err(|e| e.to_string())?), false)?;
-    } else { display_active(app); }
-    // Restored split members are lazy-loaded together when their supertab is
-    // opened. Keep the selected pane active; never load unrelated background tabs.
     let members=visible_split(app);
+    if url != HOME && !view_exists {
+        let result=tauri::Url::parse(&url).map_err(|e|e.to_string())
+            .and_then(|target|navigate_tab(app,id,Some(target),false));
+        if let Err(error)=result{
+            if members.len()<2{return Err(error);}
+            // One unavailable pane must not prevent its siblings from starting.
+            eprintln!("Could not restore selected supertab pane {id}: {error}");
+        }
+    } else { display_active(app); }
+    // Start each restored visible pane without waiting for another site's load.
+    // Keep the selected pane active; never load unrelated background tabs.
     let missing={
         let state=app.state::<Mutex<Browser>>();
         let b=state.lock().map_err(|e|e.to_string())?;
-        b.tabs.iter().filter(|t|members.contains(&t.id)&&t.id!=id&&t.view.is_none()&&t.url!=HOME&&t.secret_id.is_none())
+        b.tabs.iter().filter(|t|members.contains(&t.id)&&t.id!=id&&t.url!=HOME&&t.secret_id.is_none()
+            &&t.view.as_deref().is_none_or(|label|app.get_webview(label).is_none()))
             .map(|t|(t.id,t.url.clone())).collect::<Vec<_>>()
     };
     let restored_companions=!missing.is_empty();
@@ -9121,6 +9142,51 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Ok(json!({"ok":true}));
         }
         "reload" => {
+            let members=visible_split(&app);
+            if members.len()>1{
+                // Refresh a supertab as a unit. Native reload dispatches
+                // asynchronously; never wait for one pane's network response
+                // before starting the next. Keep individual context-menu
+                // reload-tab behavior unchanged.
+                let pages={
+                    let state=app.state::<Mutex<Browser>>();
+                    let mut b=state.lock().map_err(|e|e.to_string())?;
+                    members.iter().filter_map(|id|{
+                        let tab=b.tabs.iter_mut().find(|t|t.id==*id)?;
+                        if tab.url==HOME||(tab.secret_id.is_some()&&!tab.secret_revealed){return None;}
+                        tab.loading=true;
+                        Some((tab.id,tab.url.clone(),tab.view.clone(),tab.tor))
+                    }).collect::<Vec<_>>()
+                };
+                notify(&app);
+                let mut failures=0usize;
+                for (id,url,label,tor) in pages{
+                    let result=(||->Result<(),String>{
+                        // Never route a Tor pane through ordinary networking.
+                        #[cfg(any(windows,target_os="linux"))]
+                        if tor{tor_transport::proxy_url(id)?;}
+                        #[cfg(not(any(windows,target_os="linux")))]
+                        if tor{return Err("Tor is unavailable on this platform".into());}
+                        if let Some(view)=label.as_deref().and_then(|label|app.get_webview(label)){
+                            if view.reload().is_ok(){return Ok(());}
+                        }
+                        let target=tauri::Url::parse(&url).map_err(|e|e.to_string())?;
+                        if !matches!(target.scheme(),"http"|"https"){return Err("Invalid pane address".into());}
+                        navigate_tab(&app,id,Some(target),false)
+                    })();
+                    if result.is_err(){
+                        failures+=1;
+                        if let Ok(mut b)=app.state::<Mutex<Browser>>().lock(){
+                            if let Some(tab)=b.tabs.iter_mut().find(|t|t.id==id){tab.loading=false;}
+                        }
+                    }
+                }
+                invalidate_layout(&app);
+                display_active(&app);
+                schedule_page_bounds_reconciliation(&app);
+                return Ok(json!({"ok":failures==0,"failedPanes":failures,
+                    "message":if failures>0{format!("{failures} pane(s) could not refresh; other panes were reloaded.")}else{String::new()}}));
+            }
             let (id,url,label)={
                 let state=app.state::<Mutex<Browser>>();
                 let b=state.lock().map_err(|e|e.to_string())?;

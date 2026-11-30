@@ -150,10 +150,11 @@ const SAFE_TO_RESTART:&str=r#"(() => {
 })()"#;
 
 fn match_active(app:&tauri::AppHandle,id:u32,url:&str)->Option<String>{
+    if !super::is_foreground_tab(app,id){return None;}
     let storage=app.state::<Mutex<super::Browser>>();
     let browser=storage.lock().ok()?;
-    let tab=browser.active()?;
-    if browser.active_id!=id||tab.url!=url||tab.loading||
+    let tab=browser.tabs.iter().find(|tab|tab.id==id)?;
+    if tab.url!=url||tab.loading||
         tab.private||tab.tor||tab.secret_id.is_some()||
         !super::is_real_page_url(url){return None;}
     tab.view.clone()

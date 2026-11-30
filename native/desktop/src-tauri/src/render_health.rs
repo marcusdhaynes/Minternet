@@ -215,9 +215,9 @@ pub fn schedule_blank_probe(app:&tauri::AppHandle,id:u32,expected_url:String){
             let _=owner.run_on_main_thread(move||{
                 smoke_stage("probe-wait");
                 let label={
+                    if !super::is_foreground_tab(&task,id){smoke_stage("inactive");return;}
                     let store=task.state::<Mutex<super::Browser>>();
                     let Ok(browser)=store.lock() else{return};
-                    if browser.active_id!=id{smoke_stage("inactive");return;}
                     let Some(tab)=browser.tabs.iter().find(|tab|tab.id==id)else{return};
                     if tab.url!=expected{smoke_stage("url-changed");return;}
                     if tab.loading{smoke_stage("loading");return;}
