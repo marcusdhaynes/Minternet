@@ -162,6 +162,7 @@ button:focus-visible, input:focus-visible, a:focus-visible {
   gap: 0;
 }
 .history-controls .icon-btn { font-size: 16px; }
+#screenAccessIndicator[hidden] { display: none !important; }
 .icon-btn:disabled { opacity: .3; cursor: default; background: transparent; }
 .address-wrap {
   display: flex;
