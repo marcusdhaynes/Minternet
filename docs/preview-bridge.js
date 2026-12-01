@@ -197,6 +197,11 @@ if (!window.minternet) {
         void window.minternet.command('close',activeId);
       }
     });
+    // A gallery-only entry point: show the real Somniel homepage in a browser tab.
+    if(new URLSearchParams(location.search).get('somnielPreview')==='somniel'){
+      if(!current())addTab();
+      go('https://somniel.com/');
+    }
     emit();
   });
 }
