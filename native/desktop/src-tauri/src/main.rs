@@ -2532,13 +2532,25 @@ fn refresh_layout(app: &tauri::AppHandle) {
                 position: LogicalPosition::new(x,y).into(),
                 size: LogicalSize::new(w.max(1.0),h.max(1.0)).into(),
             };
-            if view.set_bounds(bounds).is_err() { applied = false; }
-            notify_native_compositor(&view);
+            let scale=window.scale_factor().unwrap_or(1.0).max(0.1);
+            let same=match (view.position(),view.size()){
+                (Ok(p),Ok(s))=>[(p.x as f64-x*scale).abs(),(p.y as f64-y*scale).abs(),
+                    (s.width as f64-w*scale).abs(),(s.height as f64-h*scale).abs()]
+                    .iter().all(|d|*d<=2.0),
+                _=>false
+            };
+            if !same{
+                if view.set_bounds(bounds).is_err() { applied = false; }
+                notify_native_compositor(&view);
+            }
         } else {
             applied = false;
         }
     }
-    let split_controls=if split_count>1&&!overlay_open{positions.as_slice()}else{&[]};
+    // Avoid creating auxiliary WebView2 controllers while the actual
+    // restored site controllers are still being constructed.
+    let all_panes_created=visible_labels.iter().all(|label|app.get_webview(label).is_some());
+    let split_controls=if split_count>1&&!overlay_open&&all_panes_created{positions.as_slice()}else{&[]};
     update_split_badges(app,&window,split_controls,width,available,top);
     update_split_dividers(app,&window,split_controls,width,available,top);
     if overlay_open { raise_chrome_above_site(app); }
@@ -3086,7 +3098,7 @@ fn split_smoke_progress(visible:usize,painted:usize,white:usize,recovered:usize,
 #[cfg(windows)]
 fn split_smoke_pass(){
     let path=std::env::temp_dir().join(format!("minternet-supertab-render-{}.ok",std::process::id()));
-    let _=std::fs::write(path,"PASS: four restored supertab HTTPS panes independently painted, detected injected white frames, and recovered verified DOM and nonwhite captures");
+    let _=std::fs::write(path,"PASS: four restored supertab fixture panes independently painted, detected injected white frames, and recovered verified DOM and nonwhite captures");
 }
 #[cfg(windows)]
 fn repair_missing_split_members(app:&tauri::AppHandle){
@@ -3109,7 +3121,11 @@ fn repair_missing_split_members(app:&tauri::AppHandle){
         });
         if allowed{
             if let Ok(target)=tauri::Url::parse(&url){
-                let _=navigate_tab(app,id,Some(target),false);
+                if navigate_tab(app,id,Some(target),false).is_err(){
+                    if let Ok(mut b)=app.state::<Mutex<Browser>>().lock(){
+                        if let Some(t)=b.tabs.iter_mut().find(|t|t.id==id){t.loading=false;}
+                    }
+                }
             }
         }
     }
@@ -9553,8 +9569,8 @@ fn main() {
             // Windows window is visible. Cover it with trusted native chrome
             // until its WebView2 surface has produced a usable painted frame.
             #[cfg(windows)]
-            let initial_site=if real_launch ||
-                std::env::args().any(|a|a=="--minternet-last-active-smoke"){
+            let initial_site=if visible_split(app.handle()).len()<2 &&
+                (real_launch || std::env::args().any(|a|a=="--minternet-last-active-smoke")){
                 app.state::<Mutex<Browser>>().lock().ok()
                     .and_then(|b|b.active().filter(|t|
                         t.url!=HOME && !t.private && !t.tor &&

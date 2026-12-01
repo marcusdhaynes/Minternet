@@ -6,7 +6,7 @@ use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND,POINT,RECT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, SetWindowPos, IsWindowVisible, ShowWindow, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+    GetClientRect, GetWindowRect, GetParent, SetWindowPos, IsWindowVisible, ShowWindow, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
 
@@ -40,7 +40,10 @@ fn different(a:Bounds,b:Bounds)->bool{
 fn correct(hwnd:HWND,parent:HWND,controller:&ICoreWebView2Controller,
            wanted:Bounds)->bool{
     let [x,y,w,h]=wanted;
-    if w<1||h<1{return false;}
+    if w<1||h<1||hwnd==parent{return false;}
+    // Coordinates are relative to the actual immediate parent. Never
+    // resize a top-level window or another nested controller as a pane.
+    if unsafe{GetParent(hwnd)}.ok()!=Some(parent){return false;}
     let mut fixed=false;
     let mut host_moved=false;
     let mut viewport_resized=false;
@@ -99,7 +102,8 @@ pub fn raise_split_control(view:&tauri::Webview){
     use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP,SWP_NOMOVE,SWP_NOSIZE};
     let _=view.with_webview(|native|{
         let mut hwnd=HWND::default();
-        if unsafe{native.controller().ParentWindow(&mut hwnd)}.is_ok(){
+        if unsafe{native.controller().ParentWindow(&mut hwnd)}.is_ok()
+            && unsafe{GetParent(hwnd)}.is_ok(){
             let _=unsafe{SetWindowPos(hwnd,Some(HWND_TOP),0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE)};
         }
     });

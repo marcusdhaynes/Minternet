@@ -323,7 +323,7 @@ static SPLIT_RECOVERED:OnceLock<Mutex<std::collections::HashSet<u32>>>=OnceLock:
 static SPLIT_FAULT_INJECTED:AtomicBool=AtomicBool::new(false);
 fn split_smoke_fixture(app:&tauri::AppHandle,url:&str)->bool{
     std::env::args().any(|a|a=="--minternet-supertab-render-smoke") &&
-    url.starts_with("https://example.com/?minternet-split=") &&
+    url.starts_with("http://127.0.0.1:18764/pane-") &&
     super::visible_split(app).len()==4
 }
 fn split_smoke_white(app:&tauri::AppHandle,id:u32,url:&str){
@@ -334,7 +334,7 @@ fn split_smoke_painted(app:&tauri::AppHandle,id:u32,url:&str){
     if !split_smoke_fixture(app,url){return;}
     let Some(view)=app.get_webview(&format!("tab-{id}"))else{return};
     let injected=SPLIT_FAULT_INJECTED.load(Ordering::Acquire);
-    let _=view.eval_with_callback("document.readyState==='complete' && document.body.innerText.includes('Example Domain') && !document.getElementById('minternet-ci-split-mask')",move|reply|{
+    let _=view.eval_with_callback(r#"Boolean(document.readyState==='complete' && document.getElementById('minternet-fixture')?.textContent===('Minternet pane '+location.pathname.split('-').pop().split('.')[0]) && !document.getElementById('minternet-ci-split-mask'))"#,move|reply|{
         if reply.trim()!="true"{split_trace(id,"painted-dom-not-ready");return;}
         split_trace(id,"painted-dom-verified");
         if !injected{
@@ -368,7 +368,9 @@ pub fn start_split_smoke(app:&tauri::AppHandle){
                 }
                 for (index,(id,url)) in pages.into_iter().enumerate(){
                     if let Some(view)=task.get_webview(&format!("tab-{id}")){
-                        let _=view.eval("if(document.body && document.body.innerText.includes('Example Domain'))document.documentElement.style.background='#28416a'");
+                        // A local fixture provides a genuine colored body.
+                        // Do not manufacture a painted result in the probe.
+                        super::native_surface::ensure_visible(&view);
                     }
                     schedule(&task,id,url,300+index as u64*350);
                 }
