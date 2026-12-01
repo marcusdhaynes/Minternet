@@ -6219,7 +6219,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     }
     #[cfg(any(windows,target_os="linux"))]
     if matches!(name.as_str(),
-        "navigate"|"activate"|"reload"|"reload-tab"|"back"|"forward"|
+        "navigate"|"activate"|"reload-tab"|"back"|"forward"|
         "navigation-history-jump"|"home"|"prepare-tab") {
         let id={
             let store=app.state::<Mutex<Browser>>();
@@ -6228,7 +6228,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 value.as_u64().map(|n|n as u32).unwrap_or(browser.active_id)
             }else{browser.active_id}
         };
-        if id!=0 && !(name=="reload" && visible_split(&app).len()>1){
+        if id!=0{
             // Recover a missing listener before any page or history operation.
             // A failed repair returns an error; no navigation can bypass Tor.
             let _=restore_tor_proxy(&app,id,false).await?;
@@ -9213,58 +9213,32 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Ok(json!({"ok":true}));
         }
         "reload" => {
-            let members=visible_split(&app);
-            if members.len()>1{
-                // Refresh a supertab as a unit. Native reload dispatches
-                // asynchronously; never wait for one pane's network response
-                // before starting the next. Keep individual context-menu
-                // reload-tab behavior unchanged.
-                let pages={
-                    let state=app.state::<Mutex<Browser>>();
-                    let mut b=state.lock().map_err(|e|e.to_string())?;
-                    members.iter().filter_map(|id|{
-                        let tab=b.tabs.iter_mut().find(|t|t.id==*id)?;
-                        if tab.url==HOME||(tab.secret_id.is_some()&&!tab.secret_revealed){return None;}
-                        tab.loading=true;
-                        Some((tab.id,tab.url.clone(),tab.view.clone(),tab.tor))
-                    }).collect::<Vec<_>>()
-                };
-                notify(&app);
-                let mut failures=0usize;
-                for (id,url,label,tor) in pages{
-                    let result=(||->Result<(),String>{
-                        // Never route a Tor pane through ordinary networking.
-                        #[cfg(any(windows,target_os="linux"))]
-                        if tor{tor_transport::proxy_url(id)?;if !tor_transport::network_ready(){return Err("Tor connection is not ready".into());}}
-                        #[cfg(not(any(windows,target_os="linux")))]
-                        if tor{return Err("Tor is unavailable on this platform".into());}
-                        if let Some(view)=label.as_deref().and_then(|label|app.get_webview(label)){
-                            if view.reload().is_ok(){return Ok(());}
-                        }
-                        let target=tauri::Url::parse(&url).map_err(|e|e.to_string())?;
-                        if !matches!(target.scheme(),"http"|"https"){return Err("Invalid pane address".into());}
-                        navigate_tab(&app,id,Some(target),false)
-                    })();
-                    if result.is_err(){
-                        failures+=1;
-                        if let Ok(mut b)=app.state::<Mutex<Browser>>().lock(){
-                            if let Some(tab)=b.tabs.iter_mut().find(|t|t.id==id){tab.loading=false;}
-                        }
-                    }
-                }
-                invalidate_layout(&app);
-                display_active(&app);
-                schedule_page_bounds_reconciliation(&app);
-                return Ok(json!({"ok":failures==0,"failedPanes":failures,
-                    "message":if failures>0{format!("{failures} pane(s) could not refresh; other panes were reloaded.")}else{String::new()}}));
-            }
+            // Manual refresh always targets the focused pane, even in a
+            // supertab. Independent automatic render recovery remains active.
             let (id,url,label)={
                 let state=app.state::<Mutex<Browser>>();
                 let b=state.lock().map_err(|e|e.to_string())?;
                 let tab=b.active().ok_or("No active tab to reload")?;
+                if tab.secret_id.is_some()&&!tab.secret_revealed{
+                    return Err("Press the privacy eye before loading this Secret Tab".into());
+                }
                 (tab.id,tab.url.clone(),tab.view.clone())
             };
             if url==HOME{return Ok(json!({"ok":true}));}
+            let _=&label;
+            // Bind the action to the original focused ID before awaiting Tor.
+            // A later focus change must not refresh a different pane.
+            #[cfg(any(windows,target_os="linux"))]
+            let label={
+                let _=restore_tor_proxy(&app,id,false).await?;
+                let state=app.state::<Mutex<Browser>>();
+                let b=state.lock().map_err(|e|e.to_string())?;
+                let tab=b.tabs.iter().find(|t|t.id==id).ok_or("Tab was closed")?;
+                if tab.url!=url||(tab.secret_id.is_some()&&!tab.secret_revealed){
+                    return Ok(json!({"ok":true,"cancelled":true}));
+                }
+                tab.view.clone()
+            };
             // A second Refresh within five seconds rebuilds the child WebView.
             // This recovers a stuck/white WebView2 controller that reports a
             // successful reload yet displays no content. The normal first

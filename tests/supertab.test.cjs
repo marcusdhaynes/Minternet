@@ -131,9 +131,10 @@ test('native pane focus changes the active tab without navigating or stealing fo
  assert.doesNotMatch(focus,/navigate_tab\(|display_active\(|set_focus\(/);
  assert.match(native,/attach_split_pane_focus\(app,id,&created\)/);
  const reload=native.slice(native.indexOf('        "reload" => {'),native.indexOf('        "privacy" => {'));
- assert.match(reload,/let members=visible_split\(&app\)/);
- assert.match(reload,/if members\.len\(\)>1/);
  assert.match(reload,/let \(id,url,label\)=\{[\s\S]*?b.active\(\)/);
+ assert.doesNotMatch(reload,/visible_split\(|members\.iter\(|for \(id,url,label,tor\)/);
+ assert.match(reload,/restore_tor_proxy\(&app,id,false\)/);
+ assert.match(reload,/find\(\|t\|t.id==id\)/);
 });
 
 

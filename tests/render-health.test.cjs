@@ -101,15 +101,16 @@ test('real GPU process loss rebinds the compositor without discarding user data'
  assert.match(surface,/controller\.SetBounds\(original\)/);
 });
 
-test('supertab refresh dispatches each visible pane and isolates failures',()=>{
+test('manual supertab refresh reloads only the focused pane; automatic recovery is independent',()=>{
  const main=read('native/desktop/src-tauri/src/main.rs');
  const reload=main.slice(main.indexOf('        "reload" => {'),main.indexOf('        "privacy" => {'));
- assert.match(reload,/let members=visible_split\(&app\)/);
- assert.match(reload,/members\.iter\(\)\.filter_map/);
- assert.match(reload,/for \(id,url,label,tor\) in pages/);
+ assert.match(reload,/b\.active\(\)/);
+ assert.doesNotMatch(reload,/visible_split\(|members\.iter\(|failedPanes|for \(id,url,label,tor\)/);
  assert.match(reload,/view\.reload\(\)\.is_ok\(\)/);
- assert.match(reload,/failures\+=1/);
- assert.match(reload,/tor_transport::proxy_url\(id\)/);
+ assert.match(reload,/navigate_tab\(&app,id,Some\(target\),false\)/);
+ assert.match(reload,/restore_tor_proxy\(&app,id,false\)/);
+ assert.match(reload,/tab\.url!=url/);
+ assert.match(reload,/tab\.secret_id\.is_some\(\)&&!tab\.secret_revealed/);
 });
 test('foreground split members receive independent render recovery',()=>{
  const main=read('native/desktop/src-tauri/src/main.rs');
