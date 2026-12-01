@@ -533,12 +533,15 @@ mod tests{
             "assets":[
               {"name":format!("Minternet-Windows-Portable-v0.3.0-build.{n}-g12345678.exe"),
                "browser_download_url":format!(
-                "https://github.com/marcusdhaynes/Minternet/releases/download/v0.3.0-build.{n}-g12345678/minternet.exe")},
+                "https://github.com/marcusdhaynes/Minternet/releases/download/v0.3.0-build.{n}-g12345678/Minternet-Windows-Portable-v0.3.0-build.{n}-g12345678.exe")},
               {"name":"SHA256SUMS.txt",
-               "browser_download_url":"https://github.com/marcusdhaynes/Minternet/releases/download/v0.3.0-build/checksums.txt"}
+               "browser_download_url":format!("https://github.com/marcusdhaynes/Minternet/releases/download/v0.3.0-build.{n}-g12345678/SHA256SUMS.txt")}
             ]
         });
-        let candidates=vec![make(101),make(104),make(102)];
+        let mut invalid=make(999);
+        invalid["assets"][1]["browser_download_url"]=json!("https://github.com/marcusdhaynes/Minternet/releases/download/wrong-tag/SHA256SUMS.txt");
+        assert!(!installable(&invalid));
+        let candidates=vec![make(101),make(104),make(102),invalid];
         let highest=newest_installable(&candidates).unwrap();
         assert_eq!(highest["tag_name"],"v0.3.0-build.104-g12345678");
     }
