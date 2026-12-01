@@ -45,7 +45,8 @@ test('visual white-surface check is independent of DOM health and survives blank
  assert.match(main,/render_visual::schedule\(&task,id,url,800\)/);
  assert.match(visual,/CapturePreviewCompletedHandler::create/);
  assert.match(visual,/COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG/);
- assert.match(visual,/fully_white\(&pixels\)/);
+ assert.match(visual,/let Some\(white\)=classify_preview\(&pixels\)else\{return;\}/);
+ assert.match(visual,/classify_preview\(png:&\[u8\]\)->Option<bool>/);
  assert.match(visual,/stage==1[\s\S]*force_compositor_rebind/);
  assert.match(visual,/stage>=2[\s\S]*SAFE_TO_RESTART/);
  assert.match(visual,/white_seen\(id,&url,white\)/);
@@ -57,6 +58,10 @@ test('visual white-surface check is independent of DOM health and survives blank
 test('no capture pixels or visited URLs are persisted by the visual checker',()=>{
  assert.doesNotMatch(visual,/fs::write|std::fs::write|OpenOptions|document\.cookie|localStorage/);
  assert.match(visual,/MAX_CAPTURE_BYTES/);
+ assert.match(visual,/super::split_smoke_progress\(ids\.len\(\),painted,white,recovered\)/);
+ const diagnostic=chunk('fn split_smoke_progress(', 'fn split_smoke_pass(');
+ assert.match(diagnostic,/--minternet-supertab-render-smoke/);
+ assert.doesNotMatch(diagnostic,/url|pixels|cookie|localStorage/);
  assert.match(visual,/SAFE_TO_RESTART/);
  assert.match(visual,/tab\.private\|\|tab\.tor\|\|tab\.secret_id\.is_some\(\)/);
 });

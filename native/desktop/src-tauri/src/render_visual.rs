@@ -367,8 +367,7 @@ pub fn start_split_smoke(app:&tauri::AppHandle){
                 let painted=count(&SPLIT_PAINTED);
                 let white=count(&SPLIT_WHITE);
                 let recovered=count(&SPLIT_RECOVERED);
-                let progress=std::env::temp_dir().join(format!("minternet-supertab-render-{}.stage",std::process::id()));
-                let _=std::fs::write(progress,format!("visible={} painted={painted} white={white} recovered={recovered}",ids.len()));
+                super::split_smoke_progress(ids.len(),painted,white,recovered);
                 if recovered==4{
                     super::split_smoke_pass();
                 }
