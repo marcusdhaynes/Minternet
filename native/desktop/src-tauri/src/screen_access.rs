@@ -309,8 +309,11 @@ pub fn start(app:AppHandle){
 
 #[cfg(windows)]
 fn poll_loop(app:AppHandle){
+    // A failed capture attempt must not monopolize the queue of approved friends.
+    let mut retry_after=std::collections::HashMap::<String,std::time::Instant>::new();
     loop{
-        std::thread::sleep(std::time::Duration::from_secs(4));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        retry_after.retain(|_,until|*until>std::time::Instant::now());
         let (enabled,hosting,generation)={
             let state=app.state::<ScreenAccessState>();
             let locked=state.0.lock();
@@ -325,17 +328,20 @@ fn poll_loop(app:AppHandle){
         };
         let Ok(rows)=rpc(&token,"confluence_browser_request_list",json!({})) else{update_ready(&app,generation,false,"Host offline: signaling unavailable.");continue};
         if !local_authorized(&app,generation){continue;}
-        update_ready(&app,generation,true,"Online · approved friends can connect.");
         // Check standing grants once per queue scan, then revalidate the actual
         // selected request before starting capture. No request grants access.
         let Ok(contacts)=rpc(&token,"confluence_contacts_v3",json!({})) else{
             update_ready(&app,generation,false,"Host offline: privileges could not be verified.");continue;
         };
         if !local_authorized(&app,generation){continue;}
+        update_ready(&app,generation,true,"Online · approved friends can connect.");
         for (id,contact,name) in pending_requests(&rows){
             if !local_authorized(&app,generation){break;}
-            if !has_grant(&contacts,contact)||authorized_request(&app,generation,id,contact).is_err(){continue;}
+            if retry_after.contains_key(id)||!has_grant(&contacts,contact){continue;}
+            let Ok(row)=authorized_request(&app,generation,id,contact) else{continue;};
+            if row.get("offer")!=Some(&Value::Null)||row.get("answer")!=Some(&Value::Null){continue;}
             tauri::async_runtime::block_on(session::run(app.clone(),id.to_owned(),name.to_owned(),contact.to_owned(),generation));
+            retry_after.insert(id.to_owned(),std::time::Instant::now()+std::time::Duration::from_secs(8));
             break;
         }
     }
@@ -517,7 +523,8 @@ mod session{
         }
     }
     async fn run_inner(app:&AppHandle,request_id:&str,viewer:&str,contact:&str,generation:u64)->Result<(),String>{
-        authorized_request(app,generation,request_id,contact)?;
+        let request=authorized_request(app,generation,request_id,contact)?;
+        if request.get("offer")!=Some(&Value::Null)||request.get("answer")!=Some(&Value::Null){return Err("Request already handled by a host".into());}
         let ffmpeg=ffmpeg_path(app)?;
         // Video capture: DXGI (ddagrab) first, GDI (gdigrab) fallback.
         let (_placeholder_tx,mut video_rx)=tokio::sync::mpsc::channel::<Vec<u8>>(1);
