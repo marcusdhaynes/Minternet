@@ -3079,7 +3079,7 @@ fn schedule_startup_bounds_reconciliation(app:&tauri::AppHandle){
 #[cfg(windows)]
 fn split_smoke_pass(){
     let path=std::env::temp_dir().join(format!("minternet-supertab-render-{}.ok",std::process::id()));
-    let _=std::fs::write(path,"PASS: four restored supertab HTTPS panes produced independent nonwhite captures and verified DOM");
+    let _=std::fs::write(path,"PASS: four restored supertab HTTPS panes independently painted, detected injected white frames, and recovered verified DOM and nonwhite captures");
 }
 #[cfg(windows)]
 fn repair_missing_split_members(app:&tauri::AppHandle){

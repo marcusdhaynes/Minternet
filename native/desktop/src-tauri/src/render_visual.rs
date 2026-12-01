@@ -168,6 +168,7 @@ fn handle_visual_result(app:tauri::AppHandle,id:u32,url:String,white:bool){
     }
     super::startup_smoke_stage(if white{"visual-preview-white"}
         else{"visual-preview-painted"});
+    if white{split_smoke_white(&app,id,&url);}
     if !white{
         split_smoke_painted(&app,id,&url);
         // Native window startup is protected by an opaque Chrome curtain.
@@ -305,20 +306,35 @@ pub fn schedule(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
 // Real four-pane startup fixture: require each distinct restored HTTPS
 // document to produce a nonwhite captured frame with verified page DOM.
 static SPLIT_PAINTED:OnceLock<Mutex<std::collections::HashSet<u32>>>=OnceLock::new();
+static SPLIT_WHITE:OnceLock<Mutex<std::collections::HashSet<u32>>>=OnceLock::new();
+static SPLIT_RECOVERED:OnceLock<Mutex<std::collections::HashSet<u32>>>=OnceLock::new();
+static SPLIT_FAULT_INJECTED:AtomicBool=AtomicBool::new(false);
+fn split_smoke_fixture(app:&tauri::AppHandle,url:&str)->bool{
+    std::env::args().any(|a|a=="--minternet-supertab-render-smoke") &&
+    url.starts_with("https://example.com/?minternet-split=") &&
+    super::visible_split(app).len()==4
+}
+fn split_smoke_white(app:&tauri::AppHandle,id:u32,url:&str){
+    if !SPLIT_FAULT_INJECTED.load(Ordering::Acquire)||!split_smoke_fixture(app,url){return;}
+    if let Ok(mut ids)=SPLIT_WHITE.get_or_init(||Mutex::new(std::collections::HashSet::new())).lock(){ids.insert(id);}
+}
 fn split_smoke_painted(app:&tauri::AppHandle,id:u32,url:&str){
-    if !std::env::args().any(|a|a=="--minternet-supertab-render-smoke"){return;}
-    if !url.starts_with("https://example.com/?minternet-split=")||super::visible_split(app).len()!=4{return;}
+    if !split_smoke_fixture(app,url){return;}
     let Some(view)=app.get_webview(&format!("tab-{id}"))else{return};
-    let _=view.eval_with_callback("document.readyState==='complete' && document.body.innerText.includes('Example Domain')",move|reply|{
-        if reply.trim()=="true"{
+    let injected=SPLIT_FAULT_INJECTED.load(Ordering::Acquire);
+    let _=view.eval_with_callback("document.readyState==='complete' && document.body.innerText.includes('Example Domain') && !document.getElementById('minternet-ci-split-mask')",move|reply|{
+        if reply.trim()!="true"{return;}
+        if !injected{
             if let Ok(mut ids)=SPLIT_PAINTED.get_or_init(||Mutex::new(std::collections::HashSet::new())).lock(){ids.insert(id);}
+        }else if SPLIT_WHITE.get().and_then(|m|m.lock().ok()).is_some_and(|ids|ids.contains(&id)){
+            if let Ok(mut ids)=SPLIT_RECOVERED.get_or_init(||Mutex::new(std::collections::HashSet::new())).lock(){ids.insert(id);}
         }
     });
 }
 pub fn start_split_smoke(app:&tauri::AppHandle){
     let owner=app.clone();
     std::thread::spawn(move||{
-        for _ in 0..30{
+        for _ in 0..65{
             std::thread::sleep(Duration::from_secs(1));
             let task=owner.clone();
             let _=owner.run_on_main_thread(move||{
@@ -326,15 +342,23 @@ pub fn start_split_smoke(app:&tauri::AppHandle){
                 if ids.len()!=4{return;}
                 let pages=task.state::<Mutex<super::Browser>>().lock().ok().map(|b|
                     b.tabs.iter().filter(|t|ids.contains(&t.id)&&!t.loading).map(|t|(t.id,t.url.clone())).collect::<Vec<_>>()).unwrap_or_default();
+                let all_painted=SPLIT_PAINTED.get().and_then(|m|m.lock().ok()).is_some_and(|p|ids.iter().all(|id|p.contains(id)));
+                if all_painted&&pages.len()==4&&!SPLIT_FAULT_INJECTED.swap(true,Ordering::AcqRel){
+                    for (id,_) in &pages{
+                        if let Some(view)=task.get_webview(&format!("tab-{id}")){
+                            // An opaque white overlay reproduces the exact
+                            // symptom while leaving the original DOM intact.
+                            let _=view.eval(r#"(()=>{const m=document.createElement('div');m.id='minternet-ci-split-mask';m.style.cssText='position:fixed;inset:0;background:white;z-index:2147483647;pointer-events:none';document.documentElement.append(m)})()"#);
+                        }
+                    }
+                }
                 for (id,url) in pages{
                     if let Some(view)=task.get_webview(&format!("tab-{id}")){
-                        // A distinctive fixture background makes capture proof
-                        // independent of Example Domain's changing light CSS.
                         let _=view.eval("if(document.body && document.body.innerText.includes('Example Domain'))document.documentElement.style.background='#28416a'");
                     }
                     schedule(&task,id,url,300);
                 }
-                if SPLIT_PAINTED.get().and_then(|m|m.lock().ok()).is_some_and(|p|ids.iter().all(|id|p.contains(id))){
+                if SPLIT_RECOVERED.get().and_then(|m|m.lock().ok()).is_some_and(|p|ids.iter().all(|id|p.contains(id))){
                     super::split_smoke_pass();
                 }
             });
