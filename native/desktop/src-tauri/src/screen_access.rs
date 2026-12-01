@@ -621,9 +621,12 @@ mod session{
         }else{None};
         let ended=Arc::new(AtomicBool::new(false));
         let ended_cb=Arc::clone(&ended);
+        let connected=Arc::new(AtomicBool::new(false));
+        let connected_cb=Arc::clone(&connected);
         let disconnect_since=Arc::new(Mutex::new(None::<std::time::Instant>));
         let disconnect_cb=Arc::clone(&disconnect_since);
         peer.on_peer_connection_state_change(Box::new(move|s|{
+            connected_cb.store(s==RTCPeerConnectionState::Connected,Ordering::Relaxed);
             if matches!(s,RTCPeerConnectionState::Failed|RTCPeerConnectionState::Closed){
                 ended_cb.store(true,Ordering::Relaxed);
             }
@@ -683,10 +686,14 @@ mod session{
                 ..Default::default()}).await;
         }
         let mut audio_rx=audio_rx;
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30*60);
+        // Only an established, continuously authorized peer renews its lease.
+        // No fixed total session duration; a failed initial handshake still times out.
+        let handshake_deadline=std::time::Instant::now()+std::time::Duration::from_secs(35);
+        let mut ever_connected=false;
+        let mut next_renewal=std::time::Instant::now();
         let mut check=tokio::time::interval(std::time::Duration::from_secs(2));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        while !ended.load(Ordering::Relaxed)&&std::time::Instant::now()<deadline&&local_authorized(app,generation){
+        while !ended.load(Ordering::Relaxed)&&local_authorized(app,generation){
             tokio::select!{
                 frame=video_rx.recv()=>{
                     match frame{
@@ -719,6 +726,19 @@ mod session{
                     // Independent interval cannot be starved by continuous video frames.
                     let app2=app.clone();let rid=request_id.to_string();let cid=contact.to_string();
                     if !matches!(tokio::task::spawn_blocking(move||authorized_request(&app2,generation,&rid,&cid)).await,Ok(Ok(_))){break;}
+                    if connected.load(Ordering::Relaxed){
+                        ever_connected=true;
+                        if std::time::Instant::now()>=next_renewal{
+                            let app2=app.clone();let rid=request_id.to_string();
+                            let renewed=tokio::task::spawn_blocking(move||{
+                                if !local_authorized(&app2,generation){return Err("Local hosting disabled".to_owned());}
+                                let token=access_token(&app2)?;
+                                rpc(&token,"confluence_browser_session_renew",json!({"p_id":rid}))
+                            }).await;
+                            if !matches!(renewed,Ok(Ok(Value::Bool(true)))){return Err("Session renewal or authorization failed".into());}
+                            next_renewal=std::time::Instant::now()+std::time::Duration::from_secs(60);
+                        }
+                    }else if !ever_connected&&std::time::Instant::now()>=handshake_deadline{return Err("Viewer connection handshake timed out".into());}
                     // A brief network interruption is not a deliberate host stop.
                     // Keep the existing peer alive for a bounded grace period,
                     // while continuing to verify permissions on every tick.
