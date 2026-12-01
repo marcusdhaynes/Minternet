@@ -190,7 +190,12 @@ pub fn action(app:&AppHandle,source:&str,id:&str,op:&str)->Result<Value,String>{
             hosts.insert(id.to_owned(),Running::spawn(&d)?);
         }
         let response=hosts.get_mut(id).ok_or("Native extension not running")?.call(op);
-        if response.is_err(){hosts.remove(id);}
+        if response.is_err(){
+            hosts.remove(id);
+            if matches!(op,"pause"|"disconnect"){
+                if let Ok(path)=approval_file(app,id){let _=fs::remove_file(path);}
+            }
+        }
         response
     };
     let mut response=result?;

@@ -80,6 +80,8 @@ jobs:
           node --check ../../ui/tab-blank-zones.js
           node --check ../../ui/downloads-ui.js
           node --check ../../ui/extensions-ui.js
+          node --check ../../ui/native-extension-ui.js
+          node --test ../../tests/native-extension-companion.test.cjs
           node --check ../../ui/settings-sections.js
           node --check ../../ui/vault-auto-lock.js
           node --test ../../tests/vault-auto-lock.test.cjs ../../tests/password-lock-preferences.test.cjs

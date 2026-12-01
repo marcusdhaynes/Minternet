@@ -57,7 +57,7 @@ test('Crash recovery retains saved tabs but avoids reopening the failed renderer
   assert.match(startup,/if recovery_launch \{[\s\S]*?browser\.active_id=0/);
   assert.doesNotMatch(startup,/browser\.tabs\.clear\(|SplitArchive.*\.clear\(/);
   assert.match(main,/--minternet-recovery/);
-  assert.match(startup,/let initial_site=if real_launch/);
+  assert.match(startup,/let initial_site=if visible_split\(app.handle\(\)\).len\(\)<2/);
   assert.match(startup,/cache\.overlay_open=true/);
   assert.match(main,/\.visible\(!startup_gate\)/);
   assert.match(main,/finish_restored_chrome/);
