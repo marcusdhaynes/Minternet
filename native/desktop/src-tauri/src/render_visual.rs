@@ -82,7 +82,8 @@ fn read_preview(stream:&IStream)->Option<Vec<u8>>{
             return None;
         }
         result.extend_from_slice(&buffer[..received as usize]);
-        if received<buffer.len() as u32{break;}
+        // COM streams may return short reads before EOF. Read until zero;
+        // otherwise a valid preview can be silently truncated.
     }
     Some(result)
 }
@@ -245,24 +246,27 @@ pub fn schedule(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
         let worker=task.clone();
         let _=task.run_on_main_thread(move||{
             let Some(label)=match_active(&worker,id,&url) else{
+                split_trace(id,"ineligible");
                 super::white_smoke_stage("preview-inactive");return;
             };
             let Some(token)=begin_capture(id) else{
                 super::white_smoke_stage("preview-pending");return;
             };
             let Some(view)=worker.get_webview(&label) else{
+                split_trace(id,"missing-controller");
                 super::white_smoke_stage("preview-no-view");
                 clear_pending(id,token);return;
             };
+            split_trace(id,"capture-requested");
             let expected=url.clone();
             let app=worker.clone();
             let result=view.with_webview(move|native|{
                 let Ok(core)=(unsafe{native.controller().CoreWebView2()})else{
-                    super::white_smoke_stage("preview-no-core");
+                    split_trace(id,"no-core");super::white_smoke_stage("preview-no-core");
                     clear_pending(id,token);return
                 };
                 let Ok(stream)=(unsafe{CreateStreamOnHGlobal(HGLOBAL::default(),true)})else{
-                    super::white_smoke_stage("preview-no-stream");
+                    split_trace(id,"no-stream");super::white_smoke_stage("preview-no-stream");
                     clear_pending(id,token);return
                 };
                 let callback_stream=stream.clone();
@@ -270,7 +274,7 @@ pub fn schedule(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
                     let pixels=if status.is_ok(){
                         read_preview(&callback_stream)
                     }else{
-                        super::white_smoke_stage("preview-callback-error");
+                        split_trace(id,"capture-callback-error");super::white_smoke_stage("preview-callback-error");
                         None
                     };
                     // An expired callback from a previously destroyed
@@ -281,7 +285,8 @@ pub fn schedule(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
                         let completed=app.clone();
                         let uri=expected.clone();
                         std::thread::spawn(move||{
-                            let Some(white)=classify_preview(&pixels)else{return;};
+                            let Some(white)=classify_preview(&pixels)else{split_trace(id,"invalid-preview");return;};
+                            split_trace(id,if white{"white-preview"}else{"painted-preview"});
                             let on_main=completed.clone();
                             let _=completed.run_on_main_thread(move||
                                 handle_visual_result(on_main,id,uri,white));
@@ -294,7 +299,7 @@ pub fn schedule(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
                 if unsafe{core.CapturePreview(
                     COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
                     &stream,&callback)}.is_err(){
-                    super::white_smoke_stage("preview-capture-error");
+                    split_trace(id,"capture-error");super::white_smoke_stage("preview-capture-error");
                     clear_pending(id,token);
                 }
             });
@@ -307,6 +312,11 @@ pub fn schedule(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
 }
 // Real four-pane startup fixture: require each distinct restored HTTPS
 // document to produce a nonwhite captured frame with verified page DOM.
+static SPLIT_TRACE:OnceLock<Mutex<HashMap<u32,&'static str>>>=OnceLock::new();
+fn split_trace(id:u32,phase:&'static str){
+    if !std::env::args().any(|a|a=="--minternet-supertab-render-smoke"){return;}
+    if let Ok(mut stages)=SPLIT_TRACE.get_or_init(||Mutex::new(HashMap::new())).lock(){stages.insert(id,phase);}
+}
 static SPLIT_PAINTED:OnceLock<Mutex<std::collections::HashSet<u32>>>=OnceLock::new();
 static SPLIT_WHITE:OnceLock<Mutex<std::collections::HashSet<u32>>>=OnceLock::new();
 static SPLIT_RECOVERED:OnceLock<Mutex<std::collections::HashSet<u32>>>=OnceLock::new();
@@ -325,7 +335,8 @@ fn split_smoke_painted(app:&tauri::AppHandle,id:u32,url:&str){
     let Some(view)=app.get_webview(&format!("tab-{id}"))else{return};
     let injected=SPLIT_FAULT_INJECTED.load(Ordering::Acquire);
     let _=view.eval_with_callback("document.readyState==='complete' && document.body.innerText.includes('Example Domain') && !document.getElementById('minternet-ci-split-mask')",move|reply|{
-        if reply.trim()!="true"{return;}
+        if reply.trim()!="true"{split_trace(id,"painted-dom-not-ready");return;}
+        split_trace(id,"painted-dom-verified");
         if !injected{
             if let Ok(mut ids)=SPLIT_PAINTED.get_or_init(||Mutex::new(std::collections::HashSet::new())).lock(){ids.insert(id);}
         }else if SPLIT_WHITE.get().and_then(|m|m.lock().ok()).is_some_and(|ids|ids.contains(&id)){
@@ -342,8 +353,9 @@ pub fn start_split_smoke(app:&tauri::AppHandle){
             let _=owner.run_on_main_thread(move||{
                 let ids=super::visible_split(&task);
                 if ids.len()!=4{return;}
-                let pages=task.state::<Mutex<super::Browser>>().lock().ok().map(|b|
-                    b.tabs.iter().filter(|t|ids.contains(&t.id)&&!t.loading).map(|t|(t.id,t.url.clone())).collect::<Vec<_>>()).unwrap_or_default();
+                let all_pages=task.state::<Mutex<super::Browser>>().lock().ok().map(|b|
+                    b.tabs.iter().filter(|t|ids.contains(&t.id)).map(|t|(t.id,t.url.clone(),t.loading,t.view.is_some())).collect::<Vec<_>>()).unwrap_or_default();
+                let pages=all_pages.iter().filter(|(_,_,loading,_)|!*loading).map(|(id,url,_,_)|(*id,url.clone())).collect::<Vec<_>>();
                 let all_painted=SPLIT_PAINTED.get().and_then(|m|m.lock().ok()).is_some_and(|p|ids.iter().all(|id|p.contains(id)));
                 if all_painted&&pages.len()==4&&!SPLIT_FAULT_INJECTED.swap(true,Ordering::AcqRel){
                     for (id,_) in &pages{
@@ -354,11 +366,11 @@ pub fn start_split_smoke(app:&tauri::AppHandle){
                         }
                     }
                 }
-                for (id,url) in pages{
+                for (index,(id,url)) in pages.into_iter().enumerate(){
                     if let Some(view)=task.get_webview(&format!("tab-{id}")){
                         let _=view.eval("if(document.body && document.body.innerText.includes('Example Domain'))document.documentElement.style.background='#28416a'");
                     }
-                    schedule(&task,id,url,300);
+                    schedule(&task,id,url,300+index as u64*350);
                 }
                 // Fixed numeric diagnostics, no URLs or page content. Make
                 // the release gate report exactly which phase failed.
@@ -367,7 +379,10 @@ pub fn start_split_smoke(app:&tauri::AppHandle){
                 let painted=count(&SPLIT_PAINTED);
                 let white=count(&SPLIT_WHITE);
                 let recovered=count(&SPLIT_RECOVERED);
-                super::split_smoke_progress(ids.len(),painted,white,recovered);
+                let trace=SPLIT_TRACE.get().and_then(|m|m.lock().ok());
+                let diagnostics=all_pages.iter().map(|(id,_,loading,view)|
+                    format!("pane={id} loading={loading} controller={view} phase={}",trace.as_ref().and_then(|m|m.get(id).copied()).unwrap_or("not-probed"))).collect::<Vec<_>>().join("; ");
+                super::split_smoke_progress(ids.len(),painted,white,recovered,&diagnostics);
                 if recovered==4{
                     super::split_smoke_pass();
                 }

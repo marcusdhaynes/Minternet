@@ -3065,11 +3065,12 @@ fn schedule_startup_bounds_reconciliation(app:&tauri::AppHandle){
                             .map(|tab|(tab.id,tab.url.clone())).collect::<Vec<_>>())
                             .unwrap_or_default()
                     };
-                    for (id, url) in candidates {
+                    for (index,(id, url)) in candidates.into_iter().enumerate() {
                         render_health::schedule_blank_probe(&task,id,url.clone());
-                        // DOM health cannot see a DirectComposition texture
-                        // that has turned white while the webpage is alive.
-                        render_visual::schedule(&task,id,url,800);
+                        // Stagger sibling captures to avoid a burst of simultaneous
+                        // WebView2 PNG encoding and compositor work.
+                        let delay=800+index as u64*350;
+                        render_visual::schedule(&task,id,url,delay);
                     }
                 }
             });
@@ -3077,10 +3078,10 @@ fn schedule_startup_bounds_reconciliation(app:&tauri::AppHandle){
     });
 }
 #[cfg(windows)]
-fn split_smoke_progress(visible:usize,painted:usize,white:usize,recovered:usize){
+fn split_smoke_progress(visible:usize,painted:usize,white:usize,recovered:usize,diagnostics:&str){
     if !std::env::args().any(|a|a=="--minternet-supertab-render-smoke"){return;}
     let progress=std::env::temp_dir().join(format!("minternet-supertab-render-{}.stage",std::process::id()));
-    let _=std::fs::write(progress,format!("visible={visible} painted={painted} white={white} recovered={recovered}"));
+    let _=std::fs::write(progress,format!("visible={visible} painted={painted} white={white} recovered={recovered}; {diagnostics}"));
 }
 #[cfg(windows)]
 fn split_smoke_pass(){
@@ -5640,7 +5641,14 @@ fn activated(app: &tauri::AppHandle) -> Result<(), String> {
     };
     let restored_companions=!missing.is_empty();
     for (pane,address) in missing{
-        if let Ok(target)=tauri::Url::parse(&address){let _=navigate_tab(app,pane,Some(target),false);}
+        if let Ok(target)=tauri::Url::parse(&address){
+            if let Err(error)=navigate_tab(app,pane,Some(target),false){
+                eprintln!("Could not restore supertab pane {pane}: {error}");
+                if let Ok(mut browser)=app.state::<Mutex<Browser>>().lock(){
+                    if let Some(tab)=browser.tabs.iter_mut().find(|tab|tab.id==pane){tab.loading=false;}
+                }
+            }
+        }
     }
     if restored_companions{
         if let Ok(mut browser)=app.state::<Mutex<Browser>>().lock(){

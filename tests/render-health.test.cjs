@@ -85,7 +85,8 @@ test('active page is checked beyond startup and completed navigations',()=>{
  assert.match(watchdog,/loop \{/);
  assert.match(watchdog,/reconcile_visible_child_bounds\(&task\)/);
  assert.match(watchdog,/render_health::schedule_blank_probe\(&task,id,url\.clone\(\)\)/);
- assert.match(watchdog,/render_visual::schedule\(&task,id,url,800\)/);
+ assert.match(watchdog,/let delay=800\+index as u64\*350/);
+ assert.match(watchdog,/render_visual::schedule\(&task,id,url,delay\)/);
  assert.match(watchdog,/!tab\.loading && is_real_page_url\(&tab\.url\)/);
 });
 test('real GPU process loss rebinds the compositor without discarding user data',()=>{
@@ -117,7 +118,7 @@ test('foreground split members receive independent render recovery',()=>{
  const health=read('native/desktop/src-tauri/src/render_health.rs');
  const visual=read('native/desktop/src-tauri/src/render_visual.rs');
  assert.match(main,/if split\.len\(\)>1\{return split;\}/);
- assert.match(main,/for \(id, url\) in candidates/);
+ assert.match(main,/candidates\.into_iter\(\)\.enumerate\(\)/);
  assert.match(main,/let active=is_foreground_tab\(app,id\)/);
  assert.match(main,/cache\.shown\.remove\(created\.label\(\)\)/);
  assert.match(health,/!super::is_foreground_tab\(&task,id\)/);
