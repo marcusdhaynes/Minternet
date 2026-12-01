@@ -2870,3 +2870,11 @@ html.minternet-startup-armed .startup-curtain{
 .confluence-compact [data-connect-form] p,.confluence-compact [data-connect-form] .confluence-action-row{grid-column:1/-1;margin:0;font-size:10px;line-height:1.4;}
 .confluence-compact [data-connect-form] input{width:100%;min-width:0;height:23px;box-sizing:border-box;padding:3px 6px;border:1px solid #53617d;border-radius:4px;background:#202639;color:#e7edff;font:inherit;}
 #screenAccessIndicator[data-state="paused"]{color:#aebad4;}
+
+/* The extension popup is intentionally only three icon controls. */
+.confluence-popup.confluence-compact{width:max-content;max-width:calc(100vw - 8px);padding:3px;gap:0;overflow:hidden}
+.confluence-icon-row{display:flex;align-items:center;gap:3px}
+.confluence-icon-row button{display:grid;place-items:center;width:30px;height:28px;padding:3px;border-radius:4px;background:#2d3449;border:1px solid #53617d;color:#b9c7e1}
+.confluence-icon-row button svg{width:17px;height:17px}
+.confluence-icon-row button[data-connect]{color:#55dc98}.confluence-icon-row button[data-pause]{color:#eec364}.confluence-icon-row button[data-disconnect]{color:#fb767d}
+.confluence-icon-row button:disabled{opacity:.3}

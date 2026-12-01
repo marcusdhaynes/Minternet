@@ -3697,6 +3697,39 @@ async fn activate_imported_extensions(app:&tauri::AppHandle, details:&Value, fir
     Ok(activated)
 }
 
+// Only the trusted chrome Connect action calls these. A challenge is a
+// SHA-256 commitment, not a password, refresh token or native credential.
+fn confluence_site(url:&tauri::Url)->bool{
+    url.scheme()=="https"&&url.host_str()==Some("marcusdhaynes.github.io")&&url.port_or_known_default()==Some(443)&&url.username().is_empty()&&url.password().is_none()&&matches!(url.path(),"/Confluence/"|"/Confluence/index.html")
+}
+fn confluence_host_probe(app:&tauri::AppHandle,challenge:&str,generation:u64){
+    if !screen_access::web_link_pending(app,generation){return;}
+    let script=format!("window.dispatchEvent(new CustomEvent('confluence-native-connect',{{detail:{}}}))",json!(challenge));
+    let labels=app.state::<Mutex<Browser>>().lock().map(|b|b.tabs.iter().filter(|t|!t.private&&!t.tor&&t.secret_id.is_none()).filter_map(|t|t.view.clone()).collect::<Vec<_>>()).unwrap_or_default();
+    for label in labels{if let Some(view)=app.get_webview(&label){if view.url().ok().as_ref().is_some_and(confluence_site){let _=view.eval(&script);}}}
+    let Some(window)=app.get_window("main")else{return;};
+    let Ok(url)=tauri::Url::parse(&format!("https://marcusdhaynes.github.io/Confluence/native-link.html#{challenge}"))else{return;};
+    let label=format!("confluence-host-probe-{generation}");
+    let builder=WebviewBuilder::new(label,WebviewUrl::External(url))
+        .on_navigation(|u|u.scheme()=="https"&&u.host_str()==Some("marcusdhaynes.github.io")&&u.port_or_known_default()==Some(443)&&u.path()=="/Confluence/native-link.html")
+        .disable_drag_drop_handler();
+    #[cfg(windows)]
+    let builder=if extensions::any_enabled(app){
+        if let Ok(directory)=extensions::isolated_site_dir(app){
+            if let Ok(active)=extensions::active_dir(app){builder.data_directory(directory).browser_extensions_enabled(true).extensions_path(active)}else{builder}
+        }else{builder}
+    }else{builder};
+    if let Ok(view)=window.add_child(builder,LogicalPosition::new(-2.0,-2.0),LogicalSize::new(1.0,1.0)){let _=view.hide();}
+}
+fn close_confluence_host_probe(app:&tauri::AppHandle,generation:u64){
+    if let Some(view)=app.get_webview(&format!("confluence-host-probe-{generation}")){let _=view.close();}
+}
+fn confluence_host_login(app:&tauri::AppHandle,challenge:&str,generation:u64){
+    if !screen_access::web_link_pending(app,generation){return;}
+    let Ok(url)=tauri::Url::parse(&format!("https://marcusdhaynes.github.io/Confluence/?host_link={challenge}#account"))else{return;};
+    let id={let state=app.state::<Mutex<Browser>>();let Ok(mut b)=state.lock()else{return;};let Ok(id)=b.add(false)else{return;};id};
+    let _=navigate_tab(app,id,Some(url),true);
+}
 fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: bool) -> Result<(), String> {
     let Some(window) = app.get_window("main") else { return Err("Missing window".into()) };
     let label = format!("tab-{id}");
@@ -6357,6 +6390,10 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     // Marmalade WebExtension, never the Minternet browser executable.
     if name.starts_with("media-library-"){
         return Err("Marmaladeum media libraries are managed by the standalone browser extension.".into());
+    }
+    if name=="screen-access-connect-web"{
+        if webview.label()!="chrome"{return Err("Screen access is controlled only by trusted local browser chrome.".into());}
+        let task=app.clone();return tauri::async_runtime::spawn_blocking(move||screen_access::connect_web(&task)).await.map_err(|e|e.to_string())?;
     }
     if matches!(name.as_str(),"screen-access-get"|"screen-access-sign-in"|"screen-access-sign-out"|"screen-access-set-enabled"|"screen-access-relay-save"|"screen-access-relay-clear"){
         if webview.label()!="chrome"{return Err("Screen access is controlled only by trusted local browser chrome.".into());}

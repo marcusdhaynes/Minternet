@@ -21,6 +21,7 @@ use tauri::{AppHandle,Manager,Emitter};
 const SUPABASE_URL:&str="https://tbrqqjrzknhdnwcpkqro.supabase.co";
 const ANON_KEY:&str="sb_publishable_BlALANbrrBPf_0IHiuL7HQ_55P6XiTS";
 const SECRET_KIND:&str="screenaccess";
+const LINK_KIND:&str="screenaccesslink";
 const RELAY_KIND:&str="screenaccessrelay";
 
 // Credentials are supplied only by the local device owner; no public relay
@@ -47,6 +48,7 @@ struct Inner {
     enabled:bool,
     generation:u64,
     auth_generation:u64,
+    link_pending:bool,
     account_id:String,
     ready:bool,
     email:String,
@@ -122,7 +124,7 @@ fn authorized_request(app:&AppHandle,generation:u64,id:&str,contact:&str)->Resul
     rows.as_array().and_then(|a|a.first().cloned()).ok_or("Connection ended or authorization expired".into())
 }
 fn signed_in()->bool{
-    matches!(super::device_secrets::read(SECRET_KIND),Ok(Some(_)))
+    matches!(super::device_secrets::read(LINK_KIND),Ok(Some(_)))||matches!(super::device_secrets::read(SECRET_KIND),Ok(Some(_)))
 }
 fn snapshot(app:&AppHandle)->Value{
     let state=app.state::<ScreenAccessState>();
@@ -134,7 +136,7 @@ fn snapshot(app:&AppHandle)->Value{
         None=>(false,String::new(),"Unavailable".into(),false,String::new(),false),
     };
     json!({"enabled":enabled,"signedIn":signed_in(),"email":email,
-        "status":status,"hosting":hosting,"viewer":viewer,"ready":ready,"relayConfigured":matches!(relay_config(),Ok(Some(_))),"supported":cfg!(windows)})
+        "status":status,"hosting":hosting,"viewer":viewer,"ready":ready,"linkPending":inner.as_ref().is_some_and(|g|g.link_pending),"relayConfigured":matches!(relay_config(),Ok(Some(_))),"supported":cfg!(windows)})
 }
 fn set_status(app:&AppHandle,status:&str,hosting:bool,viewer:&str){
     {
@@ -223,6 +225,7 @@ fn rejected_token(name:&str,error:&str)->bool{
 }
 fn read_rpc(app:&AppHandle,generation:u64,name:&str,args:Value)->Result<Value,String>{
     if !local_authorized(app,generation){return Err("Local hosting disabled".into());}
+    if let Some(secret)=super::device_secrets::read(LINK_KIND)?{return link_rpc(&secret,name,args);}
     let token=access_token(app)?;
     match rpc(&token,name,args.clone()){
         Err(error) if rejected_token(name,&error)=>{
@@ -257,6 +260,85 @@ fn rpc(access:&str,name:&str,args:Value)->Result<Value,String>{
     response.into_json::<Value>().map_err(|e|e.to_string())
 }
 
+fn link_rpc(secret:&str,action:&str,args:Value)->Result<Value,String>{
+    let url=format!("{SUPABASE_URL}/rest/v1/rpc/confluence_native_host");
+    let response=ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build().post(&url)
+        .set("apikey",ANON_KEY).set("Content-Type","application/json")
+        .send_json(json!({"p_secret":secret,"p_action":action,"p_args":args}))
+        .map_err(|e|match e{ureq::Error::Status(code,_)=>format!("Host link rejected ({code})"),_=>"Host link network unavailable".to_owned()})?;
+    response.into_json::<Value>().map_err(|_|"Invalid host link response".into())
+}
+fn host_rpc(app:&AppHandle,generation:u64,name:&str,args:Value)->Result<Value,String>{
+    if !local_authorized(app,generation){return Err("Local hosting disabled".into());}
+    if let Some(secret)=super::device_secrets::read(LINK_KIND)?{return link_rpc(&secret,name,args);}
+    rpc(&access_token(app)?,name,args)
+}
+#[cfg(windows)]
+pub fn connect_web(app:&AppHandle)->Result<Value,String>{
+    use rand::{rngs::OsRng,RngCore};
+    use sha2::{Digest,Sha256};
+    if signed_in(){
+        if let Ok(state)=action(app,"screen-access-set-enabled",&json!({"enabled":true,"consentVersion":3})){return Ok(state);}
+    }
+    let generation={
+        let state=app.state::<ScreenAccessState>();let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+        if inner.link_pending{return Err("A web connection is already pending.".into());}
+        inner.enabled=false;inner.ready=false;inner.hosting=false;inner.viewer.clear();inner.generation=inner.generation.wrapping_add(1);
+        inner.auth_generation=inner.auth_generation.wrapping_add(1);inner.link_pending=true;inner.account_id.clear();inner.email.clear();inner.access_token.clear();inner.access_expires_at=0;
+        super::device_secrets::remove(SECRET_KIND)?;super::device_secrets::remove(LINK_KIND)?;
+        inner.auth_generation
+    };
+    save_config(app)?;
+    let mut bytes=[0u8;32];OsRng.fill_bytes(&mut bytes);
+    let secret:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
+    let challenge:String=Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect();
+    set_status(app,"Checking your Confluence sign-in…",false,"");
+    let task=app.clone();
+    std::thread::spawn(move||{
+        let pending=||task.state::<ScreenAccessState>().0.lock().map(|s|s.auth_generation==generation&&s.link_pending).unwrap_or(false);
+        let probe=task.clone();let code=challenge.clone();
+        let _=task.run_on_main_thread(move||super::confluence_host_probe(&probe,&code,generation));
+        let started=std::time::Instant::now();let mut opened=false;
+        while pending()&&started.elapsed()<std::time::Duration::from_secs(300){
+            if let Ok(payload)=link_rpc(&secret,"claim",json!({})){
+                if let Ok(owner)=token_account(&payload){
+                    // The web page only saw the hash. The private native
+                    // credential never enters the page, JS bridge, or URL.
+                    if link_rpc(&secret,"resume",json!({}))==Ok(Value::Bool(true)){
+                        let result=(||->Result<(),String>{
+                            let state=task.state::<ScreenAccessState>();let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+                            if inner.auth_generation!=generation||!inner.link_pending{return Err("Connection cancelled".into());}
+                            super::device_secrets::write(LINK_KIND,&secret)?;
+                            inner.account_id=owner.to_owned();inner.link_pending=false;inner.enabled=true;inner.ready=false;inner.generation=inner.generation.wrapping_add(1);
+                            Ok(())
+                        })();
+                        if result.is_ok(){
+                            if save_config(&task).is_ok(){set_status(&task,"Checking host connectivity…",false,"");}
+                            else{let _=action(&task,"screen-access-sign-out",&Value::Null);}
+                            let close=task.clone();let _=task.run_on_main_thread(move||super::close_confluence_host_probe(&close,generation));return;
+                        }
+                        let _=link_rpc(&secret,"disconnect",json!({}));break;
+                    }
+                }
+            }
+            if !opened&&started.elapsed()>=std::time::Duration::from_secs(7)&&pending(){
+                opened=true;let open=task.clone();let code=challenge.clone();
+                let _=task.run_on_main_thread(move||{super::close_confluence_host_probe(&open,generation);super::confluence_host_login(&open,&code,generation);});
+                set_status(&task,"Waiting for Confluence sign-in…",false,"");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        let close=task.clone();let _=task.run_on_main_thread(move||super::close_confluence_host_probe(&close,generation));
+        let _=link_rpc(&secret,"disconnect",json!({}));
+        if pending(){if let Ok(mut inner)=task.state::<ScreenAccessState>().0.lock(){if inner.auth_generation==generation{inner.link_pending=false;}}set_status(&task,"Connection cancelled or expired.",false,"");}
+    });
+    Ok(snapshot(app))
+}
+#[cfg(not(windows))]
+pub fn connect_web(_app:&AppHandle)->Result<Value,String>{Err("Native screen hosting requires Windows.".into())}
+pub fn web_link_pending(app:&AppHandle,generation:u64)->bool{
+    app.state::<ScreenAccessState>().0.lock().map(|s|s.link_pending&&s.auth_generation==generation).unwrap_or(false)
+}
 pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
     match name{
         "screen-access-get"=>Ok(snapshot(app)),
@@ -289,6 +371,8 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
                 inner.auth_generation=inner.auth_generation.wrapping_add(1);
                 inner.access_token.clear();inner.access_expires_at=0;inner.account_id.clear();inner.email.clear();
                 super::device_secrets::remove(SECRET_KIND)?;
+                super::device_secrets::remove(LINK_KIND)?;
+                inner.link_pending=false;
                 inner.auth_generation
             };
             save_config(app)?;
@@ -314,6 +398,7 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
             Ok(snapshot(app))
         },
         "screen-access-sign-out"=>{
+            let link=super::device_secrets::read(LINK_KIND)?;
             {
                 let state=app.state::<ScreenAccessState>();
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
@@ -326,7 +411,9 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
                 inner.access_token.clear();
                 inner.access_expires_at=0;
                 super::device_secrets::remove(SECRET_KIND)?;
+                super::device_secrets::remove(LINK_KIND)?;inner.link_pending=false;
             }
+            if let Some(secret)=link{let _=link_rpc(&secret,"disconnect",json!({}));}
             save_config(app)?;
             set_status(app,"Signed out.",false,"");
             Ok(snapshot(app))
@@ -334,12 +421,14 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
         "screen-access-set-enabled"=>{
             let enabled=value.get("enabled").and_then(Value::as_bool).unwrap_or(false);
             if enabled&&(!cfg!(windows)||!signed_in()||value.get("consentVersion").and_then(Value::as_u64)!=Some(3)){return Err("Explicit local persistent-host consent and sign-in required.".into());}
-            if enabled{access_token(app)?;}
+            let link=super::device_secrets::read(LINK_KIND)?;
+            if enabled{if let Some(ref secret)=link{if link_rpc(secret,"resume",json!({}))?!=Value::Bool(true){return Err("Host link unavailable".into());}}else{access_token(app)?;}}
             {
                 let state=app.state::<ScreenAccessState>();
                 let mut inner=state.0.lock().map_err(|e|e.to_string())?;
                 if enabled&&inner.account_id.is_empty(){return Err("Sign in before enabling hosting".into());}
                 inner.enabled=enabled;
+                if !enabled&&inner.link_pending{inner.auth_generation=inner.auth_generation.wrapping_add(1);inner.link_pending=false;}
                 inner.ready=false;inner.hosting=false;inner.viewer.clear();
                 inner.generation=inner.generation.wrapping_add(1);
             }
@@ -350,6 +439,7 @@ pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
                 let _=config_path(app).and_then(|path|std::fs::remove_file(path).map_err(|e|e.to_string()));
                 return Err(e);
             }
+            if !enabled{if let Some(secret)=link{let _=link_rpc(&secret,"pause",json!({}));}}
             set_status(app,if enabled{"Checking host connectivity…"}else{"Offline · sharing stopped."},false,"");
             Ok(snapshot(app))
         },
@@ -418,7 +508,7 @@ impl OwnedHost {
         args["p_action"]=json!(action);args["p_device"]=json!(self.id);args["p_secret"]=json!(self.secret);
         // Only reads and idempotent heartbeats go through the authentication retry.
         if matches!(action,"read"|"pending"|"online"|"renew"){read_rpc(app,generation,"confluence_owned_device",args)}
-        else{rpc(&access_token(app)?,"confluence_owned_device",args)}
+        else{host_rpc(app,generation,"confluence_owned_device",args)}
     }
 }
 #[cfg(windows)]
@@ -449,11 +539,13 @@ fn poll_loop(app:AppHandle){
         if !enabled||hosting{continue;}
         if !signed_in(){update_ready(&app,generation,false,"Host offline: local credentials unavailable.");continue;}
         if owned.is_none()&&std::time::Instant::now()>=next_registration{
-            owned=OwnedHost::load_or_register(&app,generation).ok();
+            match OwnedHost::load_or_register(&app,generation){Ok(device)=>owned=Some(device),Err(error)=>update_ready(&app,generation,false,&format!("Device registration unavailable: {error}"))}
             next_registration=std::time::Instant::now()+std::time::Duration::from_secs(20);
         }
+        let mut own_online=false;
         if let Some(device)=owned.as_ref(){
             if device.call(&app,generation,"online",json!({})).is_ok(){
+                own_online=true;update_ready(&app,generation,true,"Online · your devices and approved friends can connect.");
                 if let Ok(rows)=device.call(&app,generation,"pending",json!({})){
                     if let Some(row)=rows.as_array().and_then(|a|a.iter().find(|r|r.get("id").and_then(Value::as_str).is_some_and(|id|!retry_after.contains_key(id)))){
                         if let Some(id)=row.get("id").and_then(Value::as_str){
@@ -480,7 +572,7 @@ fn poll_loop(app:AppHandle){
             update_ready(&app,generation,false,"Host offline: privileges could not be verified.");continue;
         };
         if !local_authorized(&app,generation){continue;}
-        update_ready(&app,generation,true,"Online · approved friends can connect.");
+        update_ready(&app,generation,true,if own_online{"Online · your devices and approved friends can connect."}else{"Online for approved friends · own-device registration unavailable."});
         for (id,contact,name) in pending_requests(&rows){
             if !local_authorized(&app,generation){break;}
             if retry_after.contains_key(id)||!has_grant(&contacts,contact){continue;}
@@ -795,7 +887,7 @@ mod session{
         let app2=app.clone();let rid=request_id.to_string();let device=owned.cloned();
         let posted=tokio::task::spawn_blocking(move||{
             if let Some(device)=device{device.call(&app2,generation,"offer",json!({"p_request":rid,"p_sdp":local.sdp}))}
-            else{rpc(&access_token(&app2)?,"confluence_browser_request_offer",json!({"p_id":rid,"p_offer":local.sdp}))}
+            else{host_rpc(&app2,generation,"confluence_browser_request_offer",json!({"p_id":rid,"p_offer":local.sdp}))}
         }).await.map_err(|e|e.to_string())??;
         if posted!=Value::Bool(true){
             return Err("The screen request expired before sharing started".into());
@@ -883,7 +975,7 @@ mod session{
                             let renewed=tokio::task::spawn_blocking(move||{
                                 if !local_authorized(&app2,generation){return Err("Local hosting disabled".to_owned());}
                                 if let Some(device)=device{device.call(&app2,generation,"renew",json!({"p_request":rid}))}
-                                else{let token=access_token(&app2)?;rpc(&token,"confluence_browser_session_renew",json!({"p_id":rid}))}
+                                else{host_rpc(&app2,generation,"confluence_browser_session_renew",json!({"p_id":rid}))}
                             }).await;
                             if !matches!(renewed,Ok(Ok(Value::Bool(true)))){return Err("Session renewal or authorization failed".into());}
                             next_renewal=std::time::Instant::now()+std::time::Duration::from_secs(60);

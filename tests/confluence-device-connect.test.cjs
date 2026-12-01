@@ -12,6 +12,8 @@ test('Confluence connection is one action, with no duplicate persistence checkbo
  assert.match(ui,/consentVersion:3/);
  assert.match(ui,/screen-access-sign-in/);
  assert.match(ui,/Stop & Pause/);
+ assert.match(ui,/screen-access-connect-web/);
+ assert.match(ui,/data-connect/);assert.match(ui,/data-pause/);assert.match(ui,/data-disconnect/);
  assert.match(ui,/screen-access-sign-out/);
 });
 test('native host connection enables only after verified account authentication',()=>{
@@ -35,3 +37,5 @@ test('persistent relay is optional and credentials stay in trusted native storag
  assert.match(ui,/secret.value='';await change\('screen-access-relay-save'/);
  assert.doesNotMatch(ui,/localStorage|sessionStorage/);
 });
+
+test('web host link uses a commitment and scoped native credential, not page passwords',()=>{const rs=read('native/desktop/src-tauri/src/screen_access.rs'),main=read('native/desktop/src-tauri/src/main.rs');assert.match(rs,/Sha256::digest\(bytes\)/);assert.match(rs,/link_rpc\(&secret,"claim"/);assert.match(rs,/device_secrets::write\(LINK_KIND,&secret\)/);assert.match(main,/confluence-host-probe-/);assert.match(main,/confluence-native-connect/);assert.match(main,/host_link=\{challenge\}/);assert.doesNotMatch(main,/sessionStorage\.getItem\(['"]confluence\.session/);});

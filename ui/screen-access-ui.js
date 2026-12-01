@@ -34,10 +34,12 @@
   const popup=document.createElement('section');
   popup.id='confluencePopup';popup.className='confluence-popup confluence-compact';popup.hidden=true;
   popup.setAttribute('role','dialog');popup.setAttribute('aria-label','Confluence extension');
-  popup.innerHTML=`<div class="confluence-popup-header"><strong>Confluence</strong><button type="button" data-close aria-label="Close">×</button></div>
-    <div class="confluence-popup-state"><span data-dot></span><strong data-state-label>Checking…</strong><small data-account></small></div>
-    <p data-detail role="status"></p>
-    <div class="confluence-action-row"><button type="button" data-primary>Connect Device</button><button type="button" data-web>Open ↗</button><button type="button" data-signout hidden>Disconnect</button></div>`;
+  const icons={
+    connect:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M7 5.5a8 8 0 1 0 10 0"/></svg>',
+    pause:'<svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="5" width="3.5" height="14" rx="1.2"/><rect x="13.5" y="5" width="3.5" height="14" rx="1.2"/></svg>',
+    disconnect:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 7V4H5v16h5v-3M9 12h12m-4-4 4 4-4 4"/></svg>'
+  };
+  popup.innerHTML='<div class="confluence-icon-row">'+Object.entries(icons).map(([key,svg])=>'<button type="button" data-'+key+' aria-label="'+key[0].toUpperCase()+key.slice(1)+'" title="'+key[0].toUpperCase()+key.slice(1)+'">'+svg+'</button>').join('')+'</div>';
   document.body.append(popup);
   const q=(root,selector)=>root.querySelector(selector);
   const form=q(section,'[data-connect-form]'),email=q(section,'#screenAccessEmail'),password=q(section,'#screenAccessPassword');
@@ -71,7 +73,7 @@
   function render(state){
     if(state)current=state;
     const s=current||{};
-    const kind=s.hosting?'sharing':s.supported===false?'unavailable':!s.signedIn?'offline':!s.enabled?'paused':s.ready?'ready':'waiting';
+    const kind=s.linkPending?'waiting':s.hosting?'sharing':s.supported===false?'unavailable':!s.signedIn?'offline':!s.enabled?'paused':s.ready?'ready':'waiting';
     const label={sharing:'Sharing',ready:'Online',waiting:'Connecting…',offline:'Not connected',paused:'Paused',unavailable:'Unavailable'}[kind];
     const detail=notice||(s.hosting?(s.viewer||'An approved friend')+' is connected.':
       kind==='waiting'?(s.status||'Connecting to Confluence…'):
@@ -80,7 +82,7 @@
       indicator.dataset.state=kind;indicator.title='Confluence · '+label;
       indicator.setAttribute('aria-label',indicator.title);
     }
-    for(const root of [section,popup]){
+    for(const root of [section]){
       root.dataset.state=kind;q(root,'[data-state-label]').textContent=label;
       const account=q(root,'[data-account]');account.textContent=s.signedIn?(s.email||'Somniel account'):'';account.title=account.textContent;
       account.hidden=!account.textContent;
@@ -90,6 +92,11 @@
       primary.disabled=busy||s.supported===false;
       const signout=q(root,'[data-signout]');signout.hidden=!s.signedIn;signout.disabled=busy;
     }
+    popup.dataset.state=kind;
+    q(popup,'[data-connect]').disabled=busy||s.supported===false||s.linkPending===true||s.enabled===true;
+    q(popup,'[data-pause]').disabled=busy||!s.enabled;
+    q(popup,'[data-disconnect]').disabled=busy||(!s.signedIn&&!s.linkPending);
+    q(popup,'[data-connect]').title=notice||'Connect';
     q(form,'[data-submit]').disabled=busy;
     q(section,'[data-relay-state]').textContent=s.relayConfigured?'· Configured':'· Direct only';
     q(section,'[data-relay-clear]').disabled=busy||!s.relayConfigured;
@@ -111,14 +118,17 @@
   }
   function primary(){
     if(busy)return;
-    if(!current?.signedIn){connectForm();return;}
+    if(!current?.signedIn){void change('screen-access-connect-web');return;}
     void change('screen-access-set-enabled',{enabled:!current.enabled&&!current.hosting,consentVersion:3});
   }
-  for(const root of [section,popup]){
+  for(const root of [section]){
     q(root,'[data-primary]').addEventListener('click',primary);
     q(root,'[data-web]').addEventListener('click',openWeb);
     q(root,'[data-signout]').addEventListener('click',()=>void change('screen-access-sign-out'));
   }
+  q(popup,'[data-connect]').addEventListener('click',()=>void change('screen-access-connect-web'));
+  q(popup,'[data-pause]').addEventListener('click',()=>void change('screen-access-set-enabled',{enabled:false,consentVersion:3}));
+  q(popup,'[data-disconnect]').addEventListener('click',()=>void change('screen-access-sign-out'));
   form.addEventListener('submit',async event=>{
     event.preventDefault();if(busy)return;
     const credentials={email:email.value.trim(),password:password.value,consentVersion:3};
@@ -138,9 +148,8 @@
     if(!popup.hidden){closeMenu();return;}
     popup.hidden=false;indicator.setAttribute('aria-expanded','true');
     if(window.__TAURI__)void command('chrome-overlay',true).catch(()=>{});
-    position();void refresh();q(popup,'[data-close]').focus();
+    position();void refresh();(popup.querySelector('button:not(:disabled)')||q(popup,'[data-connect]')).focus();
   });
-  q(popup,'[data-close]').addEventListener('click',()=>{closeMenu();indicator?.focus();});
   document.addEventListener('pointerdown',event=>{
     if(!popup.hidden&&!popup.contains(event.target)&&!indicator?.contains(event.target))closeMenu();
   },true);
