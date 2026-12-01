@@ -2798,24 +2798,6 @@ html.minternet-startup-armed .startup-curtain{
 
 /* End graphite / amethyst finish. */
 
-/* Confluence is a compact icon-only browser extension control. */
-.toolbar-actions #screenAccessIndicator{display:grid;place-items:center;width:22px;height:22px;min-width:22px;flex:0 0 22px;padding:0;margin:0;border:0;background:transparent;border-radius:4px;color:#aebad4;cursor:pointer;}
-#screenAccessIndicator svg{display:block;pointer-events:none;}
-.toolbar-actions #screenAccessIndicator:hover,.toolbar-actions #screenAccessIndicator[aria-expanded="true"]{background:#425371;}
-#screenAccessIndicator[data-state="waiting"],.confluence-popup[data-state="waiting"] [data-dot]{color:#e8b65b;}
-#screenAccessIndicator[data-state="ready"],.confluence-popup[data-state="ready"] [data-dot]{color:#49d69a;}
-#screenAccessIndicator[data-state="sharing"],.confluence-popup[data-state="sharing"] [data-dot]{color:#ff656d;}
-#screenAccessIndicator[data-state="unavailable"]{color:#778298;}
-.confluence-popup{position:fixed;z-index:1000001;box-sizing:border-box;width:min(254px,calc(100vw - 8px));padding:9px;display:flex;flex-direction:column;gap:6px;overflow:auto;background:#22283b;color:#e7edff;border:1px solid #53617d;border-radius:8px;box-shadow:0 8px 24px #0008;font-size:11px;}
-.confluence-popup[hidden],.confluence-popup [hidden]{display:none!important;}
-.confluence-popup-header,.confluence-popup-state{display:flex;align-items:center;gap:6px;}
-.confluence-popup-header{justify-content:space-between;font-size:13px;}
-.confluence-popup [data-dot]{display:block;width:7px;height:7px;border-radius:50%;background:currentColor;color:#aebad4;flex:none;}
-.confluence-popup p,.confluence-popup small{margin:0;overflow-wrap:anywhere;color:#bfcbe2;}
-.confluence-popup button{border:0;border-radius:5px;background:#ffffff0b;color:inherit;text-align:left;padding:6px 8px;font:inherit;cursor:pointer;}
-.confluence-popup button:hover,.confluence-popup button:focus-visible{background:#ffffff20;}
-.confluence-popup button:disabled{opacity:.5;cursor:default;}
-.confluence-popup[data-state="sharing"] [data-toggle]{color:#ff9ba1;}
 /* Private eye, Tor onion, dashboard, then window controls. */
 .tab-row > .new-private-tab{order:3;}
 .tab-row > #tor{order:4;align-self:flex-end;width:23px;min-width:23px;height:20px;flex:0 0 23px;margin:0 0 1px;padding:0;border:0;background:transparent;border-radius:0;color:#d1afcd;-webkit-app-region:no-drag;cursor:pointer;}
@@ -2849,32 +2831,23 @@ html.minternet-startup-armed .startup-curtain{
 .bookmark-settings .updates-details summary{cursor:pointer;padding:1px 0;}
 .bookmark-settings .updates-details p{margin:3px 0;overflow-wrap:anywhere;}
 
-/* Shared compact Confluence controls, including the trusted device authorization form. */
-.confluence-popup.confluence-compact{width:min(236px,calc(100vw - 8px));padding:7px;gap:5px;}
-.confluence-compact .confluence-popup-state{display:flex;align-items:center;gap:5px;min-width:0;}
-.confluence-compact [data-dot]{display:block;width:7px;height:7px;border-radius:50%;background:currentColor;color:#aebad4;flex:none;}
-.confluence-compact[data-state="waiting"] [data-dot]{color:#e8b65b;}
-.confluence-compact[data-state="ready"] [data-dot]{color:#49d69a;}
-.confluence-compact[data-state="sharing"] [data-dot]{color:#ff656d;}
-.confluence-compact [data-account]{margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:9px;color:#aab6cd;}
-.confluence-compact [data-detail]{margin:0;font-size:10px;line-height:1.3;overflow-wrap:anywhere;color:#bfcbe2;}
-.confluence-compact [hidden]{display:none!important;}
-.screen-access-settings.confluence-compact{display:grid;gap:5px;padding:4px 1px;color:#e7edff;font-size:11px;}
-.confluence-compact .confluence-action-row{display:flex;align-items:center;gap:4px;flex-wrap:wrap;}
-.confluence-compact .confluence-action-row button{flex:1 1 auto;min-height:21px;min-width:0;padding:4px 6px;border:1px solid #53617d;border-radius:4px;background:#2d3449;color:#e7edff;font:inherit;font-size:10px;white-space:nowrap;cursor:pointer;text-align:center;}
-.confluence-compact .confluence-action-row button:hover:not(:disabled){background:#485474;}
-.confluence-compact .confluence-action-row button:disabled{opacity:.5;cursor:default;}
-.confluence-compact .confluence-action-row [data-primary],.confluence-compact [data-submit]{background:#51426f;border-color:#8570ad;}
-.confluence-compact[data-state="sharing"] [data-primary]{background:#63333d;border-color:#b36370;color:#ffdadc;}
-.confluence-compact [data-connect-form]{display:grid;grid-template-columns:1fr 1fr;gap:5px;padding-top:5px;border-top:1px solid #53617d;}
-.confluence-compact [data-connect-form] p,.confluence-compact [data-connect-form] .confluence-action-row{grid-column:1/-1;margin:0;font-size:10px;line-height:1.4;}
-.confluence-compact [data-connect-form] input{width:100%;min-width:0;height:23px;box-sizing:border-box;padding:3px 6px;border:1px solid #53617d;border-radius:4px;background:#202639;color:#e7edff;font:inherit;}
-#screenAccessIndicator[data-state="paused"]{color:#aebad4;}
 
 /* The extension popup is intentionally only three icon controls. */
-.confluence-popup.confluence-compact{width:max-content;max-width:calc(100vw - 8px);padding:3px;gap:0;overflow:hidden}
-.confluence-icon-row{display:flex;align-items:center;gap:3px}
-.confluence-icon-row button{display:grid;place-items:center;width:30px;height:28px;padding:3px;border-radius:4px;background:#2d3449;border:1px solid #53617d;color:#b9c7e1}
-.confluence-icon-row button svg{width:17px;height:17px}
-.confluence-icon-row button[data-connect]{color:#55dc98}.confluence-icon-row button[data-pause]{color:#eec364}.confluence-icon-row button[data-disconnect]{color:#fb767d}
-.confluence-icon-row button:disabled{opacity:.3}
+
+.native-extension-buttons{display:flex;align-items:center;gap:2px}
+.native-extension-buttons:empty{display:none}
+.native-extension-button{width:22px;height:22px;display:grid;place-items:center;border:0;background:transparent;color:#aebad4}
+.native-extension-button[data-state="waiting"]{color:#e8b65b}
+.native-extension-button[data-state="ready"]{color:#49d69a}
+.native-extension-button[data-state="sharing"]{color:#ff656d}
+.native-extension-button svg{width:16px;height:16px;pointer-events:none}
+.native-extension-popup{position:fixed;z-index:1000001;display:grid;gap:4px;padding:4px;background:#22283b;color:#e7edff;border:1px solid #53617d;border-radius:6px;box-shadow:0 6px 16px #0008}
+.native-extension-popup[hidden]{display:none!important}
+.native-extension-actions{display:flex;align-items:center;gap:3px}
+.native-extension-actions button{display:grid;place-items:center;width:27px;height:25px;border:1px solid #53617d;border-radius:4px;background:#2d3449;color:#b9c7e1;cursor:pointer}
+.native-extension-actions button svg{width:15px;height:15px}
+.native-extension-actions button[data-op="connect"]{color:#55dc98}
+.native-extension-actions button[data-op="pause"]{color:#eec364}
+.native-extension-actions button[data-op="disconnect"]{color:#fb767d}
+.native-extension-actions button:disabled{opacity:.3;cursor:default}
+.native-extension-info{font-size:10px;color:#b9c7e1;max-width:210px;overflow-wrap:anywhere}

@@ -48,8 +48,6 @@
   move(tabs,'navigationHistoryHoldDelay','.auto-unload-setting');
   const downloads=section('Downloads');
   move(downloads,'downloadFolderPath','.browser-path-setting');
-  const remoteAccess=section('Confluence');
-  move(remoteAccess,'screenAccessSettings');
   const audio=section('Audio');
   move(audio,'volumeIncrement10','.volume-increments-setting');
   move(audio,'volumeMax','.auto-unload-setting');
@@ -317,6 +315,8 @@
               await refreshExtensionSettings();
             });
             inner.body.append(actions);
+          }else if(ext.nativeCompanion&&window.minternetNativeExtensions){
+            window.minternetNativeExtensions.mount(inner.body,ext);
           }else if(pluginRenderers.has(ext.name)){
             pluginRenderers.get(ext.name)(inner.body,ext);
           }else extensionNote(inner.body,

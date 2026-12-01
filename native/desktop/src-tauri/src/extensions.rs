@@ -41,6 +41,7 @@ fn metadata(dir:&Path,source:&str,enabled:bool,id:String)->Option<Value>{
     let native_media=false;
     Some(json!({"id":id,"source":source,"name":name,"version":version,
         "nativeMediaServer":native_media,
+        "nativeCompanion":source=="minternet"&&manifest.pointer("/minternet/nativeCompanion").is_some(),
         "settingsGroup":manifest.pointer("/minternet/settingsGroup").and_then(Value::as_str)
             .unwrap_or("").chars().take(60).collect::<String>(),
         "settingsSection":manifest.pointer("/minternet/settingsSection").and_then(Value::as_str)

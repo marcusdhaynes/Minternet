@@ -37,7 +37,7 @@
   <script src="./downloads-ui.js" defer></script>
   <script src="./extensions-ui.js" defer></script>
   <script src="./media-devices-ui.js" defer></script>
-  <script src="./screen-access-ui.js" defer></script>
+  <script src="./native-extension-ui.js" defer></script>
   <script src="./history-ui.js" defer></script>
   <script src="./navigation-history-ui.js" defer></script>
   <script src="./payment-ui.js" defer></script>
@@ -136,9 +136,7 @@
         </div>
         <output id="volumeValue" for="volumeSlider">100%</output>
       </div>
-      <div class="toolbar-actions"><button id="screenAccessIndicator" class="icon-btn confluence-extension-btn" type="button" data-state="offline" title="Confluence · Offline" aria-label="Confluence · Offline" aria-haspopup="dialog" aria-expanded="false" aria-controls="confluencePopup">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8 21h8m-4-4v4M8 10l3-3m-3 3 3 3m5-3-3-3m3 3-3 3"/></svg>
-        </button>
+      <div class="toolbar-actions"><span id="nativeExtensionButtons" class="native-extension-buttons"></span>
         <button id="mediaPlayerButton" class="icon-btn media-player-launch" type="button"
           title="Open Local Audio or Video File" aria-label="Open Local Audio or Video File">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" aria-hidden="true">

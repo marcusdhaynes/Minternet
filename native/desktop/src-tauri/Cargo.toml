@@ -29,15 +29,11 @@ tauri-plugin-dialog = "2"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-webrtc = { version = "=0.12.0", features = ["pem"] }
-rcgen = "=0.13.2"
-ogg = "0.9"
-bytes = "1"
 # Decode in-memory WebView2 captures for strictly local white-frame detection.
 png = "0.17"
 # Explorer's native PIDL selection, not a plain open-folder command.
 showfile = "0.1.1"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Security_Credentials", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Security_Credentials", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_JobObjects", "Win32_Security"] }
 
 # Native file drag-out from the Downloads popup; no file data enters JS.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

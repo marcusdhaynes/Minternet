@@ -86,6 +86,9 @@
       detail.append(help);
       detail.append(actions);
     }
+    if(entry.nativeCompanion&&window.minternetNativeExtensions){
+      window.minternetNativeExtensions.mount(detail,entry);
+    }
     outer.append(detail,toggle,remove);
     return outer;
   }
@@ -95,6 +98,7 @@
       if(result?.message)throw Error(result.message);
       list.replaceChildren();
       const extensions=Array.isArray(result?.extensions)?result.extensions:[];
+      window.minternetNativeExtensions?.sync(extensions);
       if(!extensions.length)list.append(make('p','extensions-empty','No extensions imported'));
       else for(const item of extensions)list.append(row(item));
       if(result?.platformSupported===false){
