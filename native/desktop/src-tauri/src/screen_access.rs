@@ -57,7 +57,7 @@ struct Inner {
     access_expires_at:u64,
 }
 #[derive(Default)]
-pub struct ScreenAccessState(Mutex<Inner>);
+pub struct ScreenAccessState(Mutex<Inner>,Mutex<()>);
 
 fn now_secs()->u64{
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -115,10 +115,9 @@ fn has_grant(rows:&Value,contact:&str)->bool{
 }
 fn authorized_request(app:&AppHandle,generation:u64,id:&str,contact:&str)->Result<Value,String>{
     if !local_authorized(app,generation){return Err("Local hosting is disabled".into());}
-    let token=access_token(app)?;
-    let contacts=rpc(&token,"confluence_contacts_v3",json!({}))?;
+    let contacts=read_rpc(app,generation,"confluence_contacts_v3",json!({}))?;
     if !has_grant(&contacts,contact){return Err("Access privilege revoked".into());}
-    let rows=rpc(&token,"confluence_screen_request_read",json!({"p_id":id}))?;
+    let rows=read_rpc(app,generation,"confluence_screen_request_read",json!({"p_id":id}))?;
     if !local_authorized(app,generation){return Err("Local hosting is disabled".into());}
     rows.as_array().and_then(|a|a.first().cloned()).ok_or("Connection ended or authorization expired".into())
 }
@@ -202,6 +201,10 @@ fn store_tokens(app:&AppHandle,payload:&Value,auth_generation:u64,new_login:bool
     Ok(inner.access_token.clone())
 }
 fn access_token(app:&AppHandle)->Result<String,String>{
+    // Supabase rotates refresh tokens. Never let two local callers exchange
+    // the same refresh token concurrently.
+    let state=app.state::<ScreenAccessState>();
+    let _refresh_guard=state.1.lock().map_err(|_|"Host authentication lock unavailable".to_owned())?;
     let generation={
         let state=app.state::<ScreenAccessState>();
         let inner=state.0.lock().map_err(|e|e.to_string())?;
@@ -213,6 +216,30 @@ fn access_token(app:&AppHandle)->Result<String,String>{
     store_tokens(app,&payload,generation,false)
 }
 
+// Refresh once on explicit authentication rejection, never on denied grants
+// or ambiguous write/network failures. Only retry an idempotent read.
+fn rejected_token(name:&str,error:&str)->bool{
+    error.starts_with(&format!("{name} failed (401):"))
+}
+fn read_rpc(app:&AppHandle,generation:u64,name:&str,args:Value)->Result<Value,String>{
+    if !local_authorized(app,generation){return Err("Local hosting disabled".into());}
+    let token=access_token(app)?;
+    match rpc(&token,name,args.clone()){
+        Err(error) if rejected_token(name,&error)=>{
+            {
+                let state=app.state::<ScreenAccessState>();
+                let mut inner=state.0.lock().map_err(|e|e.to_string())?;
+                if !inner.enabled||inner.generation!=generation{return Err("Local hosting disabled".into());}
+                // Do not invalidate a newer token installed by another caller.
+                if inner.access_token==token{inner.access_token.clear();inner.access_expires_at=0;}
+            }
+            let fresh=access_token(app)?;
+            if !local_authorized(app,generation){return Err("Local hosting disabled".into());}
+            rpc(&fresh,name,args)
+        },
+        result=>result,
+    }
+}
 fn rpc(access:&str,name:&str,args:Value)->Result<Value,String>{
     let url=format!("{SUPABASE_URL}/rest/v1/rpc/{name}");
     let response=ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build().post(&url)
@@ -353,16 +380,15 @@ fn poll_loop(app:AppHandle){
         };
         if !enabled||hosting{continue;}
         if !signed_in(){update_ready(&app,generation,false,"Host offline: local credentials unavailable.");continue;}
-        let Ok(token)=access_token(&app) else{
-            update_ready(&app,generation,false,"Host authentication unavailable; retrying.");
-            std::thread::sleep(std::time::Duration::from_secs(20));
+        let Ok(rows)=read_rpc(&app,generation,"confluence_browser_request_list",json!({})) else{
+            update_ready(&app,generation,false,"Host offline: authentication or signaling unavailable; retrying.");
+            std::thread::sleep(std::time::Duration::from_secs(4));
             continue;
         };
-        let Ok(rows)=rpc(&token,"confluence_browser_request_list",json!({})) else{update_ready(&app,generation,false,"Host offline: signaling unavailable.");continue};
         if !local_authorized(&app,generation){continue;}
         // Check standing grants once per queue scan, then revalidate the actual
         // selected request before starting capture. No request grants access.
-        let Ok(contacts)=rpc(&token,"confluence_contacts_v3",json!({})) else{
+        let Ok(contacts)=read_rpc(&app,generation,"confluence_contacts_v3",json!({})) else{
             update_ready(&app,generation,false,"Host offline: privileges could not be verified.");continue;
         };
         if !local_authorized(&app,generation){continue;}
@@ -808,6 +834,13 @@ mod permission_tests {
    assert!(parse_relay(&json!({"urls":bad,"username":"u","credential":"p"})).is_err());
   }
   assert!(parse_relay(&json!({"urls":"turn:relay.example.test","username":"u","credential":""})).is_err());
+ }
+ #[test] fn only_explicit_authentication_rejection_triggers_refresh(){
+  let name="confluence_browser_request_list";
+  assert!(rejected_token(name,"confluence_browser_request_list failed (401): expired JWT"));
+  assert!(!rejected_token(name,"confluence_browser_request_list failed (403): permission denied"));
+  assert!(!rejected_token(name,"confluence_browser_request_list failed: connection timed out"));
+  assert!(!rejected_token(name,"other_rpc failed (401): unauthorized"));
  }
  #[test] fn only_exact_accepted_screen_grant(){let rows=json!([{"id":"a","state":"accepted","screen_access":true},{"id":"b","state":"accepted","screen_access":false},{"id":"c","state":"pending","screen_access":true}]);assert!(has_grant(&rows,"a"));assert!(!has_grant(&rows,"b"));assert!(!has_grant(&rows,"c"));assert!(!has_grant(&rows,"d"));}
 }
