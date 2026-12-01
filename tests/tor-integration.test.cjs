@@ -217,7 +217,7 @@ test('34. Lost SOCKS listeners are recreated on navigation without direct fallba
  assert.match(native,/tor_transport::prepare\(id\).await\?/);
  assert.match(native,/if tab.view==old_view\{tab.view=None;\}/);
  assert.match(native,/restore_tor_proxy\(&app,id,false\).await\?/);
- assert.match(native,/"navigate"\|"activate"\|"reload"/);
+ assert.match(native,/"navigate"\|"activate"\|"reload-tab"\|"back"\|"forward"/);
  assert.match(native,/if name=="tor-reconnect"/);
  assert.match(app,/action:'tor-reconnect',requiresTor:true/);
  assert.match(transport,/static PREPARE_GATE:/);

@@ -551,7 +551,7 @@ fn poll_loop(app:AppHandle){
                         if let Some(id)=row.get("id").and_then(Value::as_str){
                             let name=row.get("name").and_then(Value::as_str).unwrap_or("Your device");
                             if session_authorized(&app,generation,id,"",Some(device)).is_ok(){
-                                tauri::async_runtime::block_on(session::run(app.clone(),id.to_owned(),name.to_owned(),String::new(),generation,Some(device.clone())));
+                                tauri::async_runtime::block_on(session::run(app.clone(),id.to_owned(),name.to_owned(),String::new(),generation,Some(device.clone()),None));
                                 retry_after.insert(id.to_owned(),std::time::Instant::now()+std::time::Duration::from_secs(8));
                                 continue;
                             }
@@ -578,7 +578,7 @@ fn poll_loop(app:AppHandle){
             if retry_after.contains_key(id)||!has_grant(&contacts,contact){continue;}
             let Ok(row)=authorized_request(&app,generation,id,contact) else{continue;};
             if row.get("offer")!=Some(&Value::Null)||row.get("answer")!=Some(&Value::Null){continue;}
-            tauri::async_runtime::block_on(session::run(app.clone(),id.to_owned(),name.to_owned(),contact.to_owned(),generation,None));
+            tauri::async_runtime::block_on(session::run(app.clone(),id.to_owned(),name.to_owned(),contact.to_owned(),generation,None,owned.clone()));
             retry_after.insert(id.to_owned(),std::time::Instant::now()+std::time::Duration::from_secs(8));
             break;
         }
@@ -750,11 +750,14 @@ mod session{
     struct Capture{child:Child}
     impl Drop for Capture{fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();}}
 
-    pub async fn run(app:AppHandle,request_id:String,requester:String,contact:String,generation:u64,owned:Option<OwnedHost>){
+    pub async fn run(app:AppHandle,request_id:String,requester:String,contact:String,generation:u64,owned:Option<OwnedHost>,presence:Option<OwnedHost>){
         let viewer=requester.clone();
         if !local_authorized(&app,generation){return;}
         session_status(&app,generation,&format!("Starting capture for {viewer}…"),true,&viewer);
+        // A friend session must not make the registered PC appear offline.
+        let heartbeat=presence.map(|device|{let task=app.clone();let alive=Arc::new(AtomicBool::new(true));let check=alive.clone();std::thread::spawn(move||{while check.load(Ordering::Acquire)&&local_authorized(&task,generation){let _=device.call(&task,generation,"online",json!({}));std::thread::sleep(std::time::Duration::from_secs(5));}});alive});
         let result=run_inner(&app,&request_id,&viewer,&contact,generation,owned.as_ref()).await;
+        if let Some(alive)=heartbeat{alive.store(false,Ordering::Release);}
         if local_authorized(&app,generation){
             if let Err(error)=result{session_status(&app,generation,&format!("Screen access session failed: {error}"),false,"");}
             else{session_status(&app,generation,"Session ended. Online for approved friends.",false,"");}
