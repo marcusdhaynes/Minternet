@@ -6,7 +6,7 @@ use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND,POINT,RECT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+    GetClientRect, GetWindowRect, SetWindowPos, IsWindowVisible, ShowWindow, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
 
@@ -40,7 +40,7 @@ fn different(a:Bounds,b:Bounds)->bool{
 fn correct(hwnd:HWND,parent:HWND,controller:&ICoreWebView2Controller,
            wanted:Bounds)->bool{
     let [x,y,w,h]=wanted;
-    if w<16||h<16{return false;}
+    if w<1||h<1{return false;}
     let mut fixed=false;
     let mut host_moved=false;
     let mut viewport_resized=false;
@@ -66,7 +66,7 @@ fn correct(hwnd:HWND,parent:HWND,controller:&ICoreWebView2Controller,
     // DirectComposition surface. Rebind with a single 1px bounds nudge then
     // restore the exact viewport. Only on a verified native host drift:
     // healthy sites never receive periodic resize flashes.
-    if host_moved && !viewport_resized && w>16{
+    if host_moved && !viewport_resized && w>16 && h>16{
         let _=unsafe{controller.SetBounds(RECT{
             left:0,top:0,right:w-1,bottom:h
         })};
@@ -144,7 +144,15 @@ pub fn force_compositor_rebind(view:&tauri::Webview){
 
 pub fn ensure_visible(view:&tauri::Webview){
     let _=view.with_webview(|native|{
-        correct_visibility(&native.controller());
+        let controller=native.controller();
+        let mut hwnd=HWND::default();
+        // IsVisible is a COM flag, not the Win32 host's visibility.
+        // Both must be visible for a page to reach the actual window.
+        if unsafe{controller.ParentWindow(&mut hwnd)}.is_ok()
+            && !unsafe{IsWindowVisible(hwnd)}.as_bool(){
+            let _=unsafe{ShowWindow(hwnd,SW_SHOWNOACTIVATE)};
+        }
+        correct_visibility(&controller);
     });
 }
 

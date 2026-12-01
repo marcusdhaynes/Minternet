@@ -1081,6 +1081,9 @@ fn session_file(app: &tauri::AppHandle) -> Result<PathBuf,String> {
     if std::env::args().any(|a|a=="--minternet-last-active-smoke"){
         return Ok(std::env::temp_dir().join("minternet-last-active-fixture.v1.json"));
     }
+    if std::env::args().any(|a|a=="--minternet-supertab-render-smoke"){
+        return Ok(std::env::temp_dir().join("minternet-supertab-fixture.v1.json"));
+    }
     let dir=app.path().app_data_dir().map_err(|e|e.to_string())?;
     Ok(dir.join("browser-session.v1.json"))
 }
@@ -1246,7 +1249,7 @@ fn save_session(app: &tauri::AppHandle) -> Result<(),String> {
     Ok(())
 }
 fn restore_session(app: &tauri::AppHandle) {
-    if !std::env::args().any(|a|a=="--minternet-last-active-smoke") &&
+    if !std::env::args().any(|a|a=="--minternet-last-active-smoke"||a=="--minternet-supertab-render-smoke") &&
         std::env::args().any(|a|a.starts_with("--minternet-") && a.ends_with("smoke")){
         restore_pinned(app);return;
     }
@@ -2978,6 +2981,26 @@ fn reconcile_visible_child_bounds(app:&tauri::AppHandle)->bool {
             native_surface::ensure_visible(&view);
         }
     }
+    // Verify the native bounds of the auxiliary split controls too. A badge
+    // or transparent divider accidentally expanded to the client rectangle
+    // can obscure perfectly healthy website controllers beneath it.
+    #[cfg(windows)]
+    if count>1&&!overlay_open{
+        let left=app.state::<SplitThreeLeft>().0.lock().map(|s|*s).unwrap_or(false);
+        for (index,id) in visible_split(app).iter().enumerate(){
+            let (x,y,w,_)=split_rect_on_side(index,count,width,available,top,ratios.0,ratios.1,left);
+            if let Some(view)=app.get_webview(&format!("split-badge-{id}")){
+                native_surface::verify(&view,parent_hwnd,[(x*scale).round() as i32,(y*scale).round() as i32,
+                    (w.min(104.0)*scale).round() as i32,(16.0*scale).round() as i32]);
+            }
+        }
+        for (axis,x,y,w,h) in split_divider_rects(count,width,available,top,ratios,left){
+            if let Some(view)=app.get_webview(&format!("split-divider-{axis}")){
+                native_surface::verify(&view,parent_hwnd,[(x*scale).round() as i32,(y*scale).round() as i32,
+                    (w*scale).round() as i32,(h*scale).round() as i32]);
+            }
+        }
+    }
     corrected
 }
 
@@ -3023,13 +3046,17 @@ fn schedule_startup_bounds_reconciliation(app:&tauri::AppHandle){
                 let Some(window)=task.get_window("main")else{return};
                 if window.is_minimized().unwrap_or(true){return;}
                 reconcile_visible_child_bounds(&task);
+                // A missing controller is distinct from a white document.
+                // Recreate only the missing visible pane; never touch siblings.
+                #[cfg(windows)]
+                repair_missing_split_members(&task);
                 // A correctly sized WebView2 child can still display a white
                 // compositor/document after an SPA transition or GPU restart.
                 // NavigationCompleted only checks once; supervise the active
                 // settled HTTPS page throughout the browser session.
                 // The probe reads an allowlisted bitmask only (no page data).
                 #[cfg(windows)]
-                if cycles % (if cycles < 60 { 15 } else { 3 }) == 0 {
+                if cycles % (if cycles < 60 { if visible_split(&task).len()>1{2}else{15} } else { if visible_split(&task).len()>1{1}else{3} }) == 0 {
                     let foreground=foreground_tab_ids(&task);
                     let candidates = {
                         let state = task.state::<Mutex<Browser>>();
@@ -3048,6 +3075,37 @@ fn schedule_startup_bounds_reconciliation(app:&tauri::AppHandle){
             });
         }
     });
+}
+#[cfg(windows)]
+fn split_smoke_pass(){
+    let path=std::env::temp_dir().join(format!("minternet-supertab-render-{}.ok",std::process::id()));
+    let _=std::fs::write(path,"PASS: four restored supertab HTTPS panes produced independent nonwhite captures and verified DOM");
+}
+#[cfg(windows)]
+fn repair_missing_split_members(app:&tauri::AppHandle){
+    let members=visible_split(app);
+    if members.len()<2||site_fullscreen::active(app){return;}
+    let missing={
+        let state=app.state::<Mutex<Browser>>();
+        let Ok(b)=state.lock()else{return};
+        b.tabs.iter().filter(|t|members.contains(&t.id)&&!t.private&&!t.tor&&t.secret_id.is_none()
+            &&!b.warming.contains(&t.id)&&is_real_page_url(&t.url)
+            &&t.view.as_deref().is_none_or(|label|app.get_webview(label).is_none()))
+            .map(|t|(t.id,t.url.clone())).collect::<Vec<_>>()
+    };
+    static LAST:std::sync::OnceLock<Mutex<HashMap<u32,Instant>>>=std::sync::OnceLock::new();
+    for (id,url) in missing{
+        let allowed=LAST.get_or_init(||Mutex::new(HashMap::new())).lock().ok().is_some_and(|mut attempts|{
+            attempts.retain(|_,when|when.elapsed()<Duration::from_secs(10));
+            if attempts.contains_key(&id){return false;}
+            attempts.insert(id,Instant::now());true
+        });
+        if allowed{
+            if let Ok(target)=tauri::Url::parse(&url){
+                let _=navigate_tab(app,id,Some(target),false);
+            }
+        }
+    }
 }
 // A page can create its native child after the first parent-window layout.
 // Check its geometry following navigation without changing a correct surface.
@@ -3178,7 +3236,7 @@ fn display_active(app: &tauri::AppHandle) {
         let active=b.active_id;
         let now=Instant::now();
         for tab in &mut b.tabs {
-            if tab.id==active { tab.inactive_since=None; }
+            if tab.id==active || split.contains(&tab.id) { tab.inactive_since=None; }
             else if tab.inactive_since.is_none(){tab.inactive_since=Some(now);}
         }
         if split.len()>1{
@@ -3636,7 +3694,15 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     let Some(window) = app.get_window("main") else { return Err("Missing window".into()) };
     let label = format!("tab-{id}");
     let (width, height) = dimensions(&window)?;
-    let top = chrome_top(app);
+    let top = chrome_top(app)+if find_visible(app){FIND_BAR}else{0.0};
+    // Create the controller at its final pane rectangle, never at full-window
+    // size followed by an immediate resize while the first frame is rendering.
+    let members=visible_split(app);
+    let (initial_x,initial_y,initial_w,initial_h)=if let Some(index)=members.iter().position(|member|*member==id).filter(|_|members.len()>1){
+        let ratios=app.state::<SplitRatios>().0.lock().map(|r|*r).unwrap_or((0.5,0.5));
+        let left=app.state::<SplitThreeLeft>().0.lock().map(|s|*s).unwrap_or(false);
+        split_rect_on_side(index,members.len(),width,(height-top).max(1.0),top,ratios.0,ratios.1,left)
+    }else{(0.0,top,width,(height-top).max(1.0))};
     let for_load = app.clone();
     let for_navigation = app.clone();
     let for_title = app.clone();
@@ -4559,8 +4625,8 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     let zoom=app.state::<ZoomState>().0.lock().map(|n|*n).unwrap_or(1.0);
     let created=window.add_child(
         builder,
-        LogicalPosition::new(0.0, top),
-        LogicalSize::new(width, (height - top).max(1.0)),
+        LogicalPosition::new(initial_x,initial_y),
+        LogicalSize::new(initial_w.max(1.0),initial_h.max(1.0)),
     ).map_err(|e| e.to_string())?;
     let _=created.set_zoom(zoom);
     // WebView2 has already selected the page's actual favicon (including
@@ -5533,7 +5599,7 @@ fn activated(app: &tauri::AppHandle) -> Result<(), String> {
     let current={
         let state=app.state::<Mutex<Browser>>();
         let b=state.lock().map_err(|e|e.to_string())?;
-        b.active().map(|tab|(tab.id,tab.url.clone(),tab.view.is_some()))
+        b.active().map(|tab|(tab.id,tab.url.clone(),tab.view.as_deref().is_some_and(|label|app.get_webview(label).is_some())))
     };
     let Some((id,url,view_exists))=current else {
         display_active(app);
@@ -9442,7 +9508,7 @@ fn main() {
                 let state=app.state::<Mutex<Browser>>();
                 state.lock().map_err(|e|e.to_string())?.add(*private)?;
             }else if smoke && !std::env::args().any(|a|
-                a=="--minternet-pin-reopen-smoke"||a=="--minternet-last-active-smoke") {
+                a=="--minternet-pin-reopen-smoke"||a=="--minternet-last-active-smoke"||a=="--minternet-supertab-render-smoke") {
                 let store=app.state::<Mutex<Browser>>();
                 let mut b=store.lock().map_err(|e|e.to_string())?;
                 b.add(false)?;
@@ -10085,6 +10151,10 @@ fn main() {
             // WebView2 add_child. Fix native child bounds once the startup
             // window has settled; future passes are no-ops when already aligned.
             schedule_startup_bounds_reconciliation(app.handle());
+            #[cfg(windows)]
+            if std::env::args().any(|a|a=="--minternet-supertab-render-smoke"){
+                render_visual::start_split_smoke(app.handle());
+            }
             schedule_wgu_login_autofill(app.handle());
             if geometry_smoke {
                 let id=app.state::<Mutex<Browser>>().lock()
