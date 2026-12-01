@@ -8809,7 +8809,13 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         "app-version" => {
             return Ok(json!({"version":portable_updater::installed_version()}));
         }
+        "update-check-native" => {
+            if webview.label()!="chrome"{return Err("Update checks belong to trusted browser chrome".into());}
+            return tauri::async_runtime::spawn_blocking(portable_updater::check)
+                .await.map_err(|e|e.to_string())?;
+        }
         "update-install" => {
+            if webview.label()!="chrome"{return Err("Updates belong to trusted browser chrome".into());}
             portable_updater::start(app.clone())?;
             return Ok(json!({"ok":true,"started":true}));
         }

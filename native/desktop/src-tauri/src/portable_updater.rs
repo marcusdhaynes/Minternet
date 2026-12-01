@@ -57,7 +57,8 @@ fn latest_asset(data:&Value)->Result<(String,String,String),String>{
     for asset in assets {
         let Some(name)=asset.get("name").and_then(Value::as_str) else{continue};
         let Some(url)=asset.get("browser_download_url").and_then(Value::as_str) else{continue};
-        if !url.starts_with("https://github.com/marcusdhaynes/Minternet/releases/download/"){continue;}
+        let exact=format!("https://github.com/marcusdhaynes/Minternet/releases/download/{tag}/{name}");
+        if url!=exact{continue;}
         if name==prefix {binary=Some(url.to_string());}
         if name=="SHA256SUMS.txt" {checksum=Some(url.to_string());}
     }
@@ -72,11 +73,10 @@ fn installable(release:&Value)->bool{
     if !tag.starts_with('v')||version_key(tag).is_none(){return false;}
     let expected=format!("Minternet-Windows-Portable-{tag}.exe");
     let Some(assets)=release.get("assets").and_then(Value::as_array) else{return false};
-    let trusted="https://github.com/marcusdhaynes/Minternet/releases/download/";
     let valid=|name:&str|assets.iter().any(|asset|
         asset.get("name").and_then(Value::as_str)==Some(name) &&
         asset.get("browser_download_url").and_then(Value::as_str)
-            .is_some_and(|url|url.starts_with(trusted))
+            .is_some_and(|url|url==format!("https://github.com/marcusdhaynes/Minternet/releases/download/{tag}/{name}"))
     );
     valid(&expected)&&valid("SHA256SUMS.txt")
 }
@@ -122,6 +122,9 @@ fn fetch_newest_published()->Result<Value,String>{
         if errors.len()>=2{"GitHub Releases could not be checked".to_string()}
         else{"No verified Windows release with EXE and SHA256SUMS is published".to_string()}
     )
+}
+pub fn check()->Result<Value,String>{
+    fetch_newest_published()
 }
 fn remote(url:&str)->Result<ureq::Response,String>{
     let asset=url.starts_with("https://github.com/");

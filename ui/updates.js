@@ -132,8 +132,22 @@
       if(latest&&!releases.some(item=>item.tag===latest.tag))releases.push(latest);
       releases.sort((a,b)=>isNewer(a.version,b.version)?-1:isNewer(b.version,a.version)?1:0);
       if(releases.length)return {release:releases[0]};
-      if(!error)return {release:null,unpublished:true};
+      if(!error){
+        // Even an empty browser response can be caused by network filtering.
+        // Consult the native HTTPS client before declaring no published EXE.
+        if(window.__TAURI__&&window.minternet?.command){
+          try{const r=convertRelease(await window.minternet.command('update-check-native'));if(r)return {release:r};}catch{}
+        }
+        return {release:null,unpublished:true};
+      }
       if(attempt===0)await new Promise(ok=>setTimeout(ok,400));
+    }
+    if(window.__TAURI__&&window.minternet?.command){
+      try{
+        const data=await window.minternet.command('update-check-native');
+        const release=convertRelease(data);
+        if(release)return {release};
+      }catch(nativeError){error=nativeError;}
     }
     throw error||new Error('GitHub release verification is unavailable.');
   }
@@ -392,7 +406,12 @@
       const title=document.createElement('summary');title.textContent="What's New";
       const body=document.createElement('p');body.textContent=info.notes;notes.append(title,body);notes.addEventListener('toggle',()=>{if(!notes.open)redraw();});details.append(notes);}
     const link=document.createElement('a');link.href=RELEASES;link.target='_blank';link.rel='noopener';link.textContent='GitHub Releases';
-    details.append(link);el.append(details);
+    details.append(link);
+    if(info?.downloadUrl){
+      const download=document.createElement('a');download.href=info.downloadUrl;download.target='_blank';download.rel='noopener';download.textContent='Download verified EXE';
+      download.style.marginLeft='8px';details.append(download);
+    }
+    el.append(details);
     if(focusSelector)el.querySelector?.(focusSelector)?.focus?.({preventScroll:true});
   }
   async function mountSection(el){
@@ -403,8 +422,12 @@
       // Avoid a slow automatic feed poll racing the manual result.
       if(pollInFlight)await pollInFlight;
       const info=await checkForUpdate();
-      await refreshPipelineStatus();
       displayedRelease=preferredRelease(info);
+      // Expose a verified download immediately, without waiting on the
+      // independent Actions-status query or hiding it when main fails.
+      renderSection(el,displayedRelease,lastStatus?.message||'',false);
+      await refreshPipelineStatus();
+      displayedRelease=preferredRelease(displayedRelease);
       if(displayedRelease&&!isDismissed(displayedRelease.version))mountRibbon(displayedRelease);
     })().finally(()=>{manualCheck=null;renderSection(el,displayedRelease,lastStatus?.message||'Unable to verify update status.');});
     return manualCheck;
