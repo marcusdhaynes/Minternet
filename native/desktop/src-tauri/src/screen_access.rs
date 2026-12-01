@@ -21,6 +21,26 @@ use tauri::{AppHandle,Manager,Emitter};
 const SUPABASE_URL:&str="https://tbrqqjrzknhdnwcpkqro.supabase.co";
 const ANON_KEY:&str="sb_publishable_BlALANbrrBPf_0IHiuL7HQ_55P6XiTS";
 const SECRET_KIND:&str="screenaccess";
+const RELAY_KIND:&str="screenaccessrelay";
+
+// Credentials are supplied only by the local device owner; no public relay
+// passwords, cloud secrets, or guest-supplied endpoints are accepted.
+fn parse_relay(value:&Value)->Result<(Vec<String>,String,String),String>{
+    let raw=value.get("urls").and_then(Value::as_str).ok_or("Enter TURN server URLs")?;
+    let urls:Vec<String>=raw.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect();
+    if urls.is_empty()||urls.len()>4||urls.iter().any(|s|{
+        let endpoint=s.strip_prefix("turn:").or_else(||s.strip_prefix("turns:"));
+        endpoint.map(|e|e.is_empty()||e.len()>240||e.contains('@')||e.contains('/')||e.contains('#')||e.chars().any(char::is_whitespace)).unwrap_or(true)
+    }){return Err("Enter 1–4 TURN or TURNS URLs, one per line, without embedded credentials".into());}
+    let username=value.get("username").and_then(Value::as_str).filter(|s|!s.is_empty()&&s.len()<=256).ok_or("Enter a TURN username")?.to_owned();
+    let credential=value.get("credential").and_then(Value::as_str).filter(|s|!s.is_empty()&&s.len()<=512).ok_or("Enter a TURN credential")?.to_owned();
+    Ok((urls,username,credential))
+}
+fn relay_config()->Result<Option<(Vec<String>,String,String)>,String>{
+    let Some(raw)=super::device_secrets::read(RELAY_KIND)? else{return Ok(None)};
+    let value=serde_json::from_str::<Value>(&raw).map_err(|_|"Stored TURN configuration is invalid".to_owned())?;
+    parse_relay(&value).map(Some)
+}
 
 #[derive(Default)]
 struct Inner {
@@ -115,7 +135,7 @@ fn snapshot(app:&AppHandle)->Value{
         None=>(false,String::new(),"Unavailable".into(),false,String::new(),false),
     };
     json!({"enabled":enabled,"signedIn":signed_in(),"email":email,
-        "status":status,"hosting":hosting,"viewer":viewer,"ready":ready,"supported":cfg!(windows)})
+        "status":status,"hosting":hosting,"viewer":viewer,"ready":ready,"relayConfigured":matches!(relay_config(),Ok(Some(_))),"supported":cfg!(windows)})
 }
 fn set_status(app:&AppHandle,status:&str,hosting:bool,viewer:&str){
     {
@@ -213,6 +233,18 @@ fn rpc(access:&str,name:&str,args:Value)->Result<Value,String>{
 pub fn action(app:&AppHandle,name:&str,value:&Value)->Result<Value,String>{
     match name{
         "screen-access-get"=>Ok(snapshot(app)),
+        "screen-access-relay-save"=>{
+            if !cfg!(windows){return Err("TURN configuration requires the Windows native host".into());}
+            let (urls,username,credential)=parse_relay(value)?;
+            let record=json!({"urls":urls.join("\n"),"username":username,"credential":credential}).to_string();
+            if record.len()>1024{return Err("TURN configuration is too large for local credential storage".into());}
+            super::device_secrets::write(RELAY_KIND,&record)?;
+            Ok(snapshot(app))
+        },
+        "screen-access-relay-clear"=>{
+            super::device_secrets::remove(RELAY_KIND)?;
+            Ok(snapshot(app))
+        },
         "screen-access-sign-in"=>{
             if !cfg!(windows)||value.get("consentVersion").and_then(Value::as_u64)!=Some(3){
                 return Err("Explicit local device authorization is required.".into());
@@ -598,12 +630,15 @@ mod session{
             .map_err(|e|e.to_string())?;
         let api=APIBuilder::new().with_media_engine(media)
             .with_interceptor_registry(registry).build();
-        let config=RTCConfiguration{
-            ice_servers:vec![RTCIceServer{
-                urls:vec!["stun:stun.cloudflare.com:3478".to_owned(),
-                    "stun:stun.l.google.com:19302".to_owned()],
-                ..Default::default()}],
-            ..Default::default()};
+        let mut ice_servers=vec![RTCIceServer{
+            urls:vec!["stun:stun.cloudflare.com:3478".to_owned(),
+                "stun:stun.l.google.com:19302".to_owned()],
+            ..Default::default()}];
+        if let Some((urls,username,credential))=relay_config()?{
+            ice_servers.push(RTCIceServer{urls,username,credential,..Default::default()});
+        }
+        // ICE chooses a working route: direct where possible, relay where needed.
+        let config=RTCConfiguration{ice_servers,..Default::default()};
         let peer=api.new_peer_connection(config).await.map_err(|e|e.to_string())?;
         let result:Result<(),String>=async{
         let video_track=Arc::new(TrackLocalStaticSample::new(
@@ -765,6 +800,14 @@ mod permission_tests {
   let rows=json!([{"incoming":true,"has_offer":false,"id":"bad"},{"incoming":false,"has_offer":false,"id":"out","contact_id":"x"},{"incoming":true,"has_offer":true,"id":"offered","contact_id":"x"},{"incoming":true,"has_offer":false,"id":"revoked","contact_id":"r"},{"incoming":true,"has_offer":false,"id":"valid","contact_id":"v","requester_name":"Friend"}]);
   let contacts=json!([{"id":"r","state":"accepted","screen_access":false},{"id":"v","state":"accepted","screen_access":true}]);
   assert_eq!(pending_requests(&rows).filter(|(_,contact,_)|has_grant(&contacts,contact)).collect::<Vec<_>>(),vec![("valid","v","Friend")]);
+ }
+ #[test] fn turn_config_validates_credentials_and_rejects_non_turn_urls(){
+  let good=json!({"urls":"turn:relay.example.test:3478?transport=udp\nturns:relay.example.test:443?transport=tcp","username":"example","credential":"test-only"});
+  assert_eq!(parse_relay(&good).unwrap().0.len(),2);
+  for bad in ["https://relay.example.test","stun:relay.example.test","turn:","turn:user@relay.example.test","turn:relay.example.test/path"]{
+   assert!(parse_relay(&json!({"urls":bad,"username":"u","credential":"p"})).is_err());
+  }
+  assert!(parse_relay(&json!({"urls":"turn:relay.example.test","username":"u","credential":""})).is_err());
  }
  #[test] fn only_exact_accepted_screen_grant(){let rows=json!([{"id":"a","state":"accepted","screen_access":true},{"id":"b","state":"accepted","screen_access":false},{"id":"c","state":"pending","screen_access":true}]);assert!(has_grant(&rows,"a"));assert!(!has_grant(&rows,"b"));assert!(!has_grant(&rows,"c"));assert!(!has_grant(&rows,"d"));}
 }

@@ -9,6 +9,7 @@ fn target(kind:&str)->Result<String,String>{
         "vault"=>Ok("Minternet:BrowserVaultAutoUnlock:v1".into()),
         "bookmarks"=>Ok("Minternet:SecretBookmarksAutoUnlock:v1".into()),
         "screenaccess"=>Ok("Minternet:ScreenAccess:v1".into()),
+        "screenaccessrelay"=>Ok("Minternet:ScreenAccessRelay:v1".into()),
         #[cfg(test)]
         id if id.starts_with("ci-self-test-") &&
             id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-') &&

@@ -6344,7 +6344,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     if name.starts_with("media-library-"){
         return Err("Marmaladeum media libraries are managed by the standalone browser extension.".into());
     }
-    if matches!(name.as_str(),"screen-access-get"|"screen-access-sign-in"|"screen-access-sign-out"|"screen-access-set-enabled"){
+    if matches!(name.as_str(),"screen-access-get"|"screen-access-sign-in"|"screen-access-sign-out"|"screen-access-set-enabled"|"screen-access-relay-save"|"screen-access-relay-clear"){
         if webview.label()!="chrome"{return Err("Screen access is controlled only by trusted local browser chrome.".into());}
         return screen_access::action(&app,&name,&value);
     }

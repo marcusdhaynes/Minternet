@@ -18,7 +18,17 @@
       <input id="screenAccessEmail" name="username" type="email" autocomplete="username" placeholder="Somniel email" aria-label="Somniel email" required>
       <input id="screenAccessPassword" name="password" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password" required>
       <div class="confluence-action-row"><button type="submit" data-submit>Connect &amp; Authorize</button><button type="button" data-cancel>Cancel</button></div>
-    </form>`;
+    </form>
+    <details data-relay-settings>
+      <summary>Network relay <small data-relay-state></small></summary>
+      <p>Optional TURN fallback for restrictive networks. Configure an authorized relay once on this device. Direct connections remain preferred.</p>
+      <form data-relay-form autocomplete="off">
+        <textarea data-relay-urls rows="2" placeholder="turn:relay.example.com:3478?transport=udp" aria-label="TURN server URLs, one per line" required></textarea>
+        <input data-relay-user type="text" placeholder="TURN username" aria-label="TURN username" required>
+        <input data-relay-password type="password" autocomplete="new-password" placeholder="TURN credential" aria-label="TURN credential" required>
+        <div class="confluence-action-row"><button type="submit">Save relay</button><button type="button" data-relay-clear>Clear</button></div>
+      </form>
+    </details>`;
   const footer=panel.querySelector('.bookmark-settings-foot');
   if(footer)panel.insertBefore(section,footer);else panel.append(section);
   const popup=document.createElement('section');
@@ -81,6 +91,9 @@
       const signout=q(root,'[data-signout]');signout.hidden=!s.signedIn;signout.disabled=busy;
     }
     q(form,'[data-submit]').disabled=busy;
+    q(section,'[data-relay-state]').textContent=s.relayConfigured?'· Configured':'· Direct only';
+    q(section,'[data-relay-clear]').disabled=busy||!s.relayConfigured;
+    q(section,'[data-relay-form] button[type=submit]').disabled=busy||s.supported===false;
     if(s.signedIn){form.hidden=true;password.value='';}
     position();
   }
@@ -111,6 +124,15 @@
     const credentials={email:email.value.trim(),password:password.value,consentVersion:3};
     password.value='';await change('screen-access-sign-in',credentials);credentials.password='';
   });
+  const relayForm=q(section,'[data-relay-form]');
+  relayForm.addEventListener('submit',async event=>{
+    event.preventDefault();if(busy)return;
+    const secret=q(relayForm,'[data-relay-password]');
+    const config={urls:q(relayForm,'[data-relay-urls]').value,username:q(relayForm,'[data-relay-user]').value,credential:secret.value};
+    secret.value='';await change('screen-access-relay-save',config);config.credential='';
+    if(current?.relayConfigured)relayForm.reset();
+  });
+  q(relayForm,'[data-relay-clear]').addEventListener('click',()=>{relayForm.reset();void change('screen-access-relay-clear');});
   q(form,'[data-cancel]').addEventListener('click',()=>{form.hidden=true;password.value='';});
   indicator?.addEventListener('click',()=>{
     if(!popup.hidden){closeMenu();return;}

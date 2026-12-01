@@ -26,3 +26,12 @@ test('native host connection enables only after verified account authentication'
  const main=read('native/desktop/src-tauri/src/main.rs');
  assert.match(main,/if webview.label\(\)!="chrome"\{return Err\("Screen access/);
 });
+
+test('persistent relay is optional and credentials stay in trusted native storage',()=>{
+ const rs=read('native/desktop/src-tauri/src/screen_access.rs'),main=read('native/desktop/src-tauri/src/main.rs'),ui=read('ui/screen-access-ui.js');
+ assert.match(rs,/device_secrets::write\(RELAY_KIND,&record\)/);
+ assert.match(rs,/ice_servers\.push\(RTCIceServer\{urls,username,credential/);
+ assert.match(main,/"screen-access-relay-save"\|"screen-access-relay-clear"/);
+ assert.match(ui,/secret.value='';await change\('screen-access-relay-save'/);
+ assert.doesNotMatch(ui,/localStorage|sessionStorage/);
+});
