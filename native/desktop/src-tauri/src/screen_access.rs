@@ -635,7 +635,7 @@ mod session{
                 "stun:stun.l.google.com:19302".to_owned()],
             ..Default::default()}];
         if let Some((urls,username,credential))=relay_config()?{
-            ice_servers.push(RTCIceServer{urls,username,credential,credential_type:webrtc::ice_transport::ice_credential_type::RTCIceCredentialType::Password});
+            ice_servers.push(RTCIceServer{urls,username,credential});
         }
         // ICE chooses a working route: direct where possible, relay where needed.
         let config=RTCConfiguration{ice_servers,..Default::default()};
