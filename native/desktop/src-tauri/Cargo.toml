@@ -29,7 +29,8 @@ tauri-plugin-dialog = "2"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-webrtc = "=0.12.0"
+webrtc = { version = "=0.12.0", features = ["pem"] }
+rcgen = "=0.13.2"
 ogg = "0.9"
 bytes = "1"
 # Decode in-memory WebView2 captures for strictly local white-frame detection.

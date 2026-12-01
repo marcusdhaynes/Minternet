@@ -367,9 +367,76 @@ pub fn start(app:AppHandle){
 }
 
 #[cfg(windows)]
+#[derive(Clone)]
+struct OwnedHost {
+    owner:String,
+    id:String,
+    secret:String,
+    certificate:webrtc::peer_connection::certificate::RTCCertificate,
+}
+#[cfg(windows)]
+impl OwnedHost {
+    fn load_or_register(app:&AppHandle,generation:u64)->Result<Self,String>{
+        use rand::{RngCore,rngs::OsRng};
+        use webrtc::peer_connection::certificate::RTCCertificate;
+        let owner=app.state::<ScreenAccessState>().0.lock().map_err(|_|"Host state unavailable")?.account_id.clone();
+        if owner.is_empty()||!local_authorized(app,generation){return Err("Local hosting disabled".into());}
+        let mut record=super::device_secrets::read("screenaccessdevice")?
+            .and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+        let certificate=if record.get("owner").and_then(Value::as_str)==Some(owner.as_str()){
+            let pem=super::device_secrets::read("screenaccessdevicecert")?.ok_or("Device certificate unavailable")?;
+            RTCCertificate::from_pem(&pem).map_err(|_|"Stored device certificate unavailable".to_owned())?
+        }else{
+            let key=rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e|e.to_string())?;
+            let cert=RTCCertificate::from_key_pair(key).map_err(|e|e.to_string())?;
+            let mut secret=[0u8;32];OsRng.fill_bytes(&mut secret);
+            let secret:String=secret.iter().map(|b|format!("{b:02x}")).collect();
+            record=json!({"owner":owner,"id":"","secret":secret});
+            if !local_authorized(app,generation){return Err("Local hosting disabled".into());}
+            super::device_secrets::write("screenaccessdevicecert",&cert.serialize_pem())?;
+            super::device_secrets::write("screenaccessdevice",&record.to_string())?;
+            cert
+        };
+        let fingerprint=certificate.get_fingerprints().into_iter().find(|f|f.algorithm=="sha-256")
+            .map(|f|f.value.replace(':',"").to_lowercase()).ok_or("Missing device fingerprint")?;
+        let secret=record.get("secret").and_then(Value::as_str).filter(|s|s.len()==64).ok_or("Device credential unavailable")?.to_owned();
+        let mut id=record.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+        if id.is_empty(){
+            let name=std::env::var("COMPUTERNAME").unwrap_or_else(|_|"Windows PC".into());
+            let name:String=format!("Minternet · {name}").chars().take(120).collect();
+            let result=read_rpc(app,generation,"confluence_owned_device",json!({"p_action":"register","p_name":name,"p_fingerprint":fingerprint,"p_secret":secret}))?;
+            id=result.as_str().filter(|s|!s.is_empty()).ok_or("Device registration failed")?.to_owned();
+            if !local_authorized(app,generation){return Err("Local hosting disabled".into());}
+            record["id"]=json!(id);
+            super::device_secrets::write("screenaccessdevice",&record.to_string())?;
+        }
+        Ok(Self{owner,id,secret,certificate})
+    }
+    fn call(&self,app:&AppHandle,generation:u64,action:&str,mut args:Value)->Result<Value,String>{
+        let owner=app.state::<ScreenAccessState>().0.lock().map_err(|_|"Host state unavailable")?.account_id.clone();
+        if owner!=self.owner||!local_authorized(app,generation){return Err("Device hosting disabled".into());}
+        args["p_action"]=json!(action);args["p_device"]=json!(self.id);args["p_secret"]=json!(self.secret);
+        // Only reads and idempotent heartbeats go through the authentication retry.
+        if matches!(action,"read"|"pending"|"online"|"renew"){read_rpc(app,generation,"confluence_owned_device",args)}
+        else{rpc(&access_token(app)?,"confluence_owned_device",args)}
+    }
+}
+#[cfg(windows)]
+fn session_authorized(app:&AppHandle,generation:u64,id:&str,contact:&str,owned:Option<&OwnedHost>)->Result<Value,String>{
+    if let Some(device)=owned{
+        device.call(app,generation,"online",json!({}))?;
+        let row=device.call(app,generation,"read",json!({"p_request":id}))?;
+        if row.is_null()||!local_authorized(app,generation){return Err("Device access ended or revoked".into());}
+        Ok(row)
+    }else{authorized_request(app,generation,id,contact)}
+}
+#[cfg(windows)]
 fn poll_loop(app:AppHandle){
     // A failed capture attempt must not monopolize the queue of approved friends.
     let mut retry_after=std::collections::HashMap::<String,std::time::Instant>::new();
+    let mut owned:Option<OwnedHost>=None;
+    let mut owned_generation=u64::MAX;
+    let mut next_registration=std::time::Instant::now();
     loop{
         std::thread::sleep(std::time::Duration::from_secs(2));
         retry_after.retain(|_,until|*until>std::time::Instant::now());
@@ -378,8 +445,29 @@ fn poll_loop(app:AppHandle){
             let locked=state.0.lock();
             match locked{Ok(g)=>(g.enabled,g.hosting,g.generation),Err(_)=>continue}
         };
+        if owned_generation!=generation{owned=None;owned_generation=generation;next_registration=std::time::Instant::now();}
         if !enabled||hosting{continue;}
         if !signed_in(){update_ready(&app,generation,false,"Host offline: local credentials unavailable.");continue;}
+        if owned.is_none()&&std::time::Instant::now()>=next_registration{
+            owned=OwnedHost::load_or_register(&app,generation).ok();
+            next_registration=std::time::Instant::now()+std::time::Duration::from_secs(20);
+        }
+        if let Some(device)=owned.as_ref(){
+            if device.call(&app,generation,"online",json!({})).is_ok(){
+                if let Ok(rows)=device.call(&app,generation,"pending",json!({})){
+                    if let Some(row)=rows.as_array().and_then(|a|a.iter().find(|r|r.get("id").and_then(Value::as_str).is_some_and(|id|!retry_after.contains_key(id)))){
+                        if let Some(id)=row.get("id").and_then(Value::as_str){
+                            let name=row.get("name").and_then(Value::as_str).unwrap_or("Your device");
+                            if session_authorized(&app,generation,id,"",Some(device)).is_ok(){
+                                tauri::async_runtime::block_on(session::run(app.clone(),id.to_owned(),name.to_owned(),String::new(),generation,Some(device.clone())));
+                                retry_after.insert(id.to_owned(),std::time::Instant::now()+std::time::Duration::from_secs(8));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let Ok(rows)=read_rpc(&app,generation,"confluence_browser_request_list",json!({})) else{
             update_ready(&app,generation,false,"Host offline: authentication or signaling unavailable; retrying.");
             std::thread::sleep(std::time::Duration::from_secs(4));
@@ -398,7 +486,7 @@ fn poll_loop(app:AppHandle){
             if retry_after.contains_key(id)||!has_grant(&contacts,contact){continue;}
             let Ok(row)=authorized_request(&app,generation,id,contact) else{continue;};
             if row.get("offer")!=Some(&Value::Null)||row.get("answer")!=Some(&Value::Null){continue;}
-            tauri::async_runtime::block_on(session::run(app.clone(),id.to_owned(),name.to_owned(),contact.to_owned(),generation));
+            tauri::async_runtime::block_on(session::run(app.clone(),id.to_owned(),name.to_owned(),contact.to_owned(),generation,None));
             retry_after.insert(id.to_owned(),std::time::Instant::now()+std::time::Duration::from_secs(8));
             break;
         }
@@ -570,18 +658,18 @@ mod session{
     struct Capture{child:Child}
     impl Drop for Capture{fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();}}
 
-    pub async fn run(app:AppHandle,request_id:String,requester:String,contact:String,generation:u64){
+    pub async fn run(app:AppHandle,request_id:String,requester:String,contact:String,generation:u64,owned:Option<OwnedHost>){
         let viewer=requester.clone();
         if !local_authorized(&app,generation){return;}
         session_status(&app,generation,&format!("Starting capture for {viewer}…"),true,&viewer);
-        let result=run_inner(&app,&request_id,&viewer,&contact,generation).await;
+        let result=run_inner(&app,&request_id,&viewer,&contact,generation,owned.as_ref()).await;
         if local_authorized(&app,generation){
             if let Err(error)=result{session_status(&app,generation,&format!("Screen access session failed: {error}"),false,"");}
             else{session_status(&app,generation,"Session ended. Online for approved friends.",false,"");}
         }
     }
-    async fn run_inner(app:&AppHandle,request_id:&str,viewer:&str,contact:&str,generation:u64)->Result<(),String>{
-        let request=authorized_request(app,generation,request_id,contact)?;
+    async fn run_inner(app:&AppHandle,request_id:&str,viewer:&str,contact:&str,generation:u64,owned:Option<&OwnedHost>)->Result<(),String>{
+        let request=session_authorized(app,generation,request_id,contact,owned)?;
         if request.get("offer")!=Some(&Value::Null)||request.get("answer")!=Some(&Value::Null){return Err("Request already handled by a host".into());}
         let ffmpeg=ffmpeg_path(app)?;
         // Video capture: DXGI (ddagrab) first, GDI (gdigrab) fallback.
@@ -664,7 +752,7 @@ mod session{
             ice_servers.push(RTCIceServer{urls,username,credential});
         }
         // ICE chooses a working route: direct where possible, relay where needed.
-        let config=RTCConfiguration{ice_servers,..Default::default()};
+        let config=RTCConfiguration{ice_servers,certificates:owned.map(|d|vec![d.certificate.clone()]).unwrap_or_default(),..Default::default()};
         let peer=api.new_peer_connection(config).await.map_err(|e|e.to_string())?;
         let result:Result<(),String>=async{
         let video_track=Arc::new(TrackLocalStaticSample::new(
@@ -703,13 +791,12 @@ mod session{
         let _=tokio::time::timeout(std::time::Duration::from_secs(10),
             gather_rx.recv()).await;
         let local=peer.local_description().await.ok_or("No local description")?;
-        authorized_request(app,generation,request_id,contact)?;
-        let token2=access_token(app)?;
-        let rid=request_id.to_string();
-        let posted=tokio::task::spawn_blocking(move||
-            rpc(&token2,"confluence_browser_request_offer",
-                json!({"p_id":rid,"p_offer":local.sdp})))
-            .await.map_err(|e|e.to_string())??;
+        session_authorized(app,generation,request_id,contact,owned)?;
+        let app2=app.clone();let rid=request_id.to_string();let device=owned.cloned();
+        let posted=tokio::task::spawn_blocking(move||{
+            if let Some(device)=device{device.call(&app2,generation,"offer",json!({"p_request":rid,"p_sdp":local.sdp}))}
+            else{rpc(&access_token(&app2)?,"confluence_browser_request_offer",json!({"p_id":rid,"p_offer":local.sdp}))}
+        }).await.map_err(|e|e.to_string())??;
         if posted!=Value::Bool(true){
             return Err("The screen request expired before sharing started".into());
         }
@@ -719,7 +806,8 @@ mod session{
         for _ in 0..80{
             if ended.load(Ordering::Relaxed){break;}
             let app2=app.clone();let rid=request_id.to_string();let cid=contact.to_string();
-            let row=tokio::task::spawn_blocking(move||authorized_request(&app2,generation,&rid,&cid)).await.map_err(|e|e.to_string())??;
+            let device=owned.cloned();
+            let row=tokio::task::spawn_blocking(move||session_authorized(&app2,generation,&rid,&cid,device.as_ref())).await.map_err(|e|e.to_string())??;
             if let Some(answer)=row.get("answer").and_then(Value::as_str){
                 peer.set_remote_description(
                     RTCSessionDescription::answer(answer.to_string())
@@ -731,7 +819,7 @@ mod session{
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         }
         if !answered{return Err("The viewer did not answer in time".into());}
-        authorized_request(app,generation,request_id,contact)?;
+        session_authorized(app,generation,request_id,contact,owned)?;
         session_status(app,generation,&format!("{viewer} is viewing this screen."),true,viewer);
         if !local_authorized(app,generation){return Err("Local hosting stopped".into());}
         if let Some(frame)=first_frame.take(){
@@ -786,15 +874,16 @@ mod session{
                 _=check.tick()=>{
                     // Independent interval cannot be starved by continuous video frames.
                     let app2=app.clone();let rid=request_id.to_string();let cid=contact.to_string();
-                    if !matches!(tokio::task::spawn_blocking(move||authorized_request(&app2,generation,&rid,&cid)).await,Ok(Ok(_))){break;}
+                    let device=owned.cloned();
+                    if !matches!(tokio::task::spawn_blocking(move||session_authorized(&app2,generation,&rid,&cid,device.as_ref())).await,Ok(Ok(_))){break;}
                     if connected.load(Ordering::Relaxed){
                         ever_connected=true;
                         if std::time::Instant::now()>=next_renewal{
-                            let app2=app.clone();let rid=request_id.to_string();
+                            let app2=app.clone();let rid=request_id.to_string();let device=owned.cloned();
                             let renewed=tokio::task::spawn_blocking(move||{
                                 if !local_authorized(&app2,generation){return Err("Local hosting disabled".to_owned());}
-                                let token=access_token(&app2)?;
-                                rpc(&token,"confluence_browser_session_renew",json!({"p_id":rid}))
+                                if let Some(device)=device{device.call(&app2,generation,"renew",json!({"p_request":rid}))}
+                                else{let token=access_token(&app2)?;rpc(&token,"confluence_browser_session_renew",json!({"p_id":rid}))}
                             }).await;
                             if !matches!(renewed,Ok(Ok(Value::Bool(true)))){return Err("Session renewal or authorization failed".into());}
                             next_renewal=std::time::Instant::now()+std::time::Duration::from_secs(60);
@@ -841,6 +930,15 @@ mod permission_tests {
   assert!(!rejected_token(name,"confluence_browser_request_list failed (403): permission denied"));
   assert!(!rejected_token(name,"confluence_browser_request_list failed: connection timed out"));
   assert!(!rejected_token(name,"other_rpc failed (401): unauthorized"));
+ }
+ #[cfg(windows)]
+ #[test] fn native_device_certificate_pem_preserves_sha256_fingerprint(){
+  use webrtc::peer_connection::certificate::RTCCertificate;
+  let cert=RTCCertificate::from_key_pair(rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap()).unwrap();
+  let pem=cert.serialize_pem();
+  assert!(pem.len()<=1024,"certificate must fit Windows Credential Manager");
+  let restored=RTCCertificate::from_pem(&pem).unwrap();
+  assert_eq!(cert.get_fingerprints()[0].value,restored.get_fingerprints()[0].value);
  }
  #[test] fn only_exact_accepted_screen_grant(){let rows=json!([{"id":"a","state":"accepted","screen_access":true},{"id":"b","state":"accepted","screen_access":false},{"id":"c","state":"pending","screen_access":true}]);assert!(has_grant(&rows,"a"));assert!(!has_grant(&rows,"b"));assert!(!has_grant(&rows,"c"));assert!(!has_grant(&rows,"d"));}
 }
