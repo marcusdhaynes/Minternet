@@ -89,6 +89,15 @@ pub fn claim(id:u32,url:&str,reason:&str)->Option<Recovery>{
         Some(Recovery::Recreate)
     }
 }
+// A genuinely painted, settled document ends a recovery episode. A later
+// independent rendering failure must not inherit its exhausted retry budget.
+pub fn confirmed_paint(id:u32,url:&str){
+    if let Some(registry)=ATTEMPTS.get(){
+        if let Ok(mut map)=registry.lock(){
+            if map.get(&id).is_some_and(|entry|entry.url==url){map.remove(&id);}
+        }
+    }
+}
 pub fn record(app:&tauri::AppHandle,id:u32,reason:&str){
     // Fixed allowlisted event names; no URL/selection/form contents. Never
     // touch the WebView2 profile or browser's session/cookie database.
@@ -274,6 +283,16 @@ mod tests{
         assert_eq!(claim(id,"https://visual.example/","visual-white"),Some(Recovery::Reload));
         assert_eq!(claim(id,"https://visual.example/","visual-white"),Some(Recovery::Recreate));
         assert_eq!(claim(id,"https://visual.example/","visual-white"),None);
+    }
+    #[test]fn verified_paint_resets_only_matching_recovery_episode(){
+        let id=std::process::id().wrapping_add(200_000);
+        let url="https://paint.example/";
+        assert_eq!(claim(id,url,"visual-white"),Some(Recovery::Reload));
+        assert_eq!(claim(id,url,"visual-white"),Some(Recovery::Recreate));
+        confirmed_paint(id,"https://other.example/");
+        assert_eq!(claim(id,url,"visual-white"),None);
+        confirmed_paint(id,url);
+        assert_eq!(claim(id,url,"visual-white"),Some(Recovery::Reload));
     }
     #[test]fn gpu_failure_is_not_misclassified_as_document_crash(){
         // GPU exits need a compositor rebind, not a destructive reload.

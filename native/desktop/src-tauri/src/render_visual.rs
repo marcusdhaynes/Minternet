@@ -91,30 +91,30 @@ fn read_preview(stream:&IStream)->Option<Vec<u8>>{
 // content page with text in the center remains excluded. The second captured
 // sample and the SAFE_TO_RESTART check still guard against false positives.
 // The source PNG and uncompressed pixels are discarded immediately afterward.
-fn fully_white(png:&[u8])->bool{
-    if png.len()<32||png.len()>MAX_CAPTURE_BYTES{return false;}
+fn classify_preview(png:&[u8])->Option<bool>{
+    if png.len()<32||png.len()>MAX_CAPTURE_BYTES{return None;}
     let mut decoder=png::Decoder::new(Cursor::new(png));
     decoder.set_transformations(png::Transformations::EXPAND|png::Transformations::STRIP_16);
-    let Ok(mut reader)=decoder.read_info() else{return false};
-    let Some(required)=usize::try_from(reader.output_buffer_size()).ok() else{return false};
-    if required>64*1024*1024{return false;}
+    let Ok(mut reader)=decoder.read_info() else{return None};
+    let Some(required)=usize::try_from(reader.output_buffer_size()).ok() else{return None};
+    if required>64*1024*1024{return None;}
     let mut pixels=vec![0u8;required];
-    let Ok(info)=reader.next_frame(&mut pixels) else{return false};
-    if info.width<200||info.height<140{return false;}
+    let Ok(info)=reader.next_frame(&mut pixels) else{return None};
+    if info.width<200||info.height<140{return None;}
     let channels=match info.color_type{
         png::ColorType::Rgb=>3,
         png::ColorType::Rgba=>4,
         png::ColorType::Grayscale=>1,
         png::ColorType::GrayscaleAlpha=>2,
-        png::ColorType::Indexed=>return false,
+        png::ColorType::Indexed=>return None,
     };
     let stride=info.line_size;
     let (mut count,mut nonwhite,mut center_count,mut center_nonwhite)=(0usize,0usize,0usize,0usize);
     for y in (0..info.height as usize).step_by(5){
         for x in (0..info.width as usize).step_by(5){
             let Some(p)=y.checked_mul(stride).and_then(|v|
-                v.checked_add(x*channels)) else{return false};
-            if p+channels>info.buffer_size(){return false;}
+                v.checked_add(x*channels)) else{return None};
+            if p+channels>info.buffer_size(){return None;}
             let rgb=if channels<=2{
                 let gray=pixels[p];
                 [gray,gray,gray]
@@ -133,10 +133,11 @@ fn fully_white(png:&[u8])->bool{
     }
     // A 15-pixel scrollbar on a typical Windows WebView is ~1–2% of
     // screenshot pixels. The interior cannot contain normal dark page text.
-    count>1000 && center_count>300 &&
-        nonwhite*100<=count*3 &&
-        center_nonwhite*1000<=center_count*5
+    if count<=1000||center_count<=300{return None;}
+    Some(nonwhite*100<=count*3 && center_nonwhite*1000<=center_count*5)
 }
+#[cfg(test)]
+fn fully_white(png:&[u8])->bool{classify_preview(png)==Some(true)}
 const SAFE_TO_RESTART:&str=r#"(() => {
     try {
       if(document.readyState!=='complete'||!document.body)return 0;
@@ -191,6 +192,7 @@ fn handle_visual_result(app:tauri::AppHandle,id:u32,url:String,white:bool){
             let expected_url=expected.clone();
             let _=task.run_on_main_thread(move||{
                 if match_active(&on_main,id,&expected_url).is_some(){
+                    super::render_health::confirmed_paint(id,&expected_url);
                     super::finish_restored_chrome(&on_main,id,&expected_url);
                 }
             });
@@ -279,7 +281,7 @@ pub fn schedule(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
                         let completed=app.clone();
                         let uri=expected.clone();
                         std::thread::spawn(move||{
-                            let white=fully_white(&pixels);
+                            let Some(white)=classify_preview(&pixels)else{return;};
                             let on_main=completed.clone();
                             let _=completed.run_on_main_thread(move||
                                 handle_visual_result(on_main,id,uri,white));
@@ -358,7 +360,16 @@ pub fn start_split_smoke(app:&tauri::AppHandle){
                     }
                     schedule(&task,id,url,300);
                 }
-                if SPLIT_RECOVERED.get().and_then(|m|m.lock().ok()).is_some_and(|p|ids.iter().all(|id|p.contains(id))){
+                // Fixed numeric diagnostics, no URLs or page content. Make
+                // the release gate report exactly which phase failed.
+                let count=|set:&OnceLock<Mutex<std::collections::HashSet<u32>>>|
+                    set.get().and_then(|m|m.lock().ok()).map(|p|ids.iter().filter(|id|p.contains(id)).count()).unwrap_or(0);
+                let painted=count(&SPLIT_PAINTED);
+                let white=count(&SPLIT_WHITE);
+                let recovered=count(&SPLIT_RECOVERED);
+                let progress=std::env::temp_dir().join(format!("minternet-supertab-render-{}.stage",std::process::id()));
+                let _=std::fs::write(progress,format!("visible={} painted={painted} white={white} recovered={recovered}",ids.len()));
+                if recovered==4{
                     super::split_smoke_pass();
                 }
             });
@@ -371,6 +382,8 @@ mod tests{
     #[test] fn invalid_png_is_not_a_white_page(){
         assert!(!fully_white(&[]));
         assert!(!fully_white(b"not an image"));
+        assert_eq!(classify_preview(&[]),None);
+        assert_eq!(classify_preview(b"not an image"),None);
     }
     fn sample_png(with_mark:bool)->Vec<u8>{
         let (width,height)=(300usize,220usize);
