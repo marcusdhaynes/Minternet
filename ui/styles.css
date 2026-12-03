@@ -2851,3 +2851,19 @@ html.minternet-startup-armed .startup-curtain{
 .native-extension-actions button[data-op="disconnect"]{color:#fb767d}
 .native-extension-actions button:disabled{opacity:.3;cursor:default}
 .native-extension-info{font-size:10px;color:#b9c7e1;max-width:210px;overflow-wrap:anywhere}
+
+/* Native media requests use the same graphite/amethyst surface as browser chrome. */
+.media-permission-prompt{width:min(254px,calc(100vw - 8px));padding:9px;gap:5px;color:#e8e2f5;}
+.media-permission-prompt .media-devices-origin{font-weight:650;color:#eee7ff;margin:2px 0;font-size:11px;}
+.media-permission-detail{font-size:12px;margin:6px 0 4px;}
+.media-permission-actions{display:flex;justify-content:flex-end;gap:5px;margin-top:8px;}
+.media-permission-actions button{border:1px solid #655979;border-radius:5px;background:#303044;color:#eee7ff;padding:5px 12px;font:inherit;cursor:pointer;}
+.media-permission-actions .media-permission-allow{background:#584676;border-color:#927cb8;}
+.media-permission-actions button:hover{filter:brightness(1.2);}
+.media-permission-actions button:focus-visible{outline:1px solid #d4c1f6;outline-offset:2px;}
+.media-permission-actions button:disabled{opacity:.5;cursor:default;}
+.media-saved-details{margin-top:6px;font-size:10px;color:#d4c5e8;}
+.media-saved-details summary{cursor:pointer;padding:4px 0;}
+.media-saved-row{display:flex;align-items:center;justify-content:space-between;gap:5px;padding:4px 0;border-bottom:1px solid #65597944;}
+.media-saved-row>div{min-width:0;overflow-wrap:anywhere;}
+.media-saved-row small{display:block;color:#b9afcb;}

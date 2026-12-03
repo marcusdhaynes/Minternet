@@ -310,6 +310,127 @@ pub fn set_tab_output(app:&AppHandle,id:u32,mute:bool){
         let _=unsafe{v8.SetIsMuted(mute)};
     });
 }
+// WebView2 permission deferrals belong to the UI apartment. Never move
+// COM interfaces across threads or expose them to untrusted site scripts.
+#[cfg(windows)]
+mod prompts{
+    use super::*;
+    use std::{cell::RefCell,sync::atomic::{AtomicU64,Ordering},time::Duration};
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    struct Pending{
+        tab:u32,origin:String,kind:String,private:bool,
+        args:ICoreWebView2PermissionRequestedEventArgs,deferral:ICoreWebView2Deferral
+    }
+    thread_local!{static PENDING:RefCell<HashMap<u64,Pending>>=RefCell::new(HashMap::new());}
+    static NEXT:AtomicU64=AtomicU64::new(1);
+    fn still_current(app:&AppHandle,p:&Pending)->bool{
+        app.get_webview(&format!("tab-{}",p.tab)).and_then(|v|v.url().ok())
+            .and_then(|u|valid_origin(u.as_str())).as_deref()==Some(p.origin.as_str())
+    }
+    pub fn enqueue(app:&AppHandle,tab:u32,origin:String,kind:&str,private:bool,args:ICoreWebView2PermissionRequestedEventArgs){
+        let Ok(deferral)=(unsafe{args.GetDeferral()})else{
+            let _=unsafe{args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)};return;
+        };
+        let id=NEXT.fetch_add(1,Ordering::Relaxed);
+        let pending=Pending{tab,origin:origin.clone(),kind:kind.to_owned(),private,args,deferral};
+        let inserted=PENDING.with(|items|{
+            let mut items=items.borrow_mut();
+            if items.len()>=16{
+                let _=unsafe{pending.args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)};
+                let _=unsafe{pending.deferral.Complete()};false
+            }else{items.insert(id,pending);true}
+        });
+        if !inserted{return;}
+        let _=app.emit_to("chrome","minternet:media-prompt",json!({"id":id,"tabId":tab,"origin":origin,"kind":kind,"private":private}));
+        let owner=app.clone();
+        std::thread::spawn(move||{
+            std::thread::sleep(Duration::from_secs(60));
+            let task=owner.clone();let _=owner.run_on_main_thread(move||resolve(&task,id,"dismiss"));
+        });
+    }
+    pub fn resolve(app:&AppHandle,id:u64,choice:&str){
+        let Some(p)=PENDING.with(|items|items.borrow_mut().remove(&id))else{return};
+        let mut allow=false;
+        let current=still_current(app,&p);
+        // A dismissed, expired, navigated-away or failed-to-persist request
+        // always fails closed. Never turn a stale prompt into a site grant.
+        if current&&matches!(choice,"allow"|"block"){
+            let storage=app.state::<MediaDeviceState>();
+            let mut previous=None;
+            let mut changed=false;
+            if let Ok(mut store)=storage.0.lock(){
+                let mut rule=configuration(&store,p.tab,&p.origin,p.private);
+                let disabled=if p.kind=="microphone"{rule.microphone_device=="disabled"}else{rule.camera_device=="disabled"};
+                if !disabled||choice=="block"{
+                    if p.kind=="microphone"{rule.microphone=choice.into();}else{rule.camera=choice.into();}
+                    if p.private{store.ephemeral.insert((p.tab,p.origin.clone()),rule);}
+                    else{
+                        previous=store.saved.insert(p.origin.clone(),rule);
+                        store.ephemeral.remove(&(p.tab,p.origin.clone()));
+                    }
+                    changed=true;
+                }
+            }
+            if changed{
+                let saved=p.private||persist(app).is_ok();
+                if !saved{
+                    if let Ok(mut store)=storage.0.lock(){
+                        if let Some(old)=previous{store.saved.insert(p.origin.clone(),old);}
+                        else{store.saved.remove(&p.origin);}
+                    }
+                    let _=app.emit_to("chrome","minternet:media-prompt-error","Could not save permission. Access was blocked.");
+                }
+                allow=saved&&choice=="allow";
+            }
+        }
+        let _=unsafe{p.args.SetState(if allow{COREWEBVIEW2_PERMISSION_STATE_ALLOW}else{COREWEBVIEW2_PERMISSION_STATE_DENY})};
+        let _=unsafe{p.deferral.Complete()};
+        if let Ok(mut store)=app.state::<MediaDeviceState>().0.lock(){if let Some(tab)=store.tabs.get_mut(&p.tab){tab.requested=false;}}
+        inform(app,p.tab);
+        let _=app.emit_to("chrome","minternet:media-prompt-closed",json!({"id":id}));
+    }
+}
+#[cfg(windows)]
+pub fn answer_prompt(app:&AppHandle,value:&Value)->Result<Value,String>{
+    let id=value.get("id").and_then(Value::as_u64).ok_or("Permission request missing")?;
+    let choice=value.get("choice").and_then(Value::as_str).filter(|s|matches!(*s,"allow"|"block"|"dismiss")).ok_or("Invalid permission choice")?.to_owned();
+    let task=app.clone();
+    app.run_on_main_thread(move||prompts::resolve(&task,id,&choice)).map_err(|e|e.to_string())?;
+    Ok(json!({"ok":true}))
+}
+#[cfg(not(windows))]
+pub fn answer_prompt(_app:&AppHandle,_value:&Value)->Result<Value,String>{Err("Native permission prompts require Windows".into())}
+pub fn saved_sites(app:&AppHandle)->Result<Value,String>{
+    let storage=app.state::<MediaDeviceState>();
+    let store=storage.0.lock().map_err(|e|e.to_string())?;
+    let mut sites=store.saved.iter().filter(|(_,r)|r.microphone!="ask"||r.camera!="ask")
+        .map(|(origin,r)|json!({"origin":origin,"microphone":r.microphone,"camera":r.camera})).collect::<Vec<_>>();
+    sites.sort_by(|a,b|a["origin"].as_str().cmp(&b["origin"].as_str()));
+    Ok(json!({"sites":sites}))
+}
+pub fn revoke_saved(app:&AppHandle,value:&Value)->Result<Value,String>{
+    let origin=value.get("origin").and_then(Value::as_str).and_then(valid_origin).ok_or("Invalid site origin")?;
+    let storage=app.state::<MediaDeviceState>();
+    {
+        let mut store=storage.0.lock().map_err(|e|e.to_string())?;
+        if let Some(rule)=store.saved.get_mut(&origin){rule.microphone=ask();rule.camera=ask();}
+        store.ephemeral.retain(|(_,site),_|site!=&origin);
+    }
+    persist(app)?;
+    let targets={
+        let b=app.state::<Mutex<super::Browser>>();
+        let b=b.lock().map_err(|e|e.to_string())?;
+        b.tabs.iter().filter(|t|!t.private&&!t.tor&&t.secret_id.is_none()&&valid_origin(&t.url).as_deref()==Some(origin.as_str()))
+            .map(|t|t.id).collect::<Vec<_>>()
+    };
+    for id in targets{
+        if let Some(view)=app.get_webview(&format!("tab-{id}")){let _=view.eval("window.__minternetMediaStop?.()");}
+        #[cfg(windows)]
+        clear_webview2_profile(app,id,&origin);
+        inform(app,id);
+    }
+    saved_sites(app)
+}
 #[cfg(windows)]
 pub fn attach(app:&AppHandle,id:u32,view:&tauri::Webview,private:bool){
     use windows::core::{Interface,PWSTR};
@@ -338,13 +459,22 @@ pub fn attach(app:&AppHandle,id:u32,view:&tauri::Webview,private:bool){
                 if let Ok(advanced)=args.cast::<ICoreWebView2PermissionRequestedEventArgs3>(){
                     let _=unsafe{advanced.SetSavesInProfile(false)};
                 }
-                let rule=permission_requested(&requested_app,id,private,&origin,label);
+                // Use the requesting origin, not the active tab. A cross-origin
+                // frame must not acquire the enclosing site's saved permission.
+                let top=requested_app.get_webview(&format!("tab-{id}")).and_then(|v|v.url().ok()).and_then(|u|valid_origin(u.as_str()));
+                if top.as_deref()!=Some(origin.as_str()){
+                    let _=unsafe{args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)};return Ok(());
+                }
+                let ephemeral=private||requested_app.state::<Mutex<super::Browser>>().lock().map(|b|
+                    b.tabs.iter().find(|t|t.id==id).is_some_and(|t|t.tor||t.secret_id.is_some())).unwrap_or(true);
+                let rule=permission_requested(&requested_app,id,ephemeral,&origin,label);
                 let answer=match rule{
                     "block"=>Some(COREWEBVIEW2_PERMISSION_STATE_DENY),
                     "allow"|"allow-once"=>Some(COREWEBVIEW2_PERMISSION_STATE_ALLOW),
                     _=>None,
                 };
                 if let Some(answer)=answer{let _=unsafe{args.SetState(answer)};}
+                else{prompts::enqueue(&requested_app,id,origin,label,ephemeral,args);}
                 Ok(())
             }));
         let mut token=0i64;

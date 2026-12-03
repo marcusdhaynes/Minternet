@@ -56,3 +56,16 @@ test('media probes only report capture status to native host, never native metho
   assert.match(script,/element\.setSinkId/);
   assert.doesNotMatch(script,/window\.__TAURI__/);
 });
+
+test('native permission requests are deferred to themed trusted chrome and persist explicit choices',()=>{
+ const main=read('native/desktop/src-tauri/src/main.rs'), native=read('native/desktop/src-tauri/src/media_devices.rs'),ui=uiHtml();
+ assert.match(native,/GetDeferral\(\)/);
+ assert.match(native,/deferral\.Complete\(\)/);
+ assert.match(native,/p\.private\|\|persist\(app\)\.is_ok\(\)/);
+ assert.match(native,/still_current\(app,&p\)/);
+ assert.match(native,/top\.as_deref\(\)!=Some\(origin\.as_str\(\)\)/);
+ assert.match(main,/site-media-prompt-answer/);
+ assert.match(ui,/media-permission-prompt/);
+ assert.match(ui,/Saved Site Permissions/);
+ assert.match(ui,/site-media-revoke-saved/);
+});

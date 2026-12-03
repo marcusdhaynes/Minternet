@@ -6407,7 +6407,16 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         let confirmed_sha=value.get("confirmedSha").and_then(Value::as_str).map(str::to_owned);
         let task=app.clone();return tauri::async_runtime::spawn_blocking(move||extension_companion::action(&task,&source,&id,&op,confirmed_sha.as_deref())).await.map_err(|e|e.to_string())?;
     }
+    if name=="site-media-prompt-answer"||name=="site-media-saved"||name=="site-media-revoke-saved"{
+        if webview.label()!="chrome"{return Err("Media permissions belong to trusted browser chrome".into());}
+        return match name.as_str(){
+            "site-media-prompt-answer"=>media_devices::answer_prompt(&app,&value),
+            "site-media-saved"=>media_devices::saved_sites(&app),
+            _=>media_devices::revoke_saved(&app,&value)
+        };
+    }
     if matches!(name.as_str(),"site-media-get"|"site-media-set"|"site-media-revoke"){
+        if webview.label()!="chrome"{return Err("Media permissions belong to trusted browser chrome".into());}
         let (id,url,private)={
             let browser=app.state::<Mutex<Browser>>();
             let b=browser.lock().map_err(|e|e.to_string())?;
@@ -6416,7 +6425,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             if tab.secret_id.is_some()&&!tab.secret_revealed{
                 return Err("Unlock the concealed tab first".into());
             }
-            (tab.id,tab.url.clone(),tab.private)
+            (tab.id,tab.url.clone(),tab.private||tab.tor||tab.secret_id.is_some())
         };
         return media_devices::action(&app,&name,&value,id,&url,private);
     }
