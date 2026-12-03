@@ -9,6 +9,16 @@
   let panel=null,activeId=null,lastState=null,refreshing=false,activeStatus=false;
   const requests=[];let prompt=null,promptId=null,promptBusy=false;
   const command=(name,value)=>api.command(name,value);
+  function indicator(data){
+    const live=Boolean(data?.status?.microphone||data?.status?.camera);
+    const rules=data?.settings||{};
+    const remembered=[rules.microphone,rules.camera].some(v=>v==='allow'||v==='block'||v==='session'||v==='once');
+    activeStatus=live||remembered;
+    trigger.dataset.capture=live?'live':remembered?'saved':'idle';
+    trigger.title=live?'Microphone / Webcam in use — manage access':remembered?'Saved site media permissions — manage access':'Media Devices and Site Permissions';
+    trigger.setAttribute('aria-label',trigger.title);
+    trigger.hidden=!activeStatus&&!panel;
+  }
   const fieldIds=['speakerDevice','microphoneDevice','cameraDevice'];
   const deviceKinds={speakerDevice:'audiooutput',microphoneDevice:'audioinput',cameraDevice:'videoinput'};
   const labels={speakerDevice:'Speaker',microphoneDevice:'Microphone',cameraDevice:'Webcam'};
@@ -90,7 +100,7 @@
       const r=trigger.getBoundingClientRect();host.style.left=Math.max(4,Math.min(innerWidth-host.offsetWidth-4,r.right-host.offsetWidth))+'px';host.style.top=(r.bottom+5)+'px';
       block.focus();
     }catch(e){void command('site-media-prompt-answer',{id:request.id,choice:'dismiss'}).catch(()=>{});}
-    finally{promptBusy=false;}
+    finally{promptBusy=false;if(!prompt&&requests.length)void showPrompt();}
   }
   function closePrompt(id){
     const i=requests.findIndex(r=>r.id===id);if(i>=0)requests.splice(i,1);
@@ -141,6 +151,7 @@
   }
   function render(data){
     lastState=data||lastState;
+    indicator(lastState);
     if(!panel||!lastState)return;
     const {origin='',settings={},status={},private:incognito=false}=lastState;
     $('mediaDeviceOrigin').textContent=origin||'No Secure Site Selected';
@@ -259,17 +270,14 @@
       if(panel)void refresh();
       else void command('site-media-get').then(result=>{
         if(activeId!==id||result?.tabId!==id)return;
-        lastState=result;activeStatus=Boolean(result.status?.microphone||result.status?.camera||result.settings?.microphone==='allow'||result.settings?.camera==='allow');
-        trigger.hidden=!activeStatus&&!panel;
+        lastState=result;indicator(result);
       }).catch(()=>{});
     }
     const tab=(state.tabs||[]).find(t=>t.id===id);
     const observed=lastState?.tabId===id?lastState.status:{};
     // Playback output and unapproved, pending or denied requests never
     // indicate camera/microphone access; only verified live capture does.
-    activeStatus=Boolean(observed?.microphone||observed?.camera||lastState?.settings?.microphone==='allow'||lastState?.settings?.camera==='allow');
-    // A fresh tab update must not erase a still-active capture indicator.
-    if(!panel)trigger.hidden=!activeStatus;
+    indicator(lastState);
   }
   api.onState?.(onState);
   if(window.__TAURI__?.event?.listen){
@@ -281,12 +289,12 @@
     window.__TAURI__.event.listen('minternet:media-prompt-error',event=>window.minternetToast?.(String(event.payload))).catch(()=>{});
     window.__TAURI__.event.listen('minternet:media-devices',async event=>{
       if(event.payload?.tabId!==activeId)return;
+      const requestedTab=activeId;
       const result=await command('site-media-get');
-      if(result?.message)return;
+      if(result?.message||activeId!==requestedTab||result?.tabId!==requestedTab)return;
       if(result?.origin){
         lastState=result;
-        activeStatus=Boolean(result.status?.microphone||result.status?.camera||result.settings?.microphone==='allow'||result.settings?.camera==='allow');
-        trigger.hidden=!activeStatus&&!panel;
+        indicator(result);
         if(panel)render(result);
       }
     }).catch(()=>{});

@@ -1,9 +1,10 @@
 (query, backward, advance) => {
   const KEY='minternet-find-match', ACTIVE='minternet-find-active';
-  const state=window.__minternetFindState||(window.__minternetFindState={query:'',ranges:[],index:-1,docs:[]});
+  const state=window.__minternetFindState||(window.__minternetFindState={query:'',ranges:[],index:-1,docs:[],sheets:[]});
   function clear(){
     for(const doc of state.docs){try{doc.defaultView.CSS.highlights.delete(KEY);doc.defaultView.CSS.highlights.delete(ACTIVE);doc.getElementById('minternet-find-styles')?.remove();}catch{}}
-    state.docs=[];state.ranges=[];state.index=-1;state.query='';
+    for(const [doc,sheet] of state.sheets||[]){try{doc.adoptedStyleSheets=doc.adoptedStyleSheets.filter(s=>s!==sheet);}catch{}}
+    state.sheets=[];state.docs=[];state.ranges=[];state.index=-1;state.query='';
   }
   if(!query){clear();return {count:0,index:0};}
   if(!window.CSS?.highlights||typeof Highlight!=='function'){
@@ -18,9 +19,12 @@
   function scan(doc){
     if(!doc?.body||visited.has(doc)||state.ranges.length>=MAX)return;
     visited.add(doc);state.docs.push(doc);
-    const style=doc.createElement('style');style.id='minternet-find-styles';
-    style.textContent='::highlight('+KEY+'){background:#f3d36b;color:#15151c} ::highlight('+ACTIVE+'){background:#ff9447;color:#17121a}';
-    (doc.head||doc.documentElement).append(style);
+    const rules='::highlight('+KEY+'){background:#f3d36b;color:#15151c} ::highlight('+ACTIVE+'){background:#ff9447;color:#17121a}';
+    try{
+      const sheet=new doc.defaultView.CSSStyleSheet();sheet.replaceSync(rules);doc.adoptedStyleSheets=[...doc.adoptedStyleSheets,sheet];state.sheets.push([doc,sheet]);
+    }catch{
+      const style=doc.createElement('style');style.id='minternet-find-styles';style.textContent=rules;(doc.head||doc.documentElement).append(style);
+    }
     const win=doc.defaultView,walker=doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT);
     let groups=[],group=[],lastBlock=null,offset=0;
     const styles=new WeakMap();

@@ -2867,3 +2867,8 @@ html.minternet-startup-armed .startup-curtain{
 .media-saved-row{display:flex;align-items:center;justify-content:space-between;gap:5px;padding:4px 0;border-bottom:1px solid #65597944;}
 .media-saved-row>div{min-width:0;overflow-wrap:anywhere;}
 .media-saved-row small{display:block;color:#b9afcb;}
+
+.media-devices-button:not([data-capture="live"]) .media-devices-live-dot{display:none;}
+.media-devices-button[data-capture="live"]{color:#77dfbc;}
+.media-devices-button[data-capture="saved"]{color:#c5b1e2;}
+.find-bar output{min-width:52px;font-variant-numeric:tabular-nums;white-space:nowrap;}

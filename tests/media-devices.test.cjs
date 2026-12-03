@@ -69,3 +69,11 @@ test('native permission requests are deferred to themed trusted chrome and persi
  assert.match(ui,/Saved Site Permissions/);
  assert.match(ui,/site-media-revoke-saved/);
 });
+
+test('remembered permission and live capture are visually distinguished, navigation cancels pending grants',()=>{
+ const n=read('native/desktop/src-tauri/src/media_devices.rs'),u=uiHtml(),css=read('ui/styles.css');
+ assert.match(n,/prompts::cancel_tab\(&task,id\)/);
+ assert.match(n,/let mut durable=store.saved.get/);
+ assert.match(u,/trigger.dataset.capture=live\?'live':remembered\?'saved':'idle'/);
+ assert.match(css,/data-capture="live"/);
+});

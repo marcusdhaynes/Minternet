@@ -93,12 +93,16 @@ pub fn speaker_disabled(app:&AppHandle,id:u32)->bool{
     configuration(&state,id,&origin,private).speaker_device=="disabled"
 }
 pub fn reset_tab(app:&AppHandle,id:u32){
+    #[cfg(windows)]
+    {let task=app.clone();let _=app.run_on_main_thread(move||prompts::cancel_tab(&task,id));}
     if let Ok(mut store)=app.state::<MediaDeviceState>().0.lock(){
         store.tabs.remove(&id);
     }
     inform(app,id);
 }
 pub fn close_tab(app:&AppHandle,id:u32){
+    #[cfg(windows)]
+    {let task=app.clone();let _=app.run_on_main_thread(move||prompts::cancel_tab(&task,id));}
     if let Ok(mut store)=app.state::<MediaDeviceState>().0.lock(){
         store.tabs.remove(&id);
         store.ephemeral.retain(|(tab, _),_|*tab!=id);
@@ -348,9 +352,13 @@ mod prompts{
             let task=owner.clone();let _=owner.run_on_main_thread(move||resolve(&task,id,"dismiss"));
         });
     }
+    pub fn cancel_tab(app:&AppHandle,tab:u32){
+        let ids=PENDING.with(|items|items.borrow().iter().filter(|(_,p)|p.tab==tab).map(|(id,_)|*id).collect::<Vec<_>>());
+        for id in ids{resolve(app,id,"dismiss");}
+    }
     pub fn resolve(app:&AppHandle,id:u64,choice:&str){
         let Some(p)=PENDING.with(|items|items.borrow_mut().remove(&id))else{return};
-        let mut allow=false;
+        let mut allow=false;let mut remembered=false;
         let current=still_current(app,&p);
         // A dismissed, expired, navigated-away or failed-to-persist request
         // always fails closed. Never turn a stale prompt into a site grant.
@@ -365,8 +373,14 @@ mod prompts{
                     if p.kind=="microphone"{rule.microphone=choice.into();}else{rule.camera=choice.into();}
                     if p.private{store.ephemeral.insert((p.tab,p.origin.clone()),rule);}
                     else{
-                        previous=store.saved.insert(p.origin.clone(),rule);
-                        store.ephemeral.remove(&(p.tab,p.origin.clone()));
+                        // Do not copy the other device's temporary grant into
+                        // persistent storage when remembering this choice.
+                        let mut durable=store.saved.get(&p.origin).cloned().unwrap_or_default();
+                        if p.kind=="microphone"{durable.microphone=choice.into();}else{durable.camera=choice.into();}
+                        previous=store.saved.insert(p.origin.clone(),durable);
+                        if let Some(temporary)=store.ephemeral.get_mut(&(p.tab,p.origin.clone())){
+                            if p.kind=="microphone"{temporary.microphone=choice.into();}else{temporary.camera=choice.into();}
+                        }
                     }
                     changed=true;
                 }
@@ -377,10 +391,11 @@ mod prompts{
                     if let Ok(mut store)=storage.0.lock(){
                         if let Some(old)=previous{store.saved.insert(p.origin.clone(),old);}
                         else{store.saved.remove(&p.origin);}
+                        store.ephemeral.remove(&(p.tab,p.origin.clone()));
                     }
                     let _=app.emit_to("chrome","minternet:media-prompt-error","Could not save permission. Access was blocked.");
                 }
-                allow=saved&&choice=="allow";
+                remembered=saved;allow=saved&&choice=="allow";
             }
         }
         let _=unsafe{p.args.SetState(if allow{COREWEBVIEW2_PERMISSION_STATE_ALLOW}else{COREWEBVIEW2_PERMISSION_STATE_DENY})};
@@ -388,6 +403,14 @@ mod prompts{
         if let Ok(mut store)=app.state::<MediaDeviceState>().0.lock(){if let Some(tab)=store.tabs.get_mut(&p.tab){tab.requested=false;}}
         inform(app,p.tab);
         let _=app.emit_to("chrome","minternet:media-prompt-closed",json!({"id":id}));
+        if remembered{
+            // Concurrent same-origin requests for the same device receive
+            // the single explicit answer; private grants stay tab-local.
+            let others=PENDING.with(|items|items.borrow().iter().filter(|(_,other)|
+                other.origin==p.origin&&other.kind==p.kind&&other.private==p.private&&(!p.private||other.tab==p.tab))
+                .map(|(id,_)|*id).collect::<Vec<_>>());
+            for other in others{resolve(app,other,choice);}
+        }
     }
 }
 #[cfg(windows)]
