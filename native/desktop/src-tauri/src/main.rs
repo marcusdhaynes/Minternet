@@ -11,6 +11,8 @@ mod extension_companion;
 mod site_fullscreen;
 mod site_video_resume;
 #[cfg(windows)]
+mod mnemosyne_import;
+#[cfg(windows)]
 mod native_surface;
 mod site_context_menu;
 #[cfg(windows)]
@@ -3790,6 +3792,10 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
       window.addEventListener('focus',signal,true);
       window.addEventListener('pointerdown',signal,true);
     })();"#);
+    #[cfg(windows)]
+    let builder=if !private && !tor && !secret {
+        builder.initialization_script(r#"(()=>{if(window===window.top&&location.origin==='https://marcusdhaynes.github.io'&&['/Mnemosyne/','/Mnemosyne/index.html'].includes(location.pathname))Object.defineProperty(window,'__minternetMnemosyne',{value:true});})()"#)
+    }else{builder};
     let builder = builder
         .initialization_script(include_str!("../../../../ui/audio-gain.js"))
         .initialization_script(include_str!("../../../../ui/site-media-bridge.js"))
@@ -3955,6 +3961,19 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
             }
         })
         .on_new_window(move |url, _features| {
+            if url.host_str()==Some("minternet-mnemosyne.invalid"){
+                #[cfg(windows)]
+                if !private && !tor && !secret && url.scheme()=="https" && url.path()=="/__import" {
+                    let active=for_popup.state::<Mutex<Browser>>().lock().ok()
+                        .and_then(|b|b.active().map(|t|t.id==id)).unwrap_or(false);
+                    if active {
+                        if let Some((_,token))=url.query_pairs().find(|(k,_)|k=="token"){
+                            mnemosyne_import::start(for_popup.clone(),id,token.into_owned());
+                        }
+                    }
+                }
+                return NewWindowResponse::Deny;
+            }
             // The retired Marmaladeum-only media-server endpoint is never
             // navigated. Local Media Player remains a separate feature.
             if url.host_str()==Some("minternet-media.invalid"){
