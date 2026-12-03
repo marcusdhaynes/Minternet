@@ -5705,6 +5705,10 @@ const AUTO_UNLOAD_ELIGIBILITY: &str = r#"(() => {
     if (document.readyState !== 'complete' || document.hasFocus()) return false;
     if (window.onbeforeunload !== null) return false;
     if (document.pictureInPictureElement) return false;
+    // A paused or buffering Marmaladeum guest still owns a live room connection.
+    const guest=window.MarmaladeAddonBridge?.state;
+    const marmalade=location.protocol==='https:'&&(['marmaladeum.com','www.marmaladeum.com'].includes(location.hostname)||(location.hostname==='marcusdhaynes.github.io'&&/^\/MarmaladePlayer(?:\/|$)/.test(location.pathname)));
+    if(marmalade&&guest?.role==='guest'&&(guest.connecting||guest.guestConn?.open||guest.peer?.open||guest.source))return false;
     if (navigator.mediaSession?.playbackState === 'playing') return false;
     if (document.querySelector('iframe,object,embed,canvas,[aria-busy="true"],[role="progressbar"],progress,.spinner,.loading,[data-loading="true"]')) return false;
     if ([...document.querySelectorAll('audio,video')].some(m =>

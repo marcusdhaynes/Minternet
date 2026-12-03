@@ -4,6 +4,13 @@
 (() => {
   if(window.__minternetAudioGain?.setLevel)return;
   const state={level:1,context:null,sources:new WeakMap(),graph:null,watcher:null,queued:false,resuming:false};
+  // Exact app origin, with guest detection independent of the host's browser.
+  const marmaladeGuest=()=>{
+    const official=location.protocol==='https:'&&(['marmaladeum.com','www.marmaladeum.com'].includes(location.hostname)||(location.hostname==='marcusdhaynes.github.io'&&/^\/MarmaladePlayer(?:\/|$)/.test(location.pathname)));
+    if(!official)return false;
+    const state=window.MarmaladeAddonBridge?.state;
+    return state?state.role==='guest':new URLSearchParams(location.search).has('room');
+  };
   const allowed=media=>{
     if(media.mediaKeys)return false;
     if(media.srcObject)return true;
@@ -99,6 +106,8 @@
     requestAnimationFrame(scan);
   }
   function activate(){
+    // At normal volume the app owns its WebRTC audio gesture/graph.
+    if(marmaladeGuest()&&state.level===1&&!state.context)return;
     const ctx=context();
     if(!ctx)return;
     if(ctx.state==='running'){scan();return;}

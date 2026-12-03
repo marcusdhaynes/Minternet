@@ -30,7 +30,17 @@
     }
     return {microphone,camera};
   };
+  // Exact app origin, with guest detection independent of the host's browser.
+  const marmaladeGuest=()=>{
+    const official=location.protocol==='https:'&&(['marmaladeum.com','www.marmaladeum.com'].includes(location.hostname)||(location.hostname==='marcusdhaynes.github.io'&&/^\/MarmaladePlayer(?:\/|$)/.test(location.pathname)));
+    if(!official)return false;
+    const state=window.MarmaladeAddonBridge?.state;
+    return state?state.role==='guest':new URLSearchParams(location.search).has('room');
+  };
   let speaker=false;
+  let guestScanQueued=false;
+  const sinkApplied=new WeakMap();
+  function scheduleGuestSpeaker(){if(guestScanQueued)return;guestScanQueued=true;queueMicrotask(()=>{guestScanQueued=false;void setSpeaker();});}
   function update(){
     const status={...live(),speaker,origin:location.origin};
     const now=JSON.stringify(status);
@@ -94,8 +104,14 @@
         element.removeAttribute('data-minternet-silent');
       }
       if(typeof element.setSinkId==='function'){
-        try{await element.setSinkId(selected==='default'?'':selected);}
-        catch(error){report('output-error',{message:String(error?.name||'Sink unavailable')});}
+        const sink=selected==='default'?'':selected;
+        if(marmaladeGuest()){
+          // Don't restart the guest's output route on every telemetry/UI update.
+          if(element.sinkId===sink||sinkApplied.get(element)===sink)continue;
+          sinkApplied.set(element,sink);
+        }
+        try{await element.setSinkId(sink);}
+        catch(error){sinkApplied.delete(element);report('output-error',{message:String(error?.name||'Sink unavailable')});}
       }
     }
   }
@@ -129,7 +145,13 @@
     speaker=[...document.querySelectorAll('audio,video')].some(v=>!v.paused&&!v.muted);
     update();
   },true);
-  const observer=new MutationObserver(()=>void setSpeaker());
+  const observer=new MutationObserver(records=>{
+    if(!marmaladeGuest()){void setSpeaker();return;}
+    // Time labels, buffer bars, room telemetry and settings changes are not new media.
+    for(const record of records)for(const node of record.addedNodes||[]){
+      if(node.nodeType===1&&(node.matches?.('audio,video')||node.querySelector?.('audio,video'))){scheduleGuestSpeaker();return;}
+    }
+  });
   document.addEventListener('DOMContentLoaded',()=>{
     observer.observe(document.documentElement,{childList:true,subtree:true});
     void collectDevices();void setSpeaker();
