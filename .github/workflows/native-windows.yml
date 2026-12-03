@@ -444,7 +444,7 @@ jobs:
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
             Remove-Item $passed,$failed,$nativeOk,$nativeFailed,$disturbedOk,$disturbedFail,$watchdogOk,$watchdogFail -Force -ErrorAction SilentlyContinue
           }
-      - name: Verify OAuth popup renders with a working native window.opener
+      - name: Verify OAuth popup preserves native window.opener and closes after completion
         shell: pwsh
         run: |
           $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
@@ -458,12 +458,12 @@ jobs:
               if ($p.HasExited) { throw "Browser exited during native OAuth popup test" }
               if (Test-Path $marker) { $passed = $true; break }
             }
-            if (!$passed) { throw "Popup did not render with a valid window.opener" }
+            if (!$passed) { throw "Popup did not deliver the opener message and close after completion" }
             $proof = Get-Content -LiteralPath $marker -Raw
-            if ($proof -notmatch "PASS: child WebView2 window sent a message through its real window.opener") {
+            if ($proof -notmatch "PASS: child WebView2 window sent a message through its real window.opener and closed") {
               throw "A window existed but the OAuth opener messaging relationship was not verified: $proof"
             }
-            "PASS: real WebView2 OAuth-style popup preserved window.opener and postMessage." >> $env:GITHUB_STEP_SUMMARY
+            "PASS: real WebView2 OAuth-style popup preserved window.opener, delivered postMessage, and closed." >> $env:GITHUB_STEP_SUMMARY
           } finally {
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
             Remove-Item $marker -Force -ErrorAction SilentlyContinue

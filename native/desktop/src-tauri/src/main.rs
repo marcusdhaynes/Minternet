@@ -3852,7 +3852,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                 let marker=std::env::temp_dir().join(format!(
                     "minternet-auth-popup-{}.ok",std::process::id()));
                 let _=std::fs::write(marker,
-                    "PASS: child WebView2 window sent a message through its real window.opener");
+                    "PASS: child WebView2 window sent a message through its real window.opener and closed");
                 return false;
             }
             if std::env::args().any(|a|a=="--minternet-passkey-smoke") &&
@@ -4119,6 +4119,8 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                               if(window.opener&&!window.opener.closed){
                                 window.opener.postMessage({minternetAuthProof:true},'*');
                                 clearInterval(timer);
+                                // Model a completed OAuth SDK callback.
+                                setTimeout(()=>window.close(),150);
                               }
                             }catch{}
                           },100);
@@ -4127,7 +4129,10 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                 })
                 ;
                 return match builder.build(){
-                    Ok(window)=>NewWindowResponse::Create{window},
+                    Ok(window)=>{
+                        auth_popup::attach_close(&window);
+                        NewWindowResponse::Create{window}
+                    },
                     Err(error)=>{
                         eprintln!("Could not create managed sign-in popup: {error}");
                         NewWindowResponse::Deny
@@ -4576,7 +4581,13 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                           let child=null;
                           window.addEventListener('message',event=>{
                             if(event.source===child&&event.data?.minternetAuthProof===true){
-                              location.assign('https://minternet-auth-probe.invalid/__ok');
+                              let attempts=0;
+                              const closeCheck=setInterval(()=>{
+                                if(child.closed){
+                                  clearInterval(closeCheck);
+                                  location.assign('https://minternet-auth-probe.invalid/__ok');
+                                }else if(++attempts>=100){clearInterval(closeCheck);}
+                              },100);
                             }
                           });
                           setTimeout(()=>{

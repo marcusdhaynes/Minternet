@@ -50,3 +50,17 @@ test('CI includes actual WebView2 popup messaging and HTTPS WebAuthn probes',()=
   assert.match(workflow,/--minternet-passkey-smoke/);
   assert.match(workflow,/ConvertFrom-Json/);
 });
+
+test('managed auth popups honor native close requests and the smoke test waits for closure',()=>{
+  const main=source('native/desktop/src-tauri/src/main.rs');
+  const policy=source('native/desktop/src-tauri/src/auth_popup.rs');
+  const workflow=source('.github/workflows/native-windows.yml');
+  assert.match(main,/auth_popup::attach_close\(&window\)/);
+  assert.match(policy,/WindowCloseRequestedEventHandler::create/);
+  assert.match(policy,/core\.add_WindowCloseRequested/);
+  assert.match(policy,/get_webview_window\(&target\)/);
+  assert.match(policy,/popup\.close\(\)/);
+  assert.match(main,/setTimeout\(\(\)=>window\.close\(\),150\)/);
+  assert.match(main,/if\(child\.closed\)/);
+  assert.match(workflow,/real window\.opener and closed/);
+});

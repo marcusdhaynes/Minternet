@@ -46,6 +46,40 @@ pub fn preserve_opener(opener_url: &str, target: &Url) -> bool {
     })
 }
 
+// A provider's window.close() is a native WebView2 close request. Only
+// listen on managed auth windows, never grant websites a native close command.
+#[cfg(windows)]
+pub fn attach_close(window:&tauri::WebviewWindow){
+    use tauri::Manager;
+    let label=window.label().to_owned();
+    if !label.starts_with("auth-"){return;}
+    let app=window.app_handle().clone();
+    let _=window.with_webview(move|native|{
+        let Ok(core)=(unsafe{native.controller().CoreWebView2()})else{return};
+        let handler=webview2_com::WindowCloseRequestedEventHandler::create(
+            Box::new(move|_,_|{
+                // Leave the WebView2 COM callback before destroying its
+                // owning Tauri window. The opener stays alive.
+                let owner=app.clone();let target=label.clone();
+                std::thread::spawn(move||{
+                    let task=owner.clone();
+                    let _=owner.run_on_main_thread(move||{
+                        if let Some(popup)=task.get_webview_window(&target){
+                            let _=popup.close();
+                        }
+                    });
+                });
+                Ok(())
+            }));
+        let mut token=0i64;
+        if let Err(error)=unsafe{core.add_WindowCloseRequested(&handler,&mut token)}{
+            eprintln!("Could not attach authentication popup close handler: {error}");
+        }
+    });
+}
+#[cfg(not(windows))]
+pub fn attach_close(_window:&tauri::WebviewWindow){}
+
 #[cfg(test)]
 mod tests {
     use super::*;
