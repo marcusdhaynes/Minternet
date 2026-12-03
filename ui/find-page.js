@@ -6,7 +6,7 @@
   const bar=$('findBar'),input=$('findQuery'),output=$('findResult');
   if(!bar||!input||!window.minternet)return;
   const call=(name,arg)=>window.minternet.command(name,arg);
-  let visible=false,searchTimer=0;
+  let visible=false,searchTimer=0,sequence=0,activeId=null;
   async function open(){
     visible=true;bar.hidden=false;document.documentElement.classList.add('find-open');
     // Focus synchronously; the native command also reclaims the chrome WebView.
@@ -14,26 +14,28 @@
     try{await call('find-bar-set',true);}catch{}
     if(!visible)return;
     if(document.activeElement!==input){input.focus({preventScroll:true});input.select();}
-    if(input.value)search();
+    if(input.value)search(false,false);
   }
   async function close(){
     if(!visible)return;
     visible=false;bar.hidden=true;document.documentElement.classList.remove('find-open');
-    clearTimeout(searchTimer);output.value='';
+    clearTimeout(searchTimer);output.textContent='';
+    void call('find-page',{query:'',request:++sequence}).catch(()=>{});
     try{await call('find-bar-set',false);}catch{}
   }
-  function search(backward=false){
+  function search(backward=false,advance=true){
+    const request=++sequence;
     const query=input.value.trim();
-    if(!query){output.textContent='';return;}
-    output.textContent='Searching…';
-    void call('find-page',{query,backward}).then(result=>{
-      if(result?.message)output.textContent='Find unavailable';
-    });
+    if(!query)output.textContent='';else output.textContent='Searching…';
+    void call('find-page',{query,backward,advance,request}).then(result=>{
+      if(request===sequence&&result?.message)output.textContent='Find unavailable';
+    }).catch(()=>{if(request===sequence)output.textContent='Find unavailable';});
   }
   input.addEventListener('input',()=>{
     clearTimeout(searchTimer);
-    if(!input.value.trim()){output.textContent='';return;}
-    searchTimer=setTimeout(()=>search(),85);
+    ++sequence;
+    if(!input.value.trim()){search(false,false);return;}
+    searchTimer=setTimeout(()=>search(false,false),85);
   });
   for(const [id,backward] of [['findNext',false],['findPrevious',true]])
     $(id)?.addEventListener('click',()=>search(backward));
@@ -55,10 +57,13 @@
     void window.__TAURI__.event.listen('minternet:find-open',()=>void open());
     void window.__TAURI__.event.listen('minternet:find-result',event=>{
       const result=event.payload;
-      if(visible&&result?.query===input.value.trim()){
-        output.textContent=result.found?'Match':'No matches';
+      if(visible&&result?.request===sequence&&result?.query===input.value.trim()){
+        output.textContent=result.count?(result.limited?'Match':result.index+' / '+result.count+(result.capped?'+':'')):'No matches';
       }
     });
   }
+  window.minternet.onState?.(state=>{
+    if(state?.activeId!==activeId){activeId=state?.activeId;if(visible){clearTimeout(searchTimer);search(false,false);}}
+  });
   window.minternetFind={open,close};
 })();

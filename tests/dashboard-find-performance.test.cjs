@@ -70,7 +70,11 @@ test('Find bar is below Bookmarks without occupying full-page overlay',()=>{
     assert.match(html,new RegExp('id="'+id+'"'));
   assert.match(native,/FIND_BAR: f64 = 22\.0/);
   assert.match(native,/find_visible\(app\)/);
-  assert.match(native,/window\.find\(/);
+  assert.match(native,/site-find-highlight\.js/);
+  const highlighter=read('ui/site-find-highlight.js');
+  assert.match(highlighter,/CSS\.highlights\.set/);
+  assert.match(highlighter,/createRange\(/);
+  assert.match(highlighter,/clear\(\)/);
   assert.match(native,/minternet:find-open/);
   assert.match(css,/:root\.has-bookmarks\.find-open/);
   new vm.Script(script);

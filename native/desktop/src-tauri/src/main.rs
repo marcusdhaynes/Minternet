@@ -8830,28 +8830,39 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Ok(json!({"ok":true,"visible":visible}));
         }
         "find-page" => {
-            let query=value.get("query").and_then(Value::as_str)
-                .ok_or("Missing find text")?.trim();
-            if query.len()>256 {return Err("Find query is too long".into());}
+            if webview.label()!="chrome"{return Err("Find belongs to trusted browser chrome".into());}
+            let query=value.get("query").and_then(Value::as_str).ok_or("Missing find text")?.trim();
+            if query.len()>256{return Err("Find query is too long".into());}
             let backward=value.get("backward").and_then(Value::as_bool)==Some(true);
-            let label=app.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?
-                .active().and_then(|t|t.view.clone());
-            if let Some(label)=label {
-                if let Some(view)=app.get_webview(&label) {
-                    let term=serde_json::to_string(query).map_err(|e|e.to_string())?;
-                    let script=format!(r#"(function(){{
-                      try{{
-                        if(typeof window.find!=='function')return false;
-                        return Boolean(window.find({term},false,{backward},true,false,false,false));
-                      }}catch{{return false;}}
-                    }})()"#);
-                    let handle=app.clone();
-                    let needle=query.to_owned();
-                    view.eval_with_callback(&script,move|result|{
-                        let _=handle.emit_to("chrome","minternet:find-result",
-                            json!({"found":result.trim()=="true","query":needle}));
-                    }).map_err(|e|e.to_string())?;
+            let advance=value.get("advance").and_then(Value::as_bool)==Some(true);
+            let request=value.get("request").and_then(Value::as_u64).unwrap_or(0);
+            let (id,labels)={
+                let b=app.state::<Mutex<Browser>>();
+                let b=b.lock().map_err(|e|e.to_string())?;
+                let id=b.active_id;
+                let labels=b.tabs.iter().filter_map(|t|t.view.clone().map(|l|(t.id,l))).collect::<Vec<_>>();
+                (id,labels)
+            };
+            let finder=include_str!("../../../../ui/site-find-highlight.js");
+            let term=serde_json::to_string(query).map_err(|e|e.to_string())?;
+            let mut active=false;
+            for (tab,label) in labels{
+                let Some(view)=app.get_webview(&label)else{continue};
+                if tab!=id||query.is_empty(){
+                    let _=view.eval(&format!("({finder})(\"\",false,false)"));
+                    continue;
                 }
+                active=true;
+                let script=format!("({finder})({term},{backward},{advance})");
+                let handle=app.clone();let needle=query.to_owned();
+                view.eval_with_callback(&script,move|raw|{
+                    let result=serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+                    let _=handle.emit_to("chrome","minternet:find-result",
+                        json!({"query":needle,"request":request,"tabId":id,"count":result.get("count").and_then(Value::as_u64).unwrap_or(0),"index":result.get("index").and_then(Value::as_u64).unwrap_or(0),"capped":result.get("capped"),"limited":result.get("limited")}));
+                }).map_err(|e|e.to_string())?;
+            }
+            if !active||query.is_empty(){
+                let _=app.emit_to("chrome","minternet:find-result",json!({"query":query,"request":request,"tabId":id,"count":0,"index":0}));
             }
             return Ok(json!({"ok":true}));
         }
