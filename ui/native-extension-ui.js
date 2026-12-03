@@ -29,12 +29,15 @@
   h.icon.dataset.state=kind(s);h.icon.title=h.entry.name+' · '+label(s);h.icon.setAttribute('aria-label',h.icon.title);
   for(const view of h.views){
    if(!view.root.isConnected){h.views.delete(view);continue;}
-   view.root.querySelector('[data-op="connect"]').disabled=h.busy||!h.entry.enabled||s.enabled===true||s.linkPending===true;
+   const connect=view.root.querySelector('[data-op="connect"]'),needsConsent=s.approved!==true;
+   connect.disabled=h.busy||!h.entry.enabled||!h.packageSha||s.enabled===true||s.linkPending===true;
+   connect.title=needsConsent?'Connect and allow native access':'Connect';
+   connect.setAttribute('aria-label',connect.title);
    view.root.querySelector('[data-op="pause"]').disabled=h.busy||!s.enabled;
    view.root.querySelector('[data-op="disconnect"]').disabled=h.busy||!s.signedIn&&!s.linkPending;
    view.root.querySelector('[data-op="open"]').disabled=!h.scope;
-   view.info.textContent=h.error||label(s)+(s.email?' · '+s.email:'');
-   view.info.hidden=view.compact&&!h.error;
+   view.info.textContent=h.error||(needsConsent&&h.packageSha?'Connect allows this installed extension to run desktop code with your Windows account permissions. Disable or remove it to stop native access.':label(s)+(s.email?' · '+s.email:''));
+   view.info.hidden=view.compact&&!h.error&&!(needsConsent&&h.packageSha);
   }
   position();
  }
@@ -42,9 +45,9 @@
   if(h.busy||!h.entry.enabled)return;
   h.busy=true;if(op!=='status')h.error='';paint(h);
   try{
-   const r=await api.command('extension-companion-action',{source:h.entry.source,id:h.entry.id,op});
+   const r=await api.command('extension-companion-action',{source:h.entry.source,id:h.entry.id,op,...(op==='connect'?{confirmedSha:h.packageSha}:{})});
    if(r?.message)throw Error(r.message);
-   h.state=r?.state||{};h.scope=r?.scope||'';h.error='';
+   h.state=r?.state||{};h.scope=r?.scope||'';h.packageSha=/^[a-f0-9]{64}$/.test(r?.packageSha||'')?r.packageSha:null;h.error='';
   }catch(e){h.error=String(e?.message||e);if(op!=='status')window.minternetToast?.(h.error);}
   finally{h.busy=false;paint(h);}
  }
@@ -53,7 +56,7 @@
   row.className='native-extension-actions';info.className='native-extension-info';info.setAttribute('role','status');
   for(const op of ['connect','pause','disconnect','open']){
    const b=button(op,op[0].toUpperCase()+op.slice(1),icons[op]);
-   b.addEventListener('click',()=>{if(op==='open'){if(h.scope){close();void api.command('new-url',h.scope).catch(e=>window.minternetToast?.(String(e?.message||e)));}}else void action(h,op);});
+   b.addEventListener('click',e=>{if(!e.isTrusted)return;if(op==='open'){if(h.scope){close();void api.command('new-url',h.scope).catch(e=>window.minternetToast?.(String(e?.message||e)));}}else void action(h,op);});
    row.append(b);
   }
   root.append(row,info);parent.append(root);h.views.add({root,info,compact});paint(h);
@@ -64,7 +67,7 @@
   const icon=button('host',entry.name,icons.host);icon.className='icon-btn native-extension-button';icon.setAttribute('aria-haspopup','dialog');icon.setAttribute('aria-expanded','false');
   const popup=document.createElement('section');popup.className='native-extension-popup';popup.hidden=true;popup.setAttribute('role','dialog');popup.setAttribute('aria-label',entry.name);
   toolbar.append(icon);document.body.append(popup);
-  h={entry,icon,popup,views:new Set(),state:{},scope:'',busy:false,error:''};hosts.set(id,h);
+  h={entry,icon,popup,views:new Set(),state:{},scope:'',packageSha:null,busy:false,error:''};hosts.set(id,h);
   controls(h,popup,true);
   icon.addEventListener('click',()=>{if(current===h){close();return;}close();current=h;popup.hidden=false;icon.setAttribute('aria-expanded','true');if(window.__TAURI__)void api.command('chrome-overlay',true).catch(()=>{});position();void action(h,'status');});
   void action(h,'status');return h;

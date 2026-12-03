@@ -8,7 +8,6 @@ pub struct Companions;
 mod windows_host{
 use super::*;
 use tauri::{Manager,WebviewUrl,LogicalPosition,LogicalSize,webview::WebviewBuilder};
-use tauri_plugin_dialog::{DialogExt,MessageDialogButtons};
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
 use std::{collections::HashMap,fs,io::{BufRead,BufReader,Read,Write},path::{Path,PathBuf},process::{Child,ChildStdin,Command,Stdio},sync::{Mutex,mpsc},time::{Duration,Instant}};
@@ -70,14 +69,17 @@ fn approval_file(app:&AppHandle,id:&str)->Result<PathBuf,String>{
 fn approved(app:&AppHandle,d:&Descriptor)->bool{
     approval_file(app,&d.id).ok().and_then(|p|fs::read(p).ok()).and_then(|v|serde_json::from_slice::<Value>(&v).ok()).is_some_and(|v|v.get("sha256").and_then(Value::as_str)==Some(d.sha.as_str()))
 }
-fn authorize(app:&AppHandle,d:&Descriptor)->Result<bool,String>{
+// Consent is given by the deliberate Connect click in trusted local chrome,
+ // which presents the native permission inline and binds it to the shown hash.
+fn consent_matches(op:&str,confirmed_sha:Option<&str>,installed_sha:&str)->bool{
+    op=="connect"&&confirmed_sha==Some(installed_sha)
+}
+fn authorize(app:&AppHandle,d:&Descriptor)->Result<(),String>{
     verify_file(d)?;
-    let message=format!("{} includes a Windows native companion. It can run desktop code with your Windows account's permissions and restart whenever this extension is enabled. Only authorize a package you trust. Disabling or removing it stops the companion. Allow it to run?",d.name);
-    if !app.dialog().message(message).title("Authorize native extension").buttons(MessageDialogButtons::YesNo).blocking_show(){return Ok(false);}
     let path=approval_file(app,&d.id)?;
     if let Some(dir)=path.parent(){fs::create_dir_all(dir).map_err(|e|e.to_string())?;}
     fs::write(path,serde_json::to_vec(&json!({"sha256":d.sha})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-    Ok(true)
+    Ok(())
 }
 struct Running{
     child:Child,input:ChildStdin,output:mpsc::Receiver<Result<Value,String>>,job:isize,sha:String
@@ -172,7 +174,7 @@ fn dispatch_web(app:&AppHandle,d:&Descriptor,web:&Value){
     }else{builder};
     if let Ok(view)=window.add_child(builder,LogicalPosition::new(-2.0,-2.0),LogicalSize::new(1.0,1.0)){let _=view.hide();}
 }
-pub fn action(app:&AppHandle,source:&str,id:&str,op:&str)->Result<Value,String>{
+pub fn action(app:&AppHandle,source:&str,id:&str,op:&str,confirmed_sha:Option<&str>)->Result<Value,String>{
     if !matches!(op,"status"|"connect"|"pause"|"disconnect"){return Err("Unsupported companion action".into());}
     let d=descriptor(app,source,id)?;
     // Stop the superseded executable before checking approval for the new
@@ -188,8 +190,11 @@ pub fn action(app:&AppHandle,source:&str,id:&str,op:&str)->Result<Value,String>{
     if !approved(app,&d){
         let owner=app.clone();let descriptor=d.clone();
         let _=app.run_on_main_thread(move||{dispatch_presence(&owner,&descriptor,false);close_probe(&owner,&descriptor.id);});
-        if op!="connect"{return Ok(json!({"ok":true,"state":{"approved":false,"signedIn":false,"enabled":false,"supported":true},"scope":d.scope.as_str()}));}
-        if !authorize(app,&d)?{return Ok(json!({"ok":true,"state":{"approved":false,"signedIn":false,"enabled":false},"scope":d.scope.as_str()}));}
+        if !consent_matches(op,confirmed_sha,&d.sha){
+            if op=="connect"{return Err("Native extension package changed. Review its inline Connect control.".into());}
+            return Ok(json!({"ok":true,"state":{"approved":false,"signedIn":false,"enabled":false,"supported":true},"scope":d.scope.as_str(),"packageSha":d.sha}));
+        }
+        authorize(app,&d)?;
     }
     let result={
         let mut hosts=registry.0.lock().map_err(|_|"Native extension registry unavailable")?;
@@ -215,7 +220,9 @@ pub fn action(app:&AppHandle,source:&str,id:&str,op:&str)->Result<Value,String>{
     let web=response.get("web").cloned().unwrap_or(Value::Null);
     let owner=app.clone();let descriptor=d.clone();
     let _=app.run_on_main_thread(move||{dispatch_presence(&owner,&descriptor,available);dispatch_web(&owner,&descriptor,&web);});
-    response.as_object_mut().ok_or("Invalid native companion reply")?.insert("scope".into(),json!(d.scope.as_str()));
+    let object=response.as_object_mut().ok_or("Invalid native companion reply")?;
+    object.insert("scope".into(),json!(d.scope.as_str()));
+    object.insert("packageSha".into(),json!(d.sha));
     Ok(response)
 }
 pub fn stop(app:&AppHandle,source:&str,id:&str,revoke:bool){
@@ -229,6 +236,16 @@ pub fn stop(app:&AppHandle,source:&str,id:&str,revoke:bool){
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn one_click_consent_is_package_bound_twenty_passes(){
+  for pass in 0..20{
+   let installed=format!("{:064x}",pass+1);
+   let stale=format!("{:064x}",pass+2);
+   assert!(consent_matches("connect",Some(&installed),&installed));
+   assert!(!consent_matches("connect",Some(&stale),&installed));
+   assert!(!consent_matches("connect",None,&installed));
+   for op in ["status","pause","disconnect"]{assert!(!consent_matches(op,Some(&installed),&installed));}
+  }
+ }
  #[test]fn scoped_web_navigation_cannot_escape_the_extension_directory(){
   let scope=tauri::Url::parse("https://example.test/app/").unwrap();
   for _ in 0..20{
@@ -244,6 +261,6 @@ mod tests{
 #[cfg(windows)]
 pub use windows_host::{Companions,action,stop};
 #[cfg(not(windows))]
-pub fn action(_app:&AppHandle,_source:&str,_id:&str,_op:&str)->Result<serde_json::Value,String>{Err("Native extension companions currently require Windows".into())}
+pub fn action(_app:&AppHandle,_source:&str,_id:&str,_op:&str,_confirmed_sha:Option<&str>)->Result<serde_json::Value,String>{Err("Native extension companions currently require Windows".into())}
 #[cfg(not(windows))]
 pub fn stop(_app:&AppHandle,_source:&str,_id:&str,_revoke:bool){}

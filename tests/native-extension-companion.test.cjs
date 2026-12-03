@@ -7,7 +7,14 @@ test('native extensions are installed, explicitly authorized, supervised, and no
  assert.doesNotMatch(html,/screenAccessIndicator|screen-access-ui/);
  assert.doesNotMatch(ui,/Confluence|Supabase|marcusdhaynes/);
  assert.match(host,/verify_file\(d\)/);
- assert.match(host,/MessageDialogButtons::YesNo/);
+ assert.doesNotMatch(host,/MessageDialogButtons|blocking_show|Authorize native extension/);
+ assert.match(host,/consent_matches\(op,confirmed_sha,&d.sha\)/);
+ assert.match(host,/op=="connect"&&confirmed_sha==Some\(installed_sha\)/);
+ assert.match(host,/authorize\(app,&d\)\?/);
+ assert.match(ui,/confirmedSha:h.packageSha/);
+ assert.match(ui,/if\(!e.isTrusted\)return/);
+ assert.match(ui,/Connect allows this installed extension to run desktop code/);
+ assert.match(main,/confirmed_sha.as_deref\(\)/);
  assert.match(host,/JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/);
  assert.match(host,/AssignProcessToJobObject/);
  assert.match(host,/running\.call\("start"\)/);

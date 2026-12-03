@@ -6404,7 +6404,8 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         let source=value.get("source").and_then(Value::as_str).ok_or("Extension source missing")?.to_owned();
         let id=value.get("id").and_then(Value::as_str).ok_or("Extension ID missing")?.to_owned();
         let op=value.get("op").and_then(Value::as_str).ok_or("Extension action missing")?.to_owned();
-        let task=app.clone();return tauri::async_runtime::spawn_blocking(move||extension_companion::action(&task,&source,&id,&op)).await.map_err(|e|e.to_string())?;
+        let confirmed_sha=value.get("confirmedSha").and_then(Value::as_str).map(str::to_owned);
+        let task=app.clone();return tauri::async_runtime::spawn_blocking(move||extension_companion::action(&task,&source,&id,&op,confirmed_sha.as_deref())).await.map_err(|e|e.to_string())?;
     }
     if matches!(name.as_str(),"site-media-get"|"site-media-set"|"site-media-revoke"){
         let (id,url,private)={
