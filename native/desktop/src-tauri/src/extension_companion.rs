@@ -175,11 +175,22 @@ fn dispatch_web(app:&AppHandle,d:&Descriptor,web:&Value){
 pub fn action(app:&AppHandle,source:&str,id:&str,op:&str)->Result<Value,String>{
     if !matches!(op,"status"|"connect"|"pause"|"disconnect"){return Err("Unsupported companion action".into());}
     let d=descriptor(app,source,id)?;
+    // Stop the superseded executable before checking approval for the new
+    // checksum. An unapproved update must never leave old code serving.
+    let registry=app.state::<Companions>();
+    {
+        let mut hosts=registry.0.lock().map_err(|_|"Native extension registry unavailable")?;
+        if hosts.get(id).is_some_and(|h|h.sha!=d.sha||!approved(app,&d)){
+            hosts.remove(id);
+            if let Ok(mut attempts)=registry.1.lock(){attempts.remove(id);}
+        }
+    }
     if !approved(app,&d){
+        let owner=app.clone();let descriptor=d.clone();
+        let _=app.run_on_main_thread(move||{dispatch_presence(&owner,&descriptor,false);close_probe(&owner,&descriptor.id);});
         if op!="connect"{return Ok(json!({"ok":true,"state":{"approved":false,"signedIn":false,"enabled":false,"supported":true},"scope":d.scope.as_str()}));}
         if !authorize(app,&d)?{return Ok(json!({"ok":true,"state":{"approved":false,"signedIn":false,"enabled":false},"scope":d.scope.as_str()}));}
     }
-    let registry=app.state::<Companions>();
     let result={
         let mut hosts=registry.0.lock().map_err(|_|"Native extension registry unavailable")?;
         if hosts.get(id).is_some_and(|h|h.sha!=d.sha){hosts.remove(id);}
