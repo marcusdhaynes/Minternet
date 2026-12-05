@@ -16,7 +16,10 @@ fn trusted(url:&tauri::Url)->bool{
 }
 fn media(path:&Path)->bool{
     path.extension().and_then(|s|s.to_str()).is_some_and(|s|
-        matches!(s.to_ascii_lowercase().as_str(),"jpg"|"jpeg"|"png"|"gif"|"webp"|"bmp"|"avif"|"heic"|"heif"|"tif"|"tiff"|"mp4"|"webm"|"mov"|"m4v"|"mkv"|"avi"|"3gp"))
+        matches!(s.to_ascii_lowercase().as_str(),"jpg"|"jpeg"|"png"|"gif"|"webp"|"bmp"|"avif"|"heic"|"heif"|"tif"|"tiff"|
+        "dng"|"cr2"|"cr3"|"nef"|"arw"|"raf"|"orf"|"rw2"|"jxl"|"j2k"|"jp2"|"jpf"|"jpx"|"psd"|"psb"|"exr"|"hdr"|"ico"|"cur"|"svg"|"svgz"|"eps"|"tga"|"pcx"|"pnm"|"pbm"|"pgm"|"ppm"|"pam"|"wbmp"|"dds"|"ktx"|"ktx2"|"qoi"|"jfif"|"jpe"|"sr2"|"srf"|"nrw"|"pef"|"rwl"|"3fr"|"iiq"|"mos"|"mef"|"mrw"|"x3f"|"erf"|"kdc"|"dcr"|"raw"|
+        "mp4"|"webm"|"mov"|"m4v"|"mkv"|"avi"|"3gp"|"mpeg"|"mpg"|"mts"|"m2ts"|"wmv"|
+        "mp3"|"m4a"|"aac"|"wav"|"flac"|"ogg"|"opus"|"oga"|"wma"|"aif"|"aiff"|"amr"|"caf"|"m4b"|"mid"|"midi"|"3ga"|"alac"|"ac3"|"eac3"|"mka"))
 }
 fn safe_metadata(m:&fs::Metadata)->bool{
     // Hidden, system and reparse-point entries (including junctions) are excluded.
@@ -80,11 +83,19 @@ fn excluded_directory(root:&Path,path:&Path,drive_root:bool)->bool{
     }
     false
 }
+// Prioritize memory-rich folders without excluding ordinary accessible siblings.
+fn memory_priority(path:&Path)->u8{
+    let name=path.file_name().and_then(|n|n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(name.as_str(),"dcim"|"camera"|"pictures"|"photos"|"images"|"screenshots"|"camera roll"|"saved pictures"){3}
+    else if matches!(name.as_str(),"downloads"|"download"|"documents"|"desktop"|"movies"|"videos"|"recordings"|"music"|"audio"|"voice recordings"|"sounds"|"media") || ["telegram","instagram","whatsapp","signal","snapchat","messenger","facebook","tiktok","wechat","discord","viber","line","onedrive"].iter().any(|part|name.contains(part)){2}
+    else{1}
+}
 fn walk(app:&AppHandle,id:u32,token:&str,root:&Path,prefix:Option<&str>,drive_root:bool)->Result<usize,String>{
     let mut stack=vec![root.to_path_buf()];let mut seen=0usize;let mut skipped=0usize;
     while let Some(dir)=stack.pop(){
         if !invoke(app,id,token,json!({"type":"alive"}))?{return Err("Import cancelled".into())}
         let iter=match fs::read_dir(&dir){Ok(v)=>v,Err(_)=>{skipped+=1;continue}};
+        let mut directories=Vec::new();
         for entry in iter{
             seen+=1;
             if seen%128==0 && !invoke(app,id,token,json!({"type":"alive"}))?{return Err("Import cancelled".into())}
@@ -93,7 +104,7 @@ fn walk(app:&AppHandle,id:u32,token:&str,root:&Path,prefix:Option<&str>,drive_ro
             let path=entry.path();
             let meta=match fs::symlink_metadata(&path){Ok(v)=>v,Err(_)=>{skipped+=1;continue}};
             if !safe_metadata(&meta){continue}
-            if meta.is_dir(){if prefix.is_none()||!excluded_directory(root,&path,drive_root){stack.push(path);}continue}
+            if meta.is_dir(){if prefix.is_none()||!excluded_directory(root,&path,drive_root){directories.push(path);}continue}
             if !meta.is_file()||!media(&path){continue}
             if meta.len()>MAX_FILE{skipped+=1;continue}
             // Recheck resolved path, size and type before opening; no outside-root links.
@@ -126,6 +137,8 @@ fn walk(app:&AppHandle,id:u32,token:&str,root:&Path,prefix:Option<&str>,drive_ro
                 send(app,id,token,json!({"type":"chunk","data":base64::engine::general_purpose::STANDARD.encode(&buf[..n])}))?;
             }
         }
+        directories.sort_by_key(|dir|memory_priority(dir));
+        stack.extend(directories);
     }
     Ok(skipped)
 }
@@ -152,7 +165,7 @@ pub fn start(app:AppHandle,id:u32,token:String,scope:Option<String>){
                 }
                 send(&app,id,&token,json!({"type":"finish","skipped":skipped}))
             }else{
-                let picker=app.dialog().file().set_title("Mnemosyne — Select folder for read-only photo/video import");
+                let picker=app.dialog().file().set_title("Mnemosyne — Select folder for read-only photo/video/audio import");
                 let picked=if let Some(main)=app.get_window("main"){picker.set_parent(&main).blocking_pick_folder()}else{picker.blocking_pick_folder()};
                 let Some(picked)=picked else{let _=send(&app,id,&token,json!({"type":"cancel"}));return Ok(())};
                 let selected:PathBuf=picked.into_path().map_err(|e|e.to_string())?;
@@ -182,5 +195,6 @@ mod tests{
         assert!(excluded_directory(Path::new(r"C:\Users\Me"),Path::new(r"C:\Users\Me\AppData"),false));
         assert!(!excluded_directory(Path::new(r"C:\Users\Me"),Path::new(r"C:\Users\Me\Downloads"),false));
     }
-    #[test]fn only_supported_media(){assert!(media(Path::new("photo.JPG")));assert!(media(Path::new("clip.mp4")));assert!(!media(Path::new("secret.txt")));assert!(!media(Path::new("payload.exe")))}
+    #[test]fn memory_folders_first(){assert!(memory_priority(Path::new("DCIM"))>memory_priority(Path::new("other")));assert!(memory_priority(Path::new("Telegram Desktop"))>memory_priority(Path::new("other")));assert!(memory_priority(Path::new("Recordings"))>memory_priority(Path::new("other")));}
+    #[test]fn only_supported_media(){assert!(media(Path::new("photo.JPG")));assert!(media(Path::new("clip.mp4")));assert!(media(Path::new("memo.opus")));assert!(media(Path::new("camera.CR3")));assert!(media(Path::new("recording.M4A")));assert!(!media(Path::new("secret.txt")));assert!(!media(Path::new("payload.exe")))}
 }
