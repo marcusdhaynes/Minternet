@@ -188,6 +188,12 @@ jobs:
           ffmpeg -version
           $env:MARMALADE_ROOT = $repo
           $env:MINTERNET_CODEC_CDP = 'http://127.0.0.1:19226'
+          # A preceding smoke kills its host; WebView2 may retain the shared
+          # browser process and ignore new launch arguments. Use a fresh CI-only
+          # data folder so this test owns its actual browser process.
+          $codecProfile = Join-Path $env:RUNNER_TEMP ('minternet-codec-profile-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $codecProfile | Out-Null
+          $env:WEBVIEW2_USER_DATA_FOLDER = $codecProfile
           # Only this throwaway CI process enables local debugging. No shipping flag.
           $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=19226 --remote-debugging-address=127.0.0.1 --autoplay-policy=no-user-gesture-required'
           $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
@@ -202,12 +208,20 @@ jobs:
                 $ready = $true; break
               } catch { Start-Sleep -Seconds 1 }
             }
-            if (!$ready) { throw 'Actual WebView2 debug endpoint unavailable' }
+            if (!$ready) {
+              Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | ForEach-Object {
+                [pscustomobject]@{ ProcessId=$_.ProcessId; ParentProcessId=$_.ParentProcessId; CodecProfile=($_.CommandLine -like "*$codecProfile*"); DebugPort=($_.CommandLine -like '*remote-debugging-port=19226*') }
+              } | Format-Table | Out-String | Write-Host
+              throw 'Actual WebView2 debug endpoint unavailable'
+            }
             node tests/webview2-marmalade-codec.mjs
             if ($LASTEXITCODE -ne 0) { throw 'Actual WebView2 codec qualification failed' }
           } finally {
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
             Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
+            Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
+            # Only the isolated synthetic test profile is removed.
+            Remove-Item -LiteralPath $codecProfile -Recurse -Force -ErrorAction SilentlyContinue
           }
       - name: Test real website navigation INSIDE native WebView2 via chrome IPC
         shell: pwsh
