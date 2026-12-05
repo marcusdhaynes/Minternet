@@ -194,11 +194,34 @@ jobs:
           $codecProfile = Join-Path $env:RUNNER_TEMP ('minternet-codec-profile-' + [guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $codecProfile | Out-Null
           $env:WEBVIEW2_USER_DATA_FOLDER = $codecProfile
-          # Only this throwaway CI process enables local debugging. No shipping flag.
-          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=19226 --remote-debugging-address=127.0.0.1 --autoplay-policy=no-user-gesture-required'
+          # Runtime 150+ ignores user-controlled browser arguments for elevated
+          # hosts (MicrosoftEdge/WebView2Feedback#5645). On this disposable
+          # hosted runner only, use the supported exact-executable HKLM policy.
+          # Never change wildcard policies or ship a debugging switch.
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Codec qualification requires a disposable GitHub-hosted Windows runner' }
           $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
-          $p = Start-Process -FilePath $exe -ArgumentList '--minternet-smoke' -PassThru
+          $flags = '--remote-debugging-port=19226 --remote-debugging-address=127.0.0.1 --autoplay-policy=no-user-gesture-required'
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $flags
+          $policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          $policyName = [System.IO.Path]::GetFileName($exe)
+          $keyExisted = Test-Path $policyPath
+          $prior = $null
+          $hadPrior = $false
+          $p = $null
+          if ($keyExisted) {
+            $key = Get-Item -LiteralPath $policyPath
+            $hadPrior = $key.GetValueNames() -contains $policyName
+            if ($hadPrior) {
+              $prior = $key.GetValue($policyName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+              $priorKind = $key.GetValueKind($policyName)
+            }
+          }
           try {
+            if (!$keyExisted) { New-Item -Path $policyPath -Force | Out-Null }
+            New-ItemProperty -LiteralPath $policyPath -Name $policyName -Value $flags -PropertyType String -Force | Out-Null
+            if ((Get-Item -LiteralPath $policyPath).GetValue($policyName) -ne $flags) { throw 'WebView2 CI policy readback mismatch' }
+            Write-Host "Applied runner-only WebView2 debug policy for $policyName"
+            $p = Start-Process -FilePath $exe -ArgumentList '--minternet-smoke' -PassThru
             $ready = $false
             for ($i=0; $i -lt 60; $i++) {
               $p.Refresh()
@@ -217,11 +240,24 @@ jobs:
             node tests/webview2-marmalade-codec.mjs
             if ($LASTEXITCODE -ne 0) { throw 'Actual WebView2 codec qualification failed' }
           } finally {
-            if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
-            Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
-            Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
-            # Only the isolated synthetic test profile is removed.
-            Remove-Item -LiteralPath $codecProfile -Recurse -Force -ErrorAction SilentlyContinue
+            try {
+              if ($null -ne $p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+              # Stop only the dedicated synthetic WebView2 browser tree.
+              Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like "*$codecProfile*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            } finally {
+              if (Test-Path $policyPath) {
+                if ($hadPrior) {
+                  (Get-Item -LiteralPath $policyPath).SetValue($policyName,$prior,$priorKind)
+                } else {
+                  Remove-ItemProperty -LiteralPath $policyPath -Name $policyName -ErrorAction SilentlyContinue
+                  if ((Get-Item -LiteralPath $policyPath).GetValueNames() -contains $policyName) { throw 'CI debug policy cleanup failed' }
+                  if (!$keyExisted -and (Get-Item -LiteralPath $policyPath).ValueCount -eq 0 -and (Get-Item -LiteralPath $policyPath).SubKeyCount -eq 0) { Remove-Item -LiteralPath $policyPath -Force }
+                }
+              }
+              Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
+              Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath $codecProfile -Recurse -Force -ErrorAction SilentlyContinue
+            }
           }
       - name: Test real website navigation INSIDE native WebView2 via chrome IPC
         shell: pwsh
