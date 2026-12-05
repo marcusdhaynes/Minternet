@@ -3794,7 +3794,25 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     })();"#);
     #[cfg(windows)]
     let builder=if !private && !tor && !secret {
-        builder.initialization_script(r#"(()=>{if(window===window.top&&location.origin==='https://marcusdhaynes.github.io'&&['/Mnemosyne/','/Mnemosyne/index.html'].includes(location.pathname))Object.defineProperty(window,'__minternetMnemosyne',{value:true});})()"#)
+        builder.initialization_script(r#"(()=>{
+          if(window!==window.top||location.origin!=='https://marcusdhaynes.github.io'||!['/Mnemosyne/','/Mnemosyne/index.html'].includes(location.pathname))return;
+          Object.defineProperty(window,'__minternetMnemosyne',{value:true});
+          Object.defineProperty(window,'__minternetMnemosyneWholeDrive',{value:true});
+          let authorization=null;
+          window.addEventListener('click',event=>{
+            if(!event.isTrusted||!document.hasFocus())return;
+            const control=event.target instanceof Element?event.target.closest('button, [role="button"], a'):null;
+            const id=control?.id;
+            if(['import','emptyImport','navImports','sourceQuick','cloudQuick'].includes(id))authorization={scope:'drives',at:performance.now()};
+            else if(id==='chooseNativeFolder')authorization={scope:'folder',at:performance.now()};
+            else if(id==='resumeImport')authorization={scope:'resume',at:performance.now()};
+            else authorization=null;
+          },true);
+          Object.defineProperty(window,'__minternetMnemosyneAuthorize',{value:scope=>{
+            if(!authorization||(authorization.scope!==scope&&authorization.scope!=='resume')||performance.now()-authorization.at>10000)return false;
+            authorization=null;return true;
+          }});
+        })()"#)
     }else{builder};
     let builder = builder
         .initialization_script(include_str!("../../../../ui/audio-gain.js"))
@@ -3968,7 +3986,8 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                         .and_then(|b|b.active().map(|t|t.id==id)).unwrap_or(false);
                     if active {
                         if let Some((_,token))=url.query_pairs().find(|(k,_)|k=="token"){
-                            mnemosyne_import::start(for_popup.clone(),id,token.into_owned());
+                            let scope=url.query_pairs().find(|(k,_)|k=="scope").map(|(_,v)|v.into_owned());
+                            if scope.as_deref().map_or(true,|s|matches!(s,"drives"|"folder")){mnemosyne_import::start(for_popup.clone(),id,token.into_owned(),scope);}
                         }
                     }
                 }
