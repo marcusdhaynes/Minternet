@@ -77,3 +77,30 @@ test('remembered permission and live capture are visually distinguished, navigat
  assert.match(u,/trigger.dataset.capture=live\?'live':remembered\?'saved':'idle'/);
  assert.match(css,/data-capture="live"/);
 });
+
+test('site audio routing does not reopen the default sink on play, telemetry or DOM updates',async()=>{
+ const calls=[],listeners=new Map(),mutations=[];
+ const element={tagName:'VIDEO',sinkId:'',muted:false,paused:false,hasAttribute:()=>false,
+   async setSinkId(id){calls.push(id);this.sinkId=id;}};
+ const mediaDevices={getUserMedia:async()=>({getTracks:()=>[]}),enumerateDevices:async()=>[],addEventListener(){}};
+ const document={documentElement:{},querySelectorAll:()=>[element],
+   addEventListener:(name,fn)=>listeners.set(name,fn)};
+ const window={chrome:{webview:{postMessage(){}}},addEventListener(){}};window.top=window;
+ vm.runInNewContext(read('ui/site-media-bridge.js'),{window,document,navigator:{mediaDevices},
+   location:{origin:'https://example.test'},MutationObserver:class{constructor(fn){mutations.push(fn);}observe(){}},
+   queueMicrotask,setInterval:()=>0});
+ listeners.get('DOMContentLoaded')();
+ for(let i=0;i<10;i++){
+   listeners.get('play')({target:element});
+   mutations[0]([{addedNodes:[{nodeType:1,matches:()=>false,querySelector:()=>null}]}]);
+ }
+ assert.deepEqual(calls,[],'Default output must not be rebound');
+ window.__minternetMediaApply({speakerDevice:'selected-device'});
+ await new Promise(r=>setImmediate(r));
+ assert.deepEqual(calls,['selected-device']);
+ for(let i=0;i<10;i++)listeners.get('play')({target:element});
+ assert.deepEqual(calls,['selected-device'],'Active output must not be rebound');
+ window.__minternetMediaApply({speakerDevice:'default'});
+ await new Promise(r=>setImmediate(r));
+ assert.deepEqual(calls,['selected-device','']);
+});

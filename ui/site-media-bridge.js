@@ -30,17 +30,13 @@
     }
     return {microphone,camera};
   };
-  // Exact app origin, with guest detection independent of the host's browser.
-  const marmaladeGuest=()=>{
-    const official=location.protocol==='https:'&&(['marmaladeum.com','www.marmaladeum.com'].includes(location.hostname)||(location.hostname==='marcusdhaynes.github.io'&&/^\/MarmaladePlayer(?:\/|$)/.test(location.pathname)));
-    if(!official)return false;
-    const state=window.MarmaladeAddonBridge?.state;
-    return state?state.role==='guest':new URLSearchParams(location.search).has('room');
-  };
+  // Device routing must be idempotent for every website, including a local
+  // movie transcoding into MSE, not just a Marmalade guest. Repeated default
+  // sink assignment can interrupt decoder/audio clocks in WebView2.
   let speaker=false;
-  let guestScanQueued=false;
+  let scanQueued=false;
   const sinkApplied=new WeakMap();
-  function scheduleGuestSpeaker(){if(guestScanQueued)return;guestScanQueued=true;queueMicrotask(()=>{guestScanQueued=false;void setSpeaker();});}
+  function scheduleSpeaker(){if(scanQueued)return;scanQueued=true;queueMicrotask(()=>{scanQueued=false;void setSpeaker();});}
   function update(){
     const status={...live(),speaker,origin:location.origin};
     const now=JSON.stringify(status);
@@ -105,13 +101,13 @@
       }
       if(typeof element.setSinkId==='function'){
         const sink=selected==='default'?'':selected;
-        if(marmaladeGuest()){
-          // Don't restart the guest's output route on every telemetry/UI update.
-          if(element.sinkId===sink||sinkApplied.get(element)===sink)continue;
-          sinkApplied.set(element,sink);
-        }
+        if(element.sinkId===sink||sinkApplied.get(element)===sink)continue;
+        sinkApplied.set(element,sink);
         try{await element.setSinkId(sink);}
-        catch(error){sinkApplied.delete(element);report('output-error',{message:String(error?.name||'Sink unavailable')});}
+        catch(error){
+          if(sinkApplied.get(element)===sink)sinkApplied.delete(element);
+          report('output-error',{message:String(error?.name||'Sink unavailable')});
+        }
       }
     }
   }
@@ -146,10 +142,9 @@
     update();
   },true);
   const observer=new MutationObserver(records=>{
-    if(!marmaladeGuest()){void setSpeaker();return;}
     // Time labels, buffer bars, room telemetry and settings changes are not new media.
     for(const record of records)for(const node of record.addedNodes||[]){
-      if(node.nodeType===1&&(node.matches?.('audio,video')||node.querySelector?.('audio,video'))){scheduleGuestSpeaker();return;}
+      if(node.nodeType===1&&(node.matches?.('audio,video')||node.querySelector?.('audio,video'))){scheduleSpeaker();return;}
     }
   });
   document.addEventListener('DOMContentLoaded',()=>{

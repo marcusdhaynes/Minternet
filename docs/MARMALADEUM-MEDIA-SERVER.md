@@ -22,3 +22,7 @@ The former native implementation is recoverable from the pre-extraction commit:
 The repository's keep-only-main branch policy automatically removes temporary backup branches, so use the immutable historical commit instead. The removed Rust files remain in Git history and can be restored without reintroducing the native server into current builds.
 
 Do not reintroduce native Marmaladeum-only code into Minternet's browser core. Future library improvements belong in the shared browser extension.
+
+## HEVC compatibility qualification
+
+Minternet uses the actual system WebView2 media capabilities on Windows; it does not pretend that unsupported codecs are supported. The website owns the automatic local software fallback, and Minternet's native release pipeline tests the pinned Marmaladeum implementation in the packaged browser's real child WebView2, with actual HEVC Main10/E-AC-3 input, audible output and seeking for file and loopback range paths. The test also forces H.264 rejection. It must pass before the native portable package is published. No new privileged website API or Marmaladeum-specific native media server is introduced. Device routing is now idempotent for all websites to avoid unnecessary audio-output resets.
