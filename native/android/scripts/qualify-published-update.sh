@@ -27,21 +27,34 @@ done
 sleep 30
 test "$(version)" = "$BASELINE"
 
-# Emulate ordinarily dismissing the window, not force-stopping the app.
-# After this setup there are no further inputs or scheduler commands.
-dimensions=$(adb shell wm size | tail -1 | awk '{print $NF}')
-width=${dimensions%x*}; height=${dimensions#*x}
-[[ "$width" =~ ^[0-9]+$ && "$height" =~ ^[0-9]+$ ]]
-adb shell input keyevent KEYCODE_APP_SWITCH
-sleep 3
-adb shell input swipe "$((width/2))" "$((height/2))" "$((width/2))" "$((height/9))" 400
-for i in {1..20}; do
-  if ! activities | grep -F 'ActivityRecord{' | grep -F "$pkg/.MainActivity" >/dev/null; then break; fi
-  sleep 1
-done
-if activities | grep -F 'ActivityRecord{' | grep -F "$pkg/.MainActivity" >/dev/null; then
-  echo 'Could not close browser normally; no silent-upgrade verdict.'; exit 1
+# The first pass showed the scheduler defers with the browser open on both
+# platforms. Empty the test window reliably without force-stopping Minternet:
+# try Android Back, then use the emulator's "Don't keep activities" setting
+# during Home only. Restore the setting before the actual no-input phase.
+has_window(){ activities | grep -E 'Hist #[0-9]+: ActivityRecord' | grep -F "$pkg/.MainActivity" >/dev/null; }
+adb shell input keyevent KEYCODE_BACK
+sleep 4
+if has_window; then
+  keep=$(adb shell settings get global always_finish_activities)
+  adb shell settings put global always_finish_activities 1
+  # Bring back the existing task, then send it to the launcher.
+  adb shell am start -W -n "$pkg/.MainActivity"
+  adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME
+  for i in {1..25}; do
+    if ! has_window; then break; fi
+    sleep 1
+  done
+  if [[ "$keep" == null || -z "$keep" ]]; then
+    adb shell settings delete global always_finish_activities
+  else
+    adb shell settings put global always_finish_activities "$keep"
+  fi
 fi
+if has_window; then
+  activities | grep -F "$pkg/.MainActivity" || true
+  echo 'Browser activity still exists; no silent-upgrade verdict.'; exit 1
+fi
+echo "No browser window remains. Android schedules the update; no more input."
 for i in {1..100}; do
   cur=$(version)
   echo "poll=$i installed=$cur expected=$TARGET foreground=$(focus)"
