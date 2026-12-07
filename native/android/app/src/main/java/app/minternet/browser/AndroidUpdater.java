@@ -164,8 +164,8 @@ final class AndroidUpdater {
                 for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
                 session.fsync(out);
             }
-            boolean idle = AndroidUpdateGuard.commitWhenIdle(c, () -> {
-                if (!alive.getAsBoolean()) return;
+            boolean idle = AndroidUpdateGuard.commitWhenIdle(c, id, () -> {
+                if (!alive.getAsBoolean()) throw new IOException("Update job no longer active");
                 Intent result = new Intent(c, AndroidUpdateResult.class).setAction(ACTION);
                 PendingIntent callback = PendingIntent.getBroadcast(c, id, result,
                         PendingIntent.FLAG_CANCEL_CURRENT | PendingIntent.FLAG_MUTABLE);
@@ -200,6 +200,7 @@ final class AndroidUpdater {
             abandon(c.getPackageManager().getPackageInstaller(), id);
         }
         clearSession(saved);
+        AndroidUpdateGuard.resolved(c, id);
     }
 
     static boolean requiresManualInstall(Context c) {

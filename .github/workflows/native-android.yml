@@ -27,7 +27,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Verify updater trust policy
-        run: bash native/android/scripts/test-update-policy.sh
+        run: |
+          bash native/android/scripts/test-update-policy.sh
+          bash native/android/scripts/test-update-reservation.sh
       - name: Generate Android Jade Rabbit Icons
         run: |
           python -m pip install --disable-pip-version-check --quiet pillow

@@ -15,8 +15,11 @@ Pressing Home may leave a window and its work alive; quit or close the browser
 normally to permit a pending update. Android schedules the update, so timing
 after quitting is not guaranteed. Browser storage is not cleared by the updater.
 Separate cross-process locks protect both browser modes from a commit initiated
-while they are running. Once Android accepts an installation session, it can
-replace the app independently of Minternet.
+while they are running. A durable reservation bridges the asynchronous interval
+after Android accepts a session: new normal and private windows defer opening
+until it resolves. If a terminal callback is lost, the reservation consults
+the installer and expires after two minutes, cancelling unresolved sessions
+where Android permits. This prevents stale state from locking out the browser.
 
 The Android workflow first publishes the verified, version-specific APK
 (`android-<versionCode>`), then points the Android-only
