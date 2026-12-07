@@ -34,7 +34,7 @@
       "output": "release"
     },
     "win": {
-      "icon": "ui/minternet-brand.png",
+      "icon": "native/desktop/src-tauri/icons/icon.ico",
       "target": [
         "nsis",
         "portable"
