@@ -1,0 +1,64 @@
+name: Verify published Minternet Android silent upgrades
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ['Native Minternet Android APK (< 50 MB)']
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { api: 34, image: default }
+          - { api: 36, image: google_apis }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - name: Resolve exact signed source and target
+        id: qualified
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p qualified
+          gh release download android-latest --pattern minternet-android-update.json --dir qualified
+          tag=$(jq -er '.tag | select(test("^android-[0-9]+$"))' qualified/minternet-android-update.json)
+          target=${tag#android-}
+          prior=$(gh release list --limit 100 --json tagName --jq '.[].tagName' |
+            awk -F- -v target="$target" '/^android-[0-9]+$/ && $2+0 < target+0 {print $2}' |
+            sort -nr | head -n 1)
+          if [[ -z "$prior" ]]; then
+            echo 'Only the updater-enabled baseline has been released. No upgrade proof yet.'
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          jq -e --argjson target "$target" '.packageName=="app.minternet.browser" and .versionCode==$target' qualified/minternet-android-update.json
+          gh release download "android-$prior" --pattern Minternet-Android.apk --dir qualified
+          mv qualified/Minternet-Android.apk qualified/prior.apk
+          echo "BASELINE=$prior" >> "$GITHUB_ENV"
+          echo "TARGET=$target" >> "$GITHUB_ENV"
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+      - if: steps.qualified.outputs.ready == 'true'
+        name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-minternet-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - if: steps.qualified.outputs.ready == 'true'
+        name: Qualify idle self-install without approvals
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.image }}
+          arch: x86_64
+          profile: pixel_6
+          script: bash native/android/scripts/qualify-published-update.sh
