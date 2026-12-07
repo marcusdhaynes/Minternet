@@ -1,7 +1,7 @@
 name: Native Minternet Android APK (< 50 MB)
 on:
   push:
-    branches: [main]
+    branches: [main, verify/android-silent-updater]
   workflow_dispatch:
 permissions:
   # write is scoped to THIS Android workflow only, solely so the verified
@@ -26,6 +26,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Verify updater trust policy
+        run: bash native/android/scripts/test-update-policy.sh
       - name: Generate Android Jade Rabbit Icons
         run: |
           python -m pip install --disable-pip-version-check --quiet pillow
@@ -92,6 +94,8 @@ jobs:
           report=$("$tools/apksigner" verify --verbose --print-certs "$apk")
           actual=$(printf '%s\n' "$report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
           expected=$(printf '%s' "$MINTERNET_ANDROID_CERT_SHA256" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
+          pinned=$(sed -n 's/.*String CERT = "\([a-f0-9]*\)";/\1/p' native/android/app/src/main/java/app/minternet/browser/AndroidUpdatePolicy.java)
+          test "$actual" = "$pinned" || { echo "::error::APK signer differs from the updater trust pin."; exit 1; }
           test "$actual" = "$expected" || { echo "::error::Android signer mismatch. No APK will be published."; exit 1; }
           badging=$("$tools/aapt" dump badging "$apk")
           printf '%s\n' "$badging" | grep -F "package: name='app.minternet.browser' versionCode='$MINTERNET_ANDROID_VERSION_CODE'"
@@ -105,7 +109,8 @@ jobs:
           path: release/android/Minternet-Android.apk
           if-no-files-found: error
           retention-days: 90
-      - name: Publish verified APK to permanent android-latest release
+      - name: Publish verified APK and Android feed
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           MINTERNET_ANDROID_CERT_SHA256: ${{ vars.MINTERNET_ANDROID_CERT_SHA256 }}
@@ -122,13 +127,29 @@ jobs:
                  --pattern 'Minternet-Android.apk' --dir "$prev_dir" 2>/dev/null; then
               prev_code=$("$tools/aapt" dump badging "$prev_dir/Minternet-Android.apk" \
                 | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n1)
-              if [[ -n "$prev_code" && "$prev_code" -ge "$new_code" ]]; then
-                echo "android-latest already carries versionCode $prev_code (>= $new_code); keeping it." >> "$GITHUB_STEP_SUMMARY"
+              if [[ -n "$prev_code" && "$prev_code" -gt "$new_code" ]]; then
+                echo "android-latest already carries versionCode $prev_code (> $new_code); keeping it." >> "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
             fi
           fi
           (cd release/android && sha256sum Minternet-Android.apk > SHA256SUMS.txt)
+          tag="android-$new_code"
+          # Publish the versioned asset before exposing a pointer. A retry must
+          # verify an existing immutable asset instead of replacing it.
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" "$apk" release/android/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "Minternet Android $new_code" --latest=false \
+              --notes "Signed Android distribution for $GITHUB_SHA."
+          fi
+          immutable_dir=$(mktemp -d)
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern Minternet-Android.apk --dir "$immutable_dir"
+          cmp "$apk" "$immutable_dir/Minternet-Android.apk"
+          jq -nc --arg packageName app.minternet.browser --arg tag "$tag" \
+            --argjson versionCode "$new_code" --argjson size "$(stat -c%s "$apk")" \
+            --arg sha256 "$(sha256sum "$apk" | cut -d ' ' -f 1)" \
+            '{packageName:$packageName,tag:$tag,versionCode:$versionCode,size:$size,sha256:$sha256}' \
+            > release/android/minternet-android-update.json
           notes_file=$(mktemp)
           {
             echo "Minternet for Android — permanent verified distribution APK."
@@ -152,4 +173,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --title "Minternet for Android — latest verified APK" --notes-file "$notes_file" --latest=false
           fi
+          # New feed readers see only fully published immutable binaries.
+          gh release upload android-latest release/android/minternet-android-update.json \
+            --repo "$GITHUB_REPOSITORY" --clobber
           echo "Published android-latest at versionCode $new_code" >> "$GITHUB_STEP_SUMMARY"

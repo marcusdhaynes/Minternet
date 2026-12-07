@@ -48,6 +48,7 @@ import java.util.UUID;
 
 public class MainActivity extends Activity {
     private boolean isolatedPrivate=false;
+    private boolean updateGuardHeld;
     private static final int BG=0xff111728;
     private static final int SURFACE=0xff313a51;
     private static final int ACCENT=0xffb3b2ff;
@@ -150,6 +151,15 @@ public class MainActivity extends Activity {
         if(isolatedPrivate && Build.VERSION.SDK_INT<28) {
             finish(); // no safe private profile on this Android version
             return;
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            updateGuardHeld = AndroidUpdateGuard.enterBrowser(this, isolatedPrivate);
+            if (!updateGuardHeld) {
+                android.widget.Toast.makeText(this, "Please reopen Minternet after the update.", android.widget.Toast.LENGTH_SHORT).show();
+                finish();
+                return;
+            }
+            if (!isolatedPrivate) AndroidUpdateJob.schedule(this, false);
         }
         if(isolatedPrivate) {
             CookieManager.getInstance().removeAllCookies(null);
@@ -565,6 +575,7 @@ public class MainActivity extends Activity {
             case "auto-unload-check":checkIdleTabs();return ok;
             case "site-context-copy":
                 ((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(android.content.ClipData.newPlainText("Minternet",string));return ok;
+            case "mobile-android-updates":if(!isolatedPrivate)openAndroidUpdates();return ok;
             case "mobile-google":if(!isolatedPrivate)configureGoogle();return ok;
             case "mobile-sync-stop":if(sync!=null)sync.stop();return ok;
             case "undo":if(sync!=null&&sync.isActive()){sync.undo();return ok;}return new JSONObject().put("undone",false);
@@ -635,7 +646,7 @@ public class MainActivity extends Activity {
         }
         new AlertDialog.Builder(this).setTitle("Minternet Settings")
             .setItems(new String[]{"Google Account · Live Sync","Unload Inactive Tabs",
-                "Tab Limit (0 = Unlimited)","Undo Across All Devices","Stop Google Sync"},(dialog,choice)->{
+                "Tab Limit (0 = Unlimited)","Undo Across All Devices","Stop Google Sync","Android Updates"},(dialog,choice)->{
                 if(choice==0)configureGoogle();
                 else if(choice==1)openIdleSettings();
                 else if(choice==2)openTabLimitSettings();
@@ -648,8 +659,30 @@ public class MainActivity extends Activity {
                     if(sync!=null)sync.stop();
                     android.widget.Toast.makeText(this,"Google sync stopped",
                         android.widget.Toast.LENGTH_SHORT).show();
-                }
+                }else if(choice==5)openAndroidUpdates();
             }).show();
+    }
+    private void openAndroidUpdates() {
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("Android Updates").setPositiveButton("OK", null);
+        if (AndroidUpdater.requiresManualInstall(this)) {
+            dialog.setMessage("Android requires a manual installation for this build. Install the official APK over Minternet; do not uninstall it first.");
+            dialog.setNeutralButton("Download APK", (d, which) -> {
+                newTab(AndroidUpdatePolicy.BASE + "android-latest/" + AndroidUpdatePolicy.APK_NAME, true);
+            });
+        } else if (!getPackageManager().canRequestPackageInstalls()) {
+            dialog.setMessage("Allow Minternet to install its signed updates once in Android settings. Updates then run when browser windows are closed, if Android permits.");
+            dialog.setNeutralButton("Android Settings", (d, which) -> {
+                try {
+                    startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            android.net.Uri.parse("package:" + getPackageName())));
+                } catch (android.content.ActivityNotFoundException ignored) {
+                    android.widget.Toast.makeText(this, "Android did not expose install settings.", android.widget.Toast.LENGTH_SHORT).show();
+                }
+            });
+        } else {
+            dialog.setMessage("Minternet checks for signed updates and installs them when no browser windows are running. Android may still require approval.");
+        }
+        dialog.show();
     }
     private void configureGoogle(){
         android.content.SharedPreferences preferences=
@@ -1154,5 +1187,7 @@ public class MainActivity extends Activity {
             CookieManager.getInstance().flush();
         }
         super.onDestroy();
+        if (updateGuardHeld && AndroidUpdateGuard.exitBrowser()) AndroidUpdateJob.schedule(this, true);
+        updateGuardHeld = false;
     }
 }

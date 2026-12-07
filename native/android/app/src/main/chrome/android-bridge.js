@@ -96,6 +96,14 @@
     document.addEventListener('click',event=>{if(Date.now()<blockClickUntil){blockClickUntil=0;event.preventDefault();event.stopImmediatePropagation();}},true);
     const ready=await command('mobile-ready');
     if(Array.isArray(ready.tabs)){
+      if(!ready.tabs.some(t=>t.private)){
+        const updates=document.createElement('button');
+        updates.type='button';
+        updates.className='settings-action';
+        updates.textContent='Android Updates';
+        updates.addEventListener('click',()=>void command('mobile-android-updates'));
+        document.getElementById('updatesSection')?.before(updates);
+      }
       window.__minternetMobileState(ready);
       if(ready.tabs.some(t=>t.private))privacy?.setAttribute('aria-label','Close isolated private window');
     }
