@@ -89,7 +89,15 @@ test('Android publishes only to its own permanent latest release and cannot be s
   assert.match(workflow,/cancel-in-progress: true/);
   assert.match(workflow,/Publish verified APK to permanent android-latest release/);
   assert.match(workflow,/gh release download android-latest/);
-  assert.match(workflow,/prev_code[\s\S]*new_code/);
+  assert.match(workflow,/prev_code" -gt "\$new_code/);
+  assert.match(workflow,/feed_code" -gt "\$new_code/);
+  assert.match(workflow,/prev_code" -eq "\$new_code/);
+  assert.match(workflow,/cmp "\$apk" "\$tmp\/current\/Minternet-Android\.apk"/);
+  assert.match(workflow,/cmp "\$apk" "\$immutable_dir\/Minternet-Android\.apk"/);
+  const retry=workflow.slice(workflow.indexOf('if [[ "$equal" == true ]]; then'), workflow.indexOf('notes_file="$tmp'));
+  assert.match(retry,/cmp "\$tmp\/published\.json" "\$tmp\/expected\.json"/);
+  assert.match(retry,/gh release upload android-latest "release\/android\/\$manifest" --repo/);
+  assert.doesNotMatch(retry,/gh release (edit|create)|gh release upload[^\n]*--clobber/);
   assert.match(workflow,/releases\/download\/android-latest\/Minternet-Android\.apk/);
   assert.match(workflow,/sha256sum Minternet-Android\.apk/);
   // The permanent-release publish step lives only in the Android workflow.

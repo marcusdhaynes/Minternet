@@ -13,6 +13,8 @@ import android.content.pm.Signature;
 import android.os.Build;
 import android.util.Log;
 
+import androidx.annotation.RequiresApi;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -49,12 +51,13 @@ final class AndroidUpdater {
             return;
         }
         worker.execute(() -> {
-            try { if (alive.getAsBoolean()) perform(c, alive); }
+            try { if (Build.VERSION.SDK_INT >= 31 && alive.getAsBoolean()) perform(c, alive); }
             catch (Exception e) { Log.w(LOG, "Update check deferred (" + e.getClass().getSimpleName() + ")"); }
             finally { checking.set(false); done.run(); }
         });
     }
 
+    @RequiresApi(31)
     private static void perform(Context c, BooleanSupplier alive) throws Exception {
         PackageManager pm = c.getPackageManager();
         if (!pm.canRequestPackageInstalls()) return;
@@ -106,6 +109,7 @@ final class AndroidUpdater {
         } finally { if (!apk.delete()) apk.deleteOnExit(); }
     }
 
+    @RequiresApi(28)
     private static boolean hasPinnedSigner(PackageInfo info) throws Exception {
         if (info.signingInfo == null || info.signingInfo.hasMultipleSigners()) return false;
         Signature[] signers = info.signingInfo.getApkContentsSigners();
@@ -148,6 +152,7 @@ final class AndroidUpdater {
         throw new IOException("Excess release redirects");
     }
 
+    @RequiresApi(31)
     private static void stageAndCommit(Context c, PackageInstaller installer, SharedPreferences saved, File apk, long code, BooleanSupplier alive) throws IOException {
         PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         params.setAppPackageName(PACKAGE);
@@ -184,6 +189,7 @@ final class AndroidUpdater {
         }
     }
 
+    @RequiresApi(31)
     static void result(Context c, Intent intent) {
         if (!ACTION.equals(intent.getAction())) return;
         int id = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1);

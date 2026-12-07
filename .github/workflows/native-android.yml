@@ -1,7 +1,7 @@
 name: Native Minternet Android APK (< 50 MB)
 on:
   push:
-    branches: [main, verify/android-silent-updater]
+    branches: [main]
   workflow_dispatch:
 permissions:
   # write is scoped to THIS Android workflow only, solely so the verified
@@ -111,7 +111,7 @@ jobs:
           path: release/android/Minternet-Android.apk
           if-no-files-found: error
           retention-days: 90
-      - name: Publish verified APK and Android feed
+      - name: Publish verified APK to permanent android-latest release
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -121,30 +121,56 @@ jobs:
           apk=release/android/Minternet-Android.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
           new_code="$MINTERNET_ANDROID_VERSION_CODE"
-          # Never let an older build replace a newer published APK: compare
-          # against the versionCode of the APK already on android-latest.
-          if gh release view android-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            prev_dir=$(mktemp -d)
-            if gh release download android-latest --repo "$GITHUB_REPOSITORY" \
-                 --pattern 'Minternet-Android.apk' --dir "$prev_dir" 2>/dev/null; then
-              prev_code=$("$tools/aapt" dump badging "$prev_dir/Minternet-Android.apk" \
-                | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n1)
-              if [[ -n "$prev_code" && "$prev_code" -gt "$new_code" ]]; then
-                echo "android-latest already carries versionCode $prev_code (> $new_code); keeping it." >> "$GITHUB_STEP_SUMMARY"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          latest=false
+          equal=false
+          manifest=minternet-android-update.json
+          # Fail closed except on an explicit 404 for a not-yet-created release.
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/android-latest" > "$tmp/latest.json" 2> "$tmp/api.err"; then
+            latest=true
+            jq -e '.assets | type == "array"' "$tmp/latest.json" >/dev/null
+            gh release download android-latest --repo "$GITHUB_REPOSITORY" --pattern Minternet-Android.apk --dir "$tmp/current"
+            prev_code=$("$tools/aapt" dump badging "$tmp/current/Minternet-Android.apk" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n1)
+            [[ "$prev_code" =~ ^[0-9]+$ ]] || { echo "::error::Unreadable published Android versionCode."; exit 1; }
+            if [[ "$prev_code" -gt "$new_code" ]]; then
+              echo "Keeping newer Android version $prev_code." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if jq -e --arg name "$manifest" 'any(.assets[]; .name == $name)' "$tmp/latest.json" >/dev/null; then
+              gh release download android-latest --repo "$GITHUB_REPOSITORY" --pattern "$manifest" --dir "$tmp/current"
+              feed_code=$(jq -er '.versionCode | select(type == "number" and . == floor and . >= 100000000 and . <= 2100000000)' "$tmp/current/$manifest")
+              if [[ "$feed_code" -gt "$new_code" ]]; then
+                echo "Keeping newer Android feed version $feed_code." >> "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
+              if [[ "$feed_code" -eq "$new_code" && "$prev_code" -lt "$new_code" ]]; then
+                echo "::error::Android APK and feed disagree at the requested version."
+                exit 1
+              fi
             fi
+            if [[ "$prev_code" -eq "$new_code" ]]; then
+              equal=true
+              cmp "$apk" "$tmp/current/Minternet-Android.apk" || { echo "::error::Equal Android version has conflicting APK bytes."; exit 1; }
+            fi
+          elif ! grep -Fq '(HTTP 404)' "$tmp/api.err"; then
+            cat "$tmp/api.err" >&2
+            exit 1
           fi
           (cd release/android && sha256sum Minternet-Android.apk > SHA256SUMS.txt)
           tag="android-$new_code"
           # Publish the versioned asset before exposing a pointer. A retry must
           # verify an existing immutable asset instead of replacing it.
-          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$tmp/version.json" 2> "$tmp/api.err"; then
+            if [[ "$equal" == true ]] || ! grep -Fq '(HTTP 404)' "$tmp/api.err"; then
+              cat "$tmp/api.err" >&2
+              exit 1
+            fi
             gh release create "$tag" "$apk" release/android/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "Minternet Android $new_code" --latest=false \
               --notes "Signed Android distribution for $GITHUB_SHA."
           fi
-          immutable_dir=$(mktemp -d)
+          immutable_dir="$tmp/immutable"
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern Minternet-Android.apk --dir "$immutable_dir"
           cmp "$apk" "$immutable_dir/Minternet-Android.apk"
           jq -nc --arg packageName app.minternet.browser --arg tag "$tag" \
@@ -152,7 +178,19 @@ jobs:
             --arg sha256 "$(sha256sum "$apk" | cut -d ' ' -f 1)" \
             '{packageName:$packageName,tag:$tag,versionCode:$versionCode,size:$size,sha256:$sha256}' \
             > release/android/minternet-android-update.json
-          notes_file=$(mktemp)
+          if [[ "$equal" == true ]]; then
+            if [[ -f "$tmp/current/$manifest" ]]; then
+              jq -cS . "$tmp/current/$manifest" > "$tmp/published.json"
+              jq -cS . "release/android/$manifest" > "$tmp/expected.json"
+              cmp "$tmp/published.json" "$tmp/expected.json" || { echo "::error::Equal Android version has conflicting manifest."; exit 1; }
+            else
+              # Equal-version recovery is limited to a missing pointer. No clobber.
+              gh release upload android-latest "release/android/$manifest" --repo "$GITHUB_REPOSITORY"
+            fi
+            echo "Verified byte-identical Android version $new_code; no APK replaced." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          notes_file="$tmp/release-notes.txt"
           {
             echo "Minternet for Android — permanent verified distribution APK."
             echo ""
@@ -165,7 +203,7 @@ jobs:
             echo ""
             echo "Every build published here uses the same permanent signing identity, so updates install in place and preserve app data. Installs signed with the old ephemeral debug keys (all builds before this release) cannot update in place to this signing identity; see native/android/MIGRATION.md for the one-time migration."
           } > "$notes_file"
-          if gh release view android-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [[ "$latest" == true ]]; then
             gh release upload android-latest release/android/Minternet-Android.apk release/android/SHA256SUMS.txt \
               --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit android-latest --repo "$GITHUB_REPOSITORY" \
