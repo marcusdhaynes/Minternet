@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; font-src 'self'; connect-src 'self' https://api.github.com https://marcusdhaynes.github.io ipc: http://ipc.localhost https://*.supabase.co wss://*.supabase.co; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://marcusdhaynes.github.io; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; connect-src 'self' https://api.github.com https://marcusdhaynes.github.io ipc: http://ipc.localhost https://*.supabase.co wss://*.supabase.co; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Minternet</title>
   <link rel="icon" type="image/png" href="./minternet-brand.png">
   <link rel="stylesheet" href="./styles.css">
@@ -47,6 +47,7 @@
   <script src="./live-sync-core.js" defer></script>
   <script src="./live-sync-transport.js" defer></script>
   <script src="./google-sync-ui.js" defer></script>
+  <script src="./somniel-login.js" defer></script>
   <script src="./settings-sections.js" defer></script>
   <script src="./updates.js" defer></script>
 </head>
@@ -173,6 +174,11 @@
     <div class="bookmark-backdrop" id="bookmarkBackdrop"></div>
     <aside id="bookmarkSettings" class="bookmark-panel bookmark-settings" hidden aria-label="Settings">
       <div class="bookmark-panel-head"><strong>Settings</strong><button class="bookmark-close" id="bookmarkSettingsClose" aria-label="Close Settings">×</button></div>
+      <section class="google-settings somniel-settings" aria-label="Somniel Login" id="somnielSettings">
+        <div class="google-settings-title"><strong>Somniel Login</strong><span id="somnielLoginState">Not signed in</span></div>
+        <div id="somnielLoginMount"></div>
+        <small id="somnielLoginStatus" role="status" aria-live="polite"></small>
+      </section>
       <section class="google-settings" aria-label="Google Account and Sync" id="googleSettings">
         <div class="google-settings-title"><strong>Google Account</strong><span id="googleSyncState">Not connected</span></div>
         <button type="button" id="googleAccountLogin" class="google-primary-button">G · Connect Google Account</button>

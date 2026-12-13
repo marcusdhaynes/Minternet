@@ -338,6 +338,7 @@
   });
   void refreshExtensionSettings();
   const accounts=section('Accounts & Sync');
+  move(accounts,'somnielSettings');
   move(accounts,'googleSettings');
   // The updater mounts once into this existing node. Keep it within the
   // same collapsed accordion styling as every other Settings category.
