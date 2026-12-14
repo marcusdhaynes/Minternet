@@ -576,6 +576,8 @@ public class MainActivity extends Activity {
             case "site-context-copy":
                 ((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(android.content.ClipData.newPlainText("Minternet",string));return ok;
             case "mobile-android-updates":if(!isolatedPrivate)openAndroidUpdates();return ok;
+            case "app-version":try{android.content.pm.PackageInfo info=getPackageManager().getPackageInfo(getPackageName(),0);return ok.put("version",info.versionName).put("versionCode",info.getLongVersionCode());}catch(Exception e){return ok;}
+            case "mobile-android-update-now":if(!isolatedPrivate)AndroidUpdateJob.schedule(this,true);return ok.put("started",!isolatedPrivate);
             case "mobile-google":if(!isolatedPrivate)configureGoogle();return ok;
             case "mobile-sync-stop":if(sync!=null)sync.stop();return ok;
             case "undo":if(sync!=null&&sync.isActive()){sync.undo();return ok;}return new JSONObject().put("undone",false);

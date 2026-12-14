@@ -34,6 +34,8 @@
   }
   let pollSeconds=storedPollSeconds();
   let installed='0.1.0'; // Only the web/demo fallback; native version comes from Rust.
+  let installedCode=0;
+  const isAndroidNative=()=>Boolean(window.MinternetAndroid&&window.minternet?.command);
   let lastStatus=null;
   let checking=null,manualCheck=null,installState=null,installBusy=false,lastDirectRunAt=0;
   let detailsOpen=false;
@@ -53,6 +55,11 @@
   function isDismissed(version){try{return localStorage.getItem(dismissKey(version))!==null;}catch{return false;}}
   function dismissVersion(version){try{localStorage.setItem(dismissKey(version),'1');}catch{}}
   async function getInstalledVersion(){
+    if(isAndroidNative()){
+      const result=await window.minternet.command('app-version');
+      if(result?.version&&versionParts(result.version))installed=clean(result.version);
+      if(Number.isSafeInteger(result?.versionCode))installedCode=result.versionCode;
+    }
     if(window.__TAURI__&&window.minternet?.command){
       const result=await window.minternet.command('app-version');
       if(result?.version&&versionParts(result.version))installed=clean(result.version);
@@ -214,6 +221,7 @@
     return convertRelease(release);
   }
   const preferredRelease=info=>{
+    if(info?.android)return info.versionCode>installedCode?info:null;
     const best=readyFromPipeline&&(!info||isNewer(readyFromPipeline.version,info.version))?readyFromPipeline:info;
     return best&&isNewer(best.version,installed)?best:null;
   };
@@ -283,6 +291,19 @@
     checking=(async()=>{
       try{
         await getInstalledVersion();
+        if(isAndroidNative()){
+          // Android silent updates use the signed android-latest manifest,
+          // exactly like Iris: package + increasing versionCode + digest are
+          // verified natively before PackageInstaller commits.
+          const res=await fetch('https://github.com/'+REPO+'/releases/download/android-latest/minternet-android-update.json',{cache:'no-store'});
+          if(!res.ok)throw Error('Android update manifest unavailable');
+          const m=await res.json();
+          if(m?.packageName!=='app.minternet.browser'||!Number.isSafeInteger(m.versionCode))throw Error('Invalid Android update manifest');
+          const base=installed.match(/^\d+\.\d+\.\d+/)?.[0]||installed;
+          lastStatus={kind:'verified',releaseVersion:base,sourceSha:null,
+            message:m.versionCode>installedCode?'New verified Minternet update available: v'+base+' (build '+m.versionCode+').':'Up to date — you have the latest verified Minternet Android build ('+installedCode+').'};
+          return m.versionCode>installedCode?{version:base,tag:m.tag,android:true,versionCode:m.versionCode,notes:'Signed Android update. It installs silently when browser windows are closed, if Android permits.',url:RELEASES+'/tag/android-latest',downloadUrl:'https://github.com/'+REPO+'/releases/download/android-latest/Minternet-Android.apk'}:null;
+        }
         const found=await findPublishedRelease();
         if(found.unpublished){
           lastStatus={kind:'unpublished',message:'No verified Windows release is published yet.'};
@@ -325,6 +346,13 @@
     if(el)renderSection(el,displayedRelease,lastStatus?.message||pipeline.detail,Boolean(manualCheck));
   }
   async function applyUpdate(info){
+    if(isAndroidNative()){
+      // Single click: schedule the native silent updater (Iris pattern).
+      // It downloads, verifies signer/digest, and commits when idle.
+      const result=await window.minternet.command('mobile-android-update-now');
+      window.minternetToast?.(result?.started?'Update will install silently when Minternet windows are closed.':'Open Android Updates in Settings to allow installs.');
+      return;
+    }
     if(!window.__TAURI__){window.location.reload();return;}
     if(installBusy||!info||!isNewer(info.version,installed))return;
     if(!window.minternet?.command){window.minternetToast?.('Native update service unavailable.');return;}
@@ -408,7 +436,7 @@
     const link=document.createElement('a');link.href=RELEASES;link.target='_blank';link.rel='noopener';link.textContent='GitHub Releases';
     details.append(link);
     if(info?.downloadUrl){
-      const download=document.createElement('a');download.href=info.downloadUrl;download.target='_blank';download.rel='noopener';download.textContent='Download verified EXE';
+      const download=document.createElement('a');download.href=info.downloadUrl;download.target='_blank';download.rel='noopener';download.textContent=info.android?'Download verified APK':'Download verified EXE';
       download.style.marginLeft='8px';details.append(download);
     }
     el.append(details);
@@ -576,7 +604,7 @@
         if(stale&&!newer)await fallbackLiveStatus();
         if(el)renderSection(el,displayedRelease,
           lastStatus?.message||'Checking update status…');
-        if(displayedRelease&&isNewer(displayedRelease.version,installed)&&!isDismissed(displayedRelease.version))mountRibbon(displayedRelease);
+        if(displayedRelease&&!isDismissed(displayedRelease.version))mountRibbon(displayedRelease);
         return release;
       }catch(error){
         // A failed feed must never mean "up to date". Keep any previously
@@ -632,7 +660,7 @@
     scheduleNextPoll();
   }
   function mountRibbon(info){
-    if(!info||info.cached||!isNewer(info.version,installed))return;
+    if(!info||info.cached||!(info.android?info.versionCode>installedCode:isNewer(info.version,installed)))return;
     const existing=$('museUpdateRibbon');
     if(existing?.dataset.version===info.version)return;
     existing?.remove();
