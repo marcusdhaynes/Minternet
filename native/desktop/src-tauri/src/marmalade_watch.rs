@@ -9,7 +9,7 @@ struct Link{source:u32,url:String}
 #[derive(Default)]
 pub struct WatchState(Mutex<HashMap<u32,Link>>);
 fn room(u:&tauri::Url)->bool{u.scheme()=="https"&&matches!(u.host_str(),Some("marmaladeum.com"|"www.marmaladeum.com"))&&matches!(u.path(),"/"|"/index.html")&&u.username().is_empty()&&u.password().is_none()}
-fn public(u:&tauri::Url)->bool{u.scheme()=="https"&&u.host_str().is_some()&&!room(u)&&u.username().is_empty()&&u.password().is_none()&&u.as_str().len()<=4096&&!u.query_pairs().any(|(k,_)|{let k=k.to_lowercase();["token","signature","credential","password","auth","key"].iter().any(|x|k.contains(x))})}
+fn public(u:&tauri::Url)->bool{u.scheme()=="https"&&u.host_str().is_some()&&!room(u)&&u.username().is_empty()&&u.password().is_none()&&u.as_str().len()<=4096&&!u.query_pairs().any(|(k,_)|{let k=k.to_lowercase();["token","signature","credential","password","auth","key"].iter().any(|x|k.contains(*x))})}
 pub fn start(app:&AppHandle)->Result<Value,String>{
     if !cfg!(windows){return Err("Native video association currently requires Windows WebView2".into());}
     let installed=extensions::list(app)?;
@@ -41,16 +41,16 @@ fn answer(app:&AppHandle,target:u32,payload:Value){
 }
 pub fn message(app:&AppHandle,target:u32,from:&str,m:Value){
     let Ok(sender)=tauri::Url::parse(from)else{return};if !room(&sender){return;}
-    let ordinary=app.state::<Mutex<Browser>>().lock().ok().is_some_and(|b|b.tabs.iter().any(|t|t.id==target&&!t.private&&!t.tor&&t.secret_id.is_none()));
+    let ordinary=app.state::<Mutex<Browser>>().lock().ok().is_some_and(|b|b.tabs.iter().any(|t|t.id==target&&!t.private&&!t.tor&&t.secret_id.is_none()&&tauri::Url::parse(&t.url).ok().is_some_and(|u|room(&u))));
     if !ordinary{return;}
     let op=m["action"].as_str().unwrap_or("");
     let link=app.state::<WatchState>().0.lock().ok().and_then(|s|s.get(&target).cloned());
     let Some(link)=link else{return};
     if op=="discover"{let app=app.clone();std::thread::spawn(move||answer(&app,target,json!({"source":"minternet-marmalade","type":"selected","url":link.url})));return;}
     let Some(id)=m["id"].as_str().filter(|s|s.len()<=64).map(str::to_owned)else{return};
-    if op=="detach"{if let Ok(mut s)=app.state::<WatchState>().0.lock(){s.remove(&target);}return;}
+    if op=="detach"{if m["expectedUrl"].as_str()==Some(link.url.as_str()){if let Ok(mut s)=app.state::<WatchState>().0.lock(){s.remove(&target);}}return;}
     if !matches!(op,"read"|"play"|"pause"|"seek"|"rate"){return;}
-    if m["expectedUrl"].as_str()!=Some(&link.url){return;}
+    if m["expectedUrl"].as_str()!=Some(link.url.as_str()){return;}
     let time=m["time"].as_f64().unwrap_or(0.0);let rate=m["rate"].as_f64().unwrap_or(1.0);
     if !(0.0..=1e8).contains(&time)||!(0.25..=4.0).contains(&rate){return;}
     let request=json!({"action":op,"url":link.url,"time":time,"rate":rate});
