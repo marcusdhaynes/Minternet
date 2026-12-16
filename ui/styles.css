@@ -2872,3 +2872,6 @@ html.minternet-startup-armed .startup-curtain{
 .media-devices-button[data-capture="live"]{color:#77dfbc;}
 .media-devices-button[data-capture="saved"]{color:#c5b1e2;}
 .find-bar output{min-width:52px;font-variant-numeric:tabular-nums;white-space:nowrap;}
+
+/* Installed Marmaladeum launcher: immediately before Downloads. */
+.marmalade-extension-buttons{display:inline-flex;flex:none}.marmalade-extension-buttons[hidden],.marmalade-extension-popup[hidden]{display:none!important}.marmalade-extension-button img{width:19px;height:19px;object-fit:contain;border-radius:4px;pointer-events:none}.marmalade-extension-popup{position:fixed;z-index:10050;width:184px;padding:6px;display:grid;gap:4px;border:1px solid #66514a;border-radius:9px;background:#201a20;color:#f1e4db;box-shadow:0 6px 25px #0008}.marmalade-extension-popup button{font:inherit;text-align:left;color:inherit;background:#302729;border:1px solid #ffffff20;border-radius:6px;padding:8px;cursor:pointer}.marmalade-extension-popup button:hover:not(:disabled){border-color:#e8b17f}.marmalade-extension-popup button:disabled{opacity:.4;cursor:default}

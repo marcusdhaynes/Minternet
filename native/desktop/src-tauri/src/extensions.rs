@@ -39,8 +39,11 @@ fn metadata(dir:&Path,source:&str,enabled:bool,id:String)->Option<Value>{
     // Retired: media library retention is provided only by standalone
     // browser extensions, never by native Minternet capabilities.
     let native_media=false;
+    // Legacy imports and the dedicated .mext both get a trusted chrome launcher.
+    // No package-provided script, path, URL or native executable runs here.
+    let marmalade_toolbar=matches!(name.as_str(),"Marmaladeum"|"Marmalade Library"|"Marmaladeum Extension"|"Marmaladeum Sync Party");
     Some(json!({"id":id,"source":source,"name":name,"version":version,
-        "nativeMediaServer":native_media,
+        "nativeMediaServer":native_media,"marmaladeToolbar":marmalade_toolbar,
         "nativeCompanion":source=="minternet"&&manifest.pointer("/minternet/nativeCompanion").is_some(),
         "settingsGroup":manifest.pointer("/minternet/settingsGroup").and_then(Value::as_str)
             .unwrap_or("").chars().take(60).collect::<String>(),

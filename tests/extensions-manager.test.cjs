@@ -68,3 +68,5 @@ test('live import awaits WebView2 completion and isolates private, Tor and secre
   assert.match(manager,/result\.activationError/);
   assert.match(manager,/result\.activateOnNavigation/);
 });
+
+test('installed Marmaladeum has a dedicated toolbar action immediately left of Downloads',()=>{const toolbar=read('ui/marmalade-toolbar.js');assert.match(backend,/marmaladeToolbar/);assert.match(backend,/"Marmaladeum"\|"Marmalade Library"/);assert.match(html,/id="marmaladeExtensionButtons"[\s\S]*?<button id="downloadsButton"/);assert.match(html,/src="\.\/marmalade-toolbar\.js"/);assert.match(manager,/minternetMarmaladeToolbar\?\.sync\(extensions\)/);assert.match(toolbar,/e\?\.enabled&&e\.marmaladeToolbar===true/);assert.match(toolbar,/!t\.private&&!t\.tor&&!t\.secretTab/);assert.match(toolbar,/e\.isTrusted&&enabled/);assert.match(toolbar,/https:\/\/marmaladeum\.com\//);assert.match(toolbar,/encodeURIComponent\(url\)/);assert.match(read('ui/marmalade-toolbar.svg'),/<svg/);});

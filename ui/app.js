@@ -351,6 +351,7 @@ function render(data) {
     focusCancelled=true;
   }
   snapshot = data;
+  window.minternetMarmaladeToolbar?.setTabs(data);
   const ids=new Set(data.tabs.map(t=>t.id));
   for(const id of nativeTabIcons.keys())if(!ids.has(id))nativeTabIcons.delete(id);
   const tabs = byId('tabs');
