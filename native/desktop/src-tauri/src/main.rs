@@ -10,6 +10,7 @@ mod media_devices;
 mod extension_companion;
 mod site_fullscreen;
 mod site_video_resume;
+mod marmalade_watch;
 #[cfg(windows)]
 mod mnemosyne_import;
 #[cfg(windows)]
@@ -6429,6 +6430,10 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     if name.starts_with("media-library-"){
         return Err("Marmaladeum media libraries are managed by the standalone browser extension.".into());
     }
+    if name=="marmalade-watch"{
+        if webview.label()!="chrome"{return Err("Watch Together requires trusted browser chrome".into());}
+        return marmalade_watch::start(&app);
+    }
     if name=="extension-companion-action"{
         if webview.label()!="chrome"{return Err("Native extension commands belong to trusted local browser chrome".into());}
         let source=value.get("source").and_then(Value::as_str).ok_or("Extension source missing")?.to_owned();
@@ -9534,6 +9539,7 @@ fn main() {
         .manage(DownloadsState::default())
         .manage(media_devices::MediaDeviceState::default())
         .manage(extension_companion::Companions::default())
+        .manage(marmalade_watch::WatchState::default())
         .manage(Mutex::new(browsing_history::History::default()))
         .manage(ZoomState(Mutex::new(1.0)))
         .manage(VolumeState::default())

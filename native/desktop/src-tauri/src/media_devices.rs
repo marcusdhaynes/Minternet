@@ -511,6 +511,13 @@ pub fn attach(app:&AppHandle,id:u32,view:&tauri::Webview,private:bool){
                 let payload=from_wide(data);
                 if payload.len()>22000{return Ok(());}
                 let Ok(message)=serde_json::from_str::<Value>(&payload)else{return Ok(())};
+                if message.get("minternetMarmalade").and_then(Value::as_i64)==Some(1){
+                    let mut sender=PWSTR::null();
+                    if unsafe{args.Source(&mut sender)}.is_ok(){
+                        crate::marmalade_watch::message(&telemetry_app,id,&from_wide(sender),message);
+                    }
+                    return Ok(());
+                }
                 if message.get("minternetMedia").and_then(Value::as_i64)!=Some(1){
                     return Ok(());
                 }

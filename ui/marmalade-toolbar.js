@@ -12,7 +12,7 @@ async function navigate(url){close();try{const r=await api.command('new-url',url
 function regular(t){return t&&!t.private&&!t.tor&&!t.secretTab&&!t.secretPending;}
 function publicSource(t){if(!regular(t))return '';try{const u=new URL(t.url);if(u.protocol!=='https:'||u.username||u.password||u.href.length>4096||['marmaladeum.com','www.marmaladeum.com'].includes(u.hostname)||[...u.searchParams.keys()].some(k=>/token|signature|credential|password|auth|key/i.test(k)))return '';return u.href;}catch{return '';}}
 item('Open Marmaladeum',()=>navigate(home));item('Media Library',()=>navigate(home+'#marmalade-library'));
-const watch=item('Watch Together',()=>{const url=publicSource(state.tabs.find(t=>t.id===state.activeId));if(url)return navigate(home+'#internet-video='+encodeURIComponent(url));});
+const watch=item('Watch Together',async()=>{if(!publicSource(state.tabs.find(t=>t.id===state.activeId)))return;close();const r=await api.command('marmalade-watch');if(r?.message)window.minternetToast?.(r.message);});
 function paint(){watch.disabled=!publicSource(state.tabs.find(t=>t.id===state.activeId));}
 button.addEventListener('click',e=>{if(!e.isTrusted||!enabled)return;if(!panel.hidden){close();return;}panel.hidden=false;button.setAttribute('aria-expanded','true');paint();if(window.__TAURI__)void api.command('chrome-overlay',true).catch(()=>{});position();});
 function sync(entries){enabled=entries.some(e=>e?.enabled&&e.marmaladeToolbar===true);slot.hidden=!enabled;if(!enabled)close();}
