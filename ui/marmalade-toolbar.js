@@ -1,7 +1,7 @@
 'use strict';
 // Only trusted chrome receives the installed-extension list and tab state.
 // No arbitrary extension JS or URL is evaluated by this toolbar.
-(()=>{const api=window.minternet,slot=document.getElementById('marmaladeExtensionButtons');if(!api||!slot)return;
+function mountMarmaladeToolbar(){const api=window.minternet,slot=document.getElementById('marmaladeExtensionButtons');if(!api||!slot||window.minternetMarmaladeToolbar)return;
 const home='https://marmaladeum.com/',button=document.createElement('button');button.type='button';button.className='icon-btn marmalade-extension-button';button.title='Marmaladeum';button.setAttribute('aria-label','Marmaladeum');button.setAttribute('aria-haspopup','dialog');button.setAttribute('aria-expanded','false');const icon=document.createElement('img');icon.src='./marmalade-toolbar.svg';icon.alt='';button.append(icon);slot.append(button);
 const panel=document.createElement('section');panel.className='marmalade-extension-popup';panel.hidden=true;panel.setAttribute('role','dialog');panel.setAttribute('aria-label','Marmaladeum');document.body.append(panel);
 let state={tabs:[]},enabled=false;
@@ -20,4 +20,6 @@ function setTabs(data){state=data||{tabs:[]};paint();}
 window.minternetMarmaladeToolbar={sync,setTabs};
 document.addEventListener('pointerdown',e=>{if(!panel.hidden&&!panel.contains(e.target)&&!button.contains(e.target))close();},true);document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!panel.hidden){close();button.focus();}},true);window.addEventListener('resize',position);window.addEventListener('blur',close);
 api.command('extensions-list').then(r=>sync(Array.isArray(r?.extensions)?r.extensions:[])).catch(()=>{});
-})();
+}
+// Also tolerate non-deferred loading, including old cached shell HTML.
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',mountMarmaladeToolbar,{once:true});else mountMarmaladeToolbar();
