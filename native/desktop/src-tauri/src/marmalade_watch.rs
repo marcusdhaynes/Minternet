@@ -5,7 +5,7 @@ use std::{collections::HashMap,sync::Mutex};
 use serde_json::{json,Value};
 use tauri::{AppHandle,Manager};
 #[derive(Clone)]
-struct Link{source:u32,url:String}
+struct Link{source:u32,url:String,session:String,acknowledged:bool}
 #[derive(Default)]
 pub struct WatchState(Mutex<HashMap<u32,Link>>);
 fn room(u:&tauri::Url)->bool{u.scheme()=="https"&&matches!(u.host_str(),Some("marmaladeum.com"|"www.marmaladeum.com"))&&matches!(u.path(),"/"|"/index.html")&&u.username().is_empty()&&u.password().is_none()}
@@ -26,9 +26,19 @@ pub fn start(app:&AppHandle)->Result<Value,String>{
         let target=if let Some(id)=existing{b.active_id=id;id}else{b.add(false)?};
         (source,url,target,existing.is_some())
     };
-    app.state::<WatchState>().0.lock().map_err(|e|e.to_string())?.insert(target,Link{source,url:url.clone()});
-    if existing{display_active(app);if let Some(view)=app.get_webview(&format!("tab-{target}")){let payload=json!({"source":"minternet-marmalade","type":"selected","url":url}).to_string();let _=view.eval(&format!("window.postMessage({payload},location.origin)"));}}
+    let session=format!("{:032x}",rand::random::<u128>());
+    let link=Link{source,url:url.clone(),session:session.clone(),acknowledged:false};
+    let previous=app.state::<WatchState>().0.lock().map_err(|e|e.to_string())?.insert(target,link);
+    if let Some(old)=previous{let _=dispatch_mirror(app,&old,"mirror-stop",None);}
+    if existing{display_active(app);if let Some(view)=app.get_webview(&format!("tab-{target}")){let payload=json!({"source":"minternet-marmalade","type":"selected","url":url,"session":session}).to_string();let _=view.eval(&format!("window.postMessage({payload},location.origin)"));}}
     else{let target_url=tauri::Url::parse("https://marmaladeum.com/").map_err(|e|e.to_string())?;navigate_tab(app,target,Some(target_url),true)?;}
+    // Do not silently report success against a site that has not installed
+    // the matching room runtime. This is a UI timeout, not a release gate.
+    let handle=app.clone();std::thread::spawn(move||{
+        std::thread::sleep(std::time::Duration::from_secs(12));
+        let missing=handle.state::<WatchState>().0.lock().ok().is_some_and(|s|s.get(&target).is_some_and(|l|l.session==session&&!l.acknowledged));
+        if missing{if let Some(chrome)=handle.get_webview("chrome"){let _=chrome.eval("window.minternetToast?.('Marmaladeum has not accepted the video. Reload the room and verify the matching website update.');");}}
+    });
     Ok(json!({"ok":true}))
 }
 fn answer(app:&AppHandle,target:u32,payload:Value){
@@ -39,16 +49,60 @@ fn answer(app:&AppHandle,target:u32,payload:Value){
         }
     }
 }
+// Bound signaling to host candidates and audio/video only, not data channels
+// or external STUN/TURN. Both tabs are explicitly associated by trusted chrome.
+fn local_sdp(s:&str)->bool{
+    s.len()<=16000 && s.lines().any(|l|l=="v=0") &&
+    s.lines().any(|l|l.starts_with("m=video ")) &&
+    !s.lines().any(|l|l.starts_with("m=application ")) &&
+    s.lines().any(|l|l.starts_with("a=candidate:")) &&
+    s.lines().filter(|l|l.starts_with("a=candidate:")).all(|l|l.contains(" typ host"))
+}
+fn dispatch_mirror(app:&AppHandle,link:&Link,action:&str,sdp:Option<&str>)->Result<(),String>{
+    let allowed=app.state::<Mutex<Browser>>().lock().ok().is_some_and(|b|b.tabs.iter().any(|t|t.id==link.source&&!t.private&&!t.tor&&t.secret_id.is_none()&&t.url==link.url));
+    if !allowed{return Err("Original video tab changed or closed.".into());}
+    let view=app.get_webview(&format!("tab-{}",link.source)).ok_or("Original video tab is unavailable")?;
+    if view.url().map_err(|e|e.to_string())?.as_str()!=link.url{return Err("Original page changed.".into());}
+    let request=json!({"action":action,"session":link.session,"url":link.url,"sdp":sdp});
+    let code=format!("if(!window.MarmaladeLocalMirror){{{}}}\nvoid window.MarmaladeLocalMirror.sender({},m=>window.chrome.webview.postMessage({{minternetMarmalade:1,action:'mirror-result',...m}}));",include_str!("marmalade_local_mirror.js"),request);
+    view.eval(&code).map_err(|e|e.to_string())
+}
 pub fn message(app:&AppHandle,target:u32,from:&str,m:Value){
-    let Ok(sender)=tauri::Url::parse(from)else{return};if !room(&sender){return;}
+    let Ok(sender)=tauri::Url::parse(from)else{return};
+    if m["action"]=="mirror-result"{
+        let Some(session)=m["session"].as_str()else{return};
+        let association=app.state::<WatchState>().0.lock().ok().and_then(|s|s.iter().find(|(_,l)|l.source==target&&l.session==session&&l.acknowledged&&l.url==sender.as_str()).map(|(id,l)|(*id,l.clone())));
+        let Some((room_id,link))=association else{return};
+        let allowed=app.state::<Mutex<Browser>>().lock().ok().is_some_and(|b|b.tabs.iter().any(|t|t.id==target&&!t.private&&!t.tor&&t.secret_id.is_none()&&t.url==link.url));
+        if !allowed{return;}
+        let payload=match m["type"].as_str(){
+            Some("mirror-answer")=>{let Some(sdp)=m["sdp"].as_str().filter(|s|local_sdp(s))else{return};json!({"source":"minternet-marmalade","type":"mirror-answer","session":session,"sdp":sdp,"sourceMuted":m["sourceMuted"].as_bool().unwrap_or(false)})},
+            Some("mirror-error")=>json!({"source":"minternet-marmalade","type":"mirror-error","session":session,"error":m["error"].as_str().unwrap_or("Local mirror failed.").chars().take(200).collect::<String>()}),
+            _=>return
+        };
+        let handle=app.clone();std::thread::spawn(move||answer(&handle,room_id,payload));return;
+    }
+    if !room(&sender){return;}
     let ordinary=app.state::<Mutex<Browser>>().lock().ok().is_some_and(|b|b.tabs.iter().any(|t|t.id==target&&!t.private&&!t.tor&&t.secret_id.is_none()&&tauri::Url::parse(&t.url).ok().is_some_and(|u|room(&u))));
     if !ordinary{return;}
     let op=m["action"].as_str().unwrap_or("");
     let link=app.state::<WatchState>().0.lock().ok().and_then(|s|s.get(&target).cloned());
     let Some(link)=link else{return};
-    if op=="discover"{let app=app.clone();std::thread::spawn(move||answer(&app,target,json!({"source":"minternet-marmalade","type":"selected","url":link.url})));return;}
+    if op=="discover"{let app=app.clone();std::thread::spawn(move||answer(&app,target,json!({"source":"minternet-marmalade","type":"selected","url":link.url,"session":link.session})));return;}
+    if m["expectedUrl"].as_str()!=Some(link.url.as_str()){return;}
+    if op=="ack-selection"&&m["session"].as_str()==Some(link.session.as_str()){
+        if let Ok(mut s)=app.state::<WatchState>().0.lock(){if let Some(l)=s.get_mut(&target){if l.session==link.session{l.acknowledged=true;}}}return;
+    }
+    if matches!(op,"mirror-offer"|"mirror-stop"|"mirror-audio"){
+        if !link.acknowledged||m["session"].as_str()!=Some(link.session.as_str()){return;}
+        let sdp=if op=="mirror-offer"{let Some(s)=m["sdp"].as_str().filter(|s|local_sdp(s))else{return};Some(s.to_owned())}else{None};
+        let op=op.to_owned();let handle=app.clone();std::thread::spawn(move||{
+            let linked=handle.state::<WatchState>().0.lock().ok().is_some_and(|s|s.get(&target).is_some_and(|l|l.session==link.session));
+            if linked{if let Err(e)=dispatch_mirror(&handle,&link,&op,sdp.as_deref()){answer(&handle,target,json!({"source":"minternet-marmalade","type":"mirror-error","session":link.session,"error":e}));}}
+        });return;
+    }
     let Some(id)=m["id"].as_str().filter(|s|s.len()<=64).map(str::to_owned)else{return};
-    if op=="detach"{if m["expectedUrl"].as_str()==Some(link.url.as_str()){if let Ok(mut s)=app.state::<WatchState>().0.lock(){s.remove(&target);}}return;}
+    if op=="detach"{if let Ok(mut s)=app.state::<WatchState>().0.lock(){if s.get(&target).is_some_and(|l|l.session==link.session){s.remove(&target);}}let handle=app.clone();std::thread::spawn(move||{let _=dispatch_mirror(&handle,&link,"mirror-stop",None);});return;}
     if !matches!(op,"read"|"play"|"pause"|"seek"|"rate"){return;}
     if m["expectedUrl"].as_str()!=Some(link.url.as_str()){return;}
     let time=m["time"].as_f64().unwrap_or(0.0);let rate=m["rate"].as_f64().unwrap_or(1.0);
@@ -71,7 +125,13 @@ pub fn message(app:&AppHandle,target:u32,from:&str,m:Value){
             if !v["time"].is_number()||!v["playing"].is_boolean(){return Err("No accessible HTML video in the selected tab".into());}
             Ok(v)
         })();
-        let still_linked=app.state::<WatchState>().0.lock().ok().is_some_and(|s|s.get(&target).is_some_and(|v|v.source==link.source&&v.url==link.url));
+        let still_linked=app.state::<WatchState>().0.lock().ok().is_some_and(|s|s.get(&target).is_some_and(|v|v.source==link.source&&v.url==link.url&&v.session==link.session));
         if still_linked{let payload=match response{Ok(v)=>json!({"source":"minternet-marmalade","id":id,"ok":true,"result":v}),Err(e)=>json!({"source":"minternet-marmalade","id":id,"ok":false,"error":e})};answer(&app,target,payload);}
     });
+}
+
+#[cfg(test)]
+mod mirror_tests{
+ use super::local_sdp;
+ #[test] fn accepts_host_only_media_signaling(){let good="v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=candidate:1 1 udp 1 127.0.0.1 12345 typ host\r\n";assert!(local_sdp(good));assert!(!local_sdp(&good.replace("typ host","typ relay")));assert!(!local_sdp("v=0\nm=video 9 UDP/TLS/RTP/SAVPF 96"));assert!(!local_sdp(&format!("{good}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")));}
 }
