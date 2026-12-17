@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve,sep,extname} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {chromium} from 'playwright';
+import {verifyWatchTogether} from './webview2-marmalade-watch.mjs';
 const root=resolve(process.env.MARMALADE_ROOT||'');
 const cdp=process.env.MINTERNET_CODEC_CDP;
 if(!process.env.MARMALADE_ROOT||!cdp)throw Error('Missing pinned Marmalade checkout or native test endpoint');
@@ -77,6 +78,7 @@ try{
    console.log('PASS actual Minternet WebView2 HEVC',kind,{forceWebm,energy,...ready});
    await page.evaluate(()=>{MarmaladeMkvAudio.cleanup();document.querySelector('video').removeAttribute('src');});
  }
+ await verifyWatchTogether(browser,page,tmp);
 }finally{
  await browser?.close().catch(()=>{});
  if(server)await new Promise(r=>{server.close(r);server.closeAllConnections();});

@@ -30,14 +30,19 @@ pub fn start(app:&AppHandle)->Result<Value,String>{
     let link=Link{source,url:url.clone(),session:session.clone(),acknowledged:false};
     let previous=app.state::<WatchState>().0.lock().map_err(|e|e.to_string())?.insert(target,link);
     if let Some(old)=previous{let _=dispatch_mirror(app,&old,"mirror-stop",None);}
-    if existing{display_active(app);if let Some(view)=app.get_webview(&format!("tab-{target}")){let payload=json!({"source":"minternet-marmalade","type":"selected","url":url,"session":session}).to_string();let _=view.eval(&format!("window.postMessage({payload},location.origin)"));}}
+    if existing{display_active(app);answer(app,target,json!({"source":"minternet-marmalade","type":"selected","url":url,"session":session,"protocol":2}));}
     else{let target_url=tauri::Url::parse("https://marmaladeum.com/").map_err(|e|e.to_string())?;navigate_tab(app,target,Some(target_url),true)?;}
     // Do not silently report success against a site that has not installed
     // the matching room runtime. This is a UI timeout, not a release gate.
     let handle=app.clone();std::thread::spawn(move||{
-        std::thread::sleep(std::time::Duration::from_secs(12));
+        for _ in 0..24 {
+            let pending=handle.state::<WatchState>().0.lock().ok().and_then(|s|s.get(&target).filter(|l|l.session==session&&!l.acknowledged).cloned());
+            let Some(link)=pending else{return};
+            answer(&handle,target,json!({"source":"minternet-marmalade","type":"selected","url":link.url,"session":session,"protocol":2}));
+            std::thread::sleep(std::time::Duration::from_millis(750));
+        }
         let missing=handle.state::<WatchState>().0.lock().ok().is_some_and(|s|s.get(&target).is_some_and(|l|l.session==session&&!l.acknowledged));
-        if missing{if let Some(chrome)=handle.get_webview("chrome"){let _=chrome.eval("window.minternetToast?.('Marmaladeum has not accepted the video. Reload the room and verify the matching website update.');");}}
+        if missing{if let Some(chrome)=handle.get_webview("chrome"){let _=chrome.eval("window.minternetToast?.('The Marmaladeum room did not confirm its native connection. Verify both builds and reopen Watch Together.');");}}
     });
     Ok(json!({"ok":true}))
 }
@@ -64,7 +69,7 @@ fn dispatch_mirror(app:&AppHandle,link:&Link,action:&str,sdp:Option<&str>)->Resu
     let view=app.get_webview(&format!("tab-{}",link.source)).ok_or("Original video tab is unavailable")?;
     if view.url().map_err(|e|e.to_string())?.as_str()!=link.url{return Err("Original page changed.".into());}
     let request=json!({"action":action,"session":link.session,"url":link.url,"sdp":sdp});
-    let code=format!("if(!window.MarmaladeLocalMirror){{{}}}\nvoid window.MarmaladeLocalMirror.sender({},m=>window.chrome.webview.postMessage({{minternetMarmalade:1,action:'mirror-result',...m}}));",include_str!("marmalade_local_mirror.js"),request);
+    let code=format!("if(!window.MarmaladeLocalMirror){{{}}}\nvoid window.MarmaladeLocalMirror.sender({},m=>window.chrome.webview.postMessage(JSON.stringify({{minternetMarmalade:1,action:'mirror-result',...m}})));",include_str!("marmalade_local_mirror.js"),request);
     view.eval(&code).map_err(|e|e.to_string())
 }
 pub fn message(app:&AppHandle,target:u32,from:&str,m:Value){
@@ -88,14 +93,17 @@ pub fn message(app:&AppHandle,target:u32,from:&str,m:Value){
     let op=m["action"].as_str().unwrap_or("");
     let link=app.state::<WatchState>().0.lock().ok().and_then(|s|s.get(&target).cloned());
     let Some(link)=link else{return};
-    if op=="discover"{let app=app.clone();std::thread::spawn(move||answer(&app,target,json!({"source":"minternet-marmalade","type":"selected","url":link.url,"session":link.session})));return;}
+    if op=="discover"{let app=app.clone();std::thread::spawn(move||answer(&app,target,json!({"source":"minternet-marmalade","type":"selected","url":link.url,"session":link.session,"protocol":2})));return;}
     if m["expectedUrl"].as_str()!=Some(link.url.as_str()){return;}
     if op=="ack-selection"&&m["session"].as_str()==Some(link.session.as_str()){
-        if let Ok(mut s)=app.state::<WatchState>().0.lock(){if let Some(l)=s.get_mut(&target){if l.session==link.session{l.acknowledged=true;}}}return;
+        let confirmed=app.state::<WatchState>().0.lock().ok().is_some_and(|mut s|{
+            if let Some(l)=s.get_mut(&target){if l.session==link.session{l.acknowledged=true;return true;}}false
+        });
+        if confirmed{let handle=app.clone();std::thread::spawn(move||answer(&handle,target,json!({"source":"minternet-marmalade","type":"selection-ready","url":link.url,"session":link.session,"protocol":2})));}return;
     }
     if matches!(op,"mirror-offer"|"mirror-stop"|"mirror-audio"){
         if !link.acknowledged||m["session"].as_str()!=Some(link.session.as_str()){return;}
-        let sdp=if op=="mirror-offer"{let Some(s)=m["sdp"].as_str().filter(|s|local_sdp(s))else{return};Some(s.to_owned())}else{None};
+        let sdp=if op=="mirror-offer"{let Some(s)=m["sdp"].as_str().filter(|s|local_sdp(s))else{let handle=app.clone();std::thread::spawn(move||answer(&handle,target,json!({"source":"minternet-marmalade","type":"mirror-error","session":link.session,"error":"Local connection has no supported host media candidates."})));return;};Some(s.to_owned())}else{None};
         let op=op.to_owned();let handle=app.clone();std::thread::spawn(move||{
             let linked=handle.state::<WatchState>().0.lock().ok().is_some_and(|s|s.get(&target).is_some_and(|l|l.session==link.session));
             if linked{if let Err(e)=dispatch_mirror(&handle,&link,&op,sdp.as_deref()){answer(&handle,target,json!({"source":"minternet-marmalade","type":"mirror-error","session":link.session,"error":e}));}}

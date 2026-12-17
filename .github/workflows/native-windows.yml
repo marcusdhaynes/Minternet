@@ -187,6 +187,12 @@ jobs:
           }
           ffmpeg -version
           $env:MARMALADE_ROOT = $repo
+          $watchRepo = Join-Path $env:RUNNER_TEMP 'marmalade-watch-source'
+          git init $watchRepo
+          git -C $watchRepo remote add origin https://github.com/marcusdhaynes/MarmaladePlayer.git
+          git -C $watchRepo fetch --depth=1 origin 9cf23482a9cc6a59abb8cba24261ada847d6491f
+          git -C $watchRepo checkout --detach FETCH_HEAD
+          $env:MARMALADE_WATCH_ROOT = $watchRepo
           $env:MINTERNET_CODEC_CDP = 'http://127.0.0.1:19226'
           # A preceding smoke kills its host; WebView2 may retain the shared
           # browser process and ignore new launch arguments. Use a fresh CI-only
