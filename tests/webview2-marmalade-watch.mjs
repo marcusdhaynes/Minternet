@@ -37,7 +37,12 @@ export async function verifyWatchTogether(browser,source,tmp){
   await room.evaluate(()=>{const state={role:'host',source:null,peer:null,volumePercent:100,soundMuted:false},el={fileName:{},play:{},back:{},forward:{},seek:{},current:{},duration:{},playIcon:{}};window.rooms=0;window.watchEvents=[];window.addEventListener('message',e=>{if(e.data?.source==='minternet-marmalade')window.watchEvents.push({type:e.data.type||'reply',ok:e.data.ok,error:e.data.error,protocol:e.data.protocol});});window.MarmaladeInternet.install({state,el,removeMedia(){window.MarmaladeInternet.reset();state.source=null;},selectRole(r){state.role=r;},createRoom(){window.rooms++;state.peer={open:true};},updateRoomPanel(){},updateRoomActions(){},updateBroadcastIndicator(){},showStage(){},refreshGuestWelcome(){},notify(){},syncState(){},send(){},connection(){},timeString:String,PLAY_PATH:'play',PAUSE_PATH:'pause'});});
   await cmd('activate',srcTab.id);
   await cmd('marmalade-watch');
-  try{await room.waitForFunction(()=>document.querySelector('#internetLocalMirror')?.videoWidth===640,null,{timeout:40000});}
+  try{
+   // Assert the real native COM round trip independently of decoded media.
+   // A page-side selection message alone is not an acknowledged attachment.
+   await room.waitForFunction(()=>window.watchEvents.some(e=>e.type==='selection-ready'&&e.protocol===2),null,{timeout:25000});
+   await room.waitForFunction(()=>document.querySelector('#internetLocalMirror')?.videoWidth===640,null,{timeout:40000});
+  }
   catch(e){console.error('Native Watch Together diagnostics',await room.evaluate(()=>({status:document.querySelector('#internetNotice').textContent,events:window.watchEvents})));throw e;}
   const report=await room.locator('#internetLocalMirror').evaluate(async v=>{const c=document.createElement('canvas');c.width=64;c.height=36;const cx=c.getContext('2d');const sample=()=>{cx.drawImage(v,0,0,64,36);return [...cx.getImageData(0,0,64,36).data];};const a=sample();await new Promise(r=>setTimeout(r,500));const b=sample();return {changed:a.filter((x,i)=>Math.abs(x-b[i])>12).length,audio:v.srcObject.getAudioTracks().length};});
   assert(report.changed>100,'Native video must decode moving frames');assert.equal(report.audio,1);

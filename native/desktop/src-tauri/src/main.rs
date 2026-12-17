@@ -4711,6 +4711,8 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     attach_browser_favicon(app,id,&created);
     media_devices::attach(app,id,&created,private);
     site_fullscreen::attach(app,id,&created);
+    #[cfg(windows)]
+    marmalade_watch::attach(app,id,&created);
     site_video_resume::attach(app,id,&created,private);
     site_context_menu::attach(app,id,&created);
     #[cfg(windows)]

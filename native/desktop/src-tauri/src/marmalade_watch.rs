@@ -10,6 +10,63 @@ struct Link{source:u32,url:String,session:String,acknowledged:bool}
 pub struct WatchState(Mutex<HashMap<u32,Link>>);
 fn room(u:&tauri::Url)->bool{u.scheme()=="https"&&matches!(u.host_str(),Some("marmaladeum.com"|"www.marmaladeum.com"))&&matches!(u.path(),"/"|"/index.html")&&u.username().is_empty()&&u.password().is_none()}
 fn public(u:&tauri::Url)->bool{u.scheme()=="https"&&u.host_str().is_some()&&!room(u)&&u.username().is_empty()&&u.password().is_none()&&u.as_str().len()<=4096&&!u.query_pairs().any(|(k,_)|{let k=k.to_lowercase();["token","signature","credential","password","auth","key"].iter().any(|x|k.contains(*x))})}
+// WebView2 serializes an object as JSON and a posted JSON string as a
+// JSON string literal. Accept exactly these two wire representations.
+fn decode_message(raw:&str)->Option<Value>{
+    if raw.len()>40000{return None;}
+    let value:Value=serde_json::from_str(raw).ok()?;
+    let value=match value{
+        Value::String(s)=>serde_json::from_str::<Value>(&s).ok()?,
+        other=>other,
+    };
+    if !value.is_object()||value["minternetMarmalade"].as_u64()!=Some(1){return None;}
+    Some(value)
+}
+
+// Register once per actual site WebView, not once per navigation. Without
+// this receiver, every page acknowledgement and media answer is discarded.
+#[cfg(windows)]
+pub fn attach(app:&AppHandle,id:u32,view:&tauri::Webview){
+    use windows::core::PWSTR;
+    use webview2_com::WebMessageReceivedEventHandler;
+    let owner=app.clone();
+    let registered=view.with_webview(move|native|{
+        let Ok(core)=(unsafe{native.controller().CoreWebView2()})else{
+            eprintln!("Watch Together: WebView2 controller unavailable");return;
+        };
+        let handler=WebMessageReceivedEventHandler::create(Box::new(move|_sender,args|{
+            let Some(args)=args else{return Ok(())};
+            let mut raw=PWSTR::null();
+            if unsafe{args.WebMessageAsJson(&mut raw)}.is_err(){return Ok(());}
+            let body=unsafe{raw.to_string().unwrap_or_default()};
+            if !raw.is_null(){unsafe{windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast()));}}
+            let Some(value)=decode_message(&body)else{return Ok(())};
+            let mut origin=PWSTR::null();
+            if unsafe{args.Source(&mut origin)}.is_err(){return Ok(());}
+            let from=unsafe{origin.to_string().unwrap_or_default()};
+            if !origin.is_null(){unsafe{windows::Win32::System::Com::CoTaskMemFree(Some(origin.0.cast()));}}
+            // Only the actual top-level document may use the native bridge.
+            // Do not call back into WebView2 or lock Browser synchronously
+            // from its COM event handler. The session and URL are validated
+            // again by message() before any playback action is dispatched.
+            let app=owner.clone();
+            std::thread::spawn(move||{
+                let top=app.get_webview(&format!("tab-{id}"))
+                    .and_then(|v|v.url().ok()).map(|u|u.to_string());
+                if top.as_deref()==Some(from.as_str()){
+                    message(&app,id,&from,value);
+                }
+            });
+            Ok(())
+        }));
+        let mut token=0i64;
+        if let Err(e)=unsafe{core.add_WebMessageReceived(&handler,&mut token)}{
+            eprintln!("Watch Together: native receiver registration failed: {e}");
+        }
+    });
+    if let Err(e)=registered{eprintln!("Watch Together: could not attach receiver: {e}");}
+}
+
 pub fn start(app:&AppHandle)->Result<Value,String>{
     if !cfg!(windows){return Err("Native video association currently requires Windows WebView2".into());}
     let installed=extensions::list(app)?;
@@ -140,6 +197,18 @@ pub fn message(app:&AppHandle,target:u32,from:&str,m:Value){
 
 #[cfg(test)]
 mod mirror_tests{
- use super::local_sdp;
+ use super::{local_sdp,decode_message};
+ use serde_json::json;
+ #[test] fn native_wire_accepts_object_and_encoded_string_only(){
+    let event=json!({"minternetMarmalade":1,"action":"ack-selection","session":"00112233445566778899aabbccddeeff","expectedUrl":"https://example.com/video"});
+    let raw=event.to_string();
+    assert_eq!(decode_message(&raw),Some(event.clone()));
+    assert_eq!(decode_message(&json!(raw).to_string()),Some(event));
+    assert!(decode_message("{}").is_none());
+    assert!(decode_message(r#"{"minternetMarmalade":2}"#).is_none());
+    assert!(decode_message(r#"{"minternetMarmalade":"1"}"#).is_none());
+    assert!(decode_message(&json!(json!(raw).to_string()).to_string()).is_none());
+    assert!(decode_message(&"x".repeat(40001)).is_none());
+ }
  #[test] fn accepts_host_only_media_signaling(){let good="v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=candidate:1 1 udp 1 127.0.0.1 12345 typ host\r\n";assert!(local_sdp(good));assert!(!local_sdp(&good.replace("typ host","typ relay")));assert!(!local_sdp("v=0\nm=video 9 UDP/TLS/RTP/SAVPF 96"));assert!(!local_sdp(&format!("{good}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")));}
 }
