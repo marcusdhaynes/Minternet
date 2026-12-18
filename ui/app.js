@@ -578,6 +578,9 @@ window.addEventListener('keydown', event => {
    dragging on pointerdown swallows Windows double-click events. */
 if(window.__TAURI__){
   const topRow=document.querySelector('.tab-row');
+  window.addEventListener('keydown',event=>{
+    if((event.ctrlKey||event.metaKey)&&!event.shiftKey&&!event.altKey&&event.key.toLowerCase()==='n'){event.preventDefault();void command('new-browser-window');}
+  });
   // Blank space inside .tabs counts as title-bar space; actual tabs/buttons do not.
   const interactive='button,.window-actions,.ungroup-drop-target,input,a,[role="tab"]';
   let pendingDrag=null;
@@ -651,3 +654,4 @@ if(window.__TAURI__){
       .catch(()=>{}).finally(()=>{unloadPending=false;});
   },30000);
 }
+

@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod window_transfer;
 mod password_vault;
 mod device_secrets;
 mod lock_preferences;
@@ -1031,6 +1032,7 @@ fn pinned_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("pinned-tabs.v1.json"))
 }
 fn save_pinned(app: &tauri::AppHandle) -> Result<(), String> {
+    if is_spawned_browser_window(){return Ok(());}
     let pages = {
         let state=app.state::<Mutex<Browser>>();
         let browser=state.lock().map_err(|e|e.to_string())?;
@@ -1172,6 +1174,7 @@ fn restored_split_layout(data:&Value,restored:&HashMap<usize,u32>)->(Vec<u32>,bo
     (ids,left,(ratio("horizontal"),ratio("vertical")))
 }
 fn save_session(app: &tauri::AppHandle) -> Result<(),String> {
+    if is_spawned_browser_window(){return Ok(());}
     // Capture live locations even for background tabs. ChatGPT and other SPAs
     // can change routes without a top-level WebView navigation callback.
     // Never query site DOM or save private / secret URLs.
@@ -2046,7 +2049,7 @@ fn split_content_top(app:&tauri::AppHandle)->f64{
 fn drop_split_at(app:&tauri::AppHandle,id:u32,x:f64,y:f64){
     let Some(window)=app.get_window("main") else{return};
     let Ok((width,height))=dimensions(&window) else{return};
-    if split_badge_drop_in_strip(x,y,width){return_split_pane(app,id);return;}
+    if split_badge_drop_in_strip(x,y,width){detach_split_to_strip(app,id,x);return;}
     let ids=visible_split(app);
     if ids.len()<2||!ids.contains(&id){return;}
     let top=split_content_top(app);
@@ -2065,6 +2068,21 @@ fn drop_split_at(app:&tauri::AppHandle,id:u32,x:f64,y:f64){
     }
     invalidate_layout(app);
     display_active(app);
+}
+fn detach_split_to_strip(app:&tauri::AppHandle,id:u32,x:f64){
+    return_split_pane(app,id);
+    if let Some(chrome)=app.get_webview("chrome"){
+        let _=chrome.eval(&format!("window.minternetGroups?.placeTransferred([{id}],{x});"));
+    }
+}
+fn split_badge_strip_preview(app:&tauri::AppHandle,x:Option<f64>){
+    let handle=app.clone();
+    let _=app.run_on_main_thread(move||{
+        if let Some(chrome)=handle.get_webview("chrome"){
+            let value=x.map(|n|n.to_string()).unwrap_or_else(||"null".into());
+            let _=chrome.eval(&format!("window.minternetGroups?.previewTransferred({value});"));
+        }
+    });
 }
 fn split_badge_drop_in_strip(x:f64,y:f64,width:f64)->bool{
     x.is_finite() && y.is_finite() && (25.0..width).contains(&x) &&
@@ -2085,7 +2103,9 @@ fn finish_split_badge_drop(app:&tauri::AppHandle,id:u32,x:f64,y:f64){
     let ratios=app.state::<SplitRatios>().0.lock().map(|r|*r).unwrap_or((0.5,0.5));
     let side=app.state::<SplitThreeLeft>().0.lock().map(|s|*s).unwrap_or(false);
     let (px,py,_,_)=split_rect_on_side(index,ids.len(),width,(height-top).max(1.0),top,ratios.0,ratios.1,side);
-    if split_badge_drop_in_strip(px+x,py+y,width){return_split_pane(app,id);}
+    split_badge_strip_preview(app,None);
+    if split_badge_drop_in_strip(px+x,py+y,width){detach_split_to_strip(app,id,px+x);}
+    else if px+x<0.0||py+y<0.0||px+x>width||py+y>height{window_transfer::drop_local(app,vec![id],px+x,py+y);}
     else{drop_split_at(app,id,px+x,py+y);}
 }
 #[cfg(windows)]
@@ -2138,17 +2158,22 @@ fn start_split_badge_drag(app:tauri::AppHandle,id:u32){
                     let detach=split_badge_drop_in_strip(local_x,local_y,width);
                     let _=app.run_on_main_thread(move||{
                         if visible_split(&handle)!=members{return;}
-                        if detach{return_split_pane(&handle,id);}
+                        if detach{detach_split_to_strip(&handle,id,local_x);}
+                        else if local_x<0.0||local_y<0.0||local_x>width||local_y>height{
+                            window_transfer::drop_local(&handle,vec![id],local_x,local_y);
+                        }
                         else{drop_split_at(&handle,id,local_x,local_y);}
                     });
                 }
                 break;
             }
+            split_badge_strip_preview(&app,if dragged&&split_badge_drop_in_strip(local_x,local_y,width){Some(local_x)}else{None});
             let target=if dragged{
                 split_pane_at(&members,local_x,local_y,width,(height-top).max(1.0),top,ratios,left).filter(|pane|*pane!=id)
             }else{None};
             if target!=preview{split_drag_preview(&app,preview,target);preview=target;}
         }
+        split_badge_strip_preview(&app,None);
         if preview.is_some(){split_drag_preview(&app,preview,None);}
     });
 }
@@ -2286,7 +2311,7 @@ fn update_split_badges(app:&tauri::AppHandle,window:&tauri::Window,
                 app.state::<SplitThreeLeft>().0.lock().map(|s|*s).unwrap_or(false));
         let label=format!("split-badge-{id}");
         let position=LogicalPosition::new(x,y);
-        let size=LogicalSize::new(w.min(104.0).max(1.0),16.0);
+        let size=LogicalSize::new(w.min(148.0).max(1.0),20.0);
         if let Some(view)=app.get_webview(&label){
             let _=view.set_position(position);
             let _=view.set_size(size);
@@ -2309,6 +2334,16 @@ fn update_split_badges(app:&tauri::AppHandle,window:&tauri::Window,
                             let _=callback_app.run_on_main_thread(move||return_split_pane(&handle,badge_id));
                         },
                         "/drag"=>start_split_badge_drag(callback_app.clone(),badge_id),
+                        "/close"=>{
+                            let handle=callback_app.clone();
+                            let _=callback_app.run_on_main_thread(move||{
+                                if visible_split(&handle).contains(&badge_id){
+                                    if let Some(chrome)=handle.get_webview("chrome"){
+                                        let _=chrome.eval(&format!("window.minternet.command('close',{badge_id});"));
+                                    }
+                                }
+                            });
+                        },
                         "/focus"=>{
                             let handle=callback_app.clone();
                             let _=callback_app.run_on_main_thread(move||{
@@ -2320,6 +2355,24 @@ fn update_split_badges(app:&tauri::AppHandle,window:&tauri::Window,
                                 }
                             });
                         },
+                        "/preview"=>{
+                            #[cfg(not(windows))]
+                            if let (Some(x),Some(y))=(url.query_pairs().find(|(key,_)|key=="x").and_then(|(_,v)|v.parse::<f64>().ok()).filter(|v|v.is_finite()),url.query_pairs().find(|(key,_)|key=="y").and_then(|(_,v)|v.parse::<f64>().ok()).filter(|v|v.is_finite())){
+                                let handle=callback_app.clone();
+                                let _=callback_app.run_on_main_thread(move||{
+                                    let Some(window)=handle.get_window("main") else{return};
+                                    let Ok((w,h))=dimensions(&window) else{return};
+                                    let ids=visible_split(&handle);
+                                    let Some(index)=ids.iter().position(|id|*id==badge_id) else{return};
+                                    let top=split_content_top(&handle);
+                                    let ratios=handle.state::<SplitRatios>().0.lock().map(|r|*r).unwrap_or((0.5,0.5));
+                                    let side=handle.state::<SplitThreeLeft>().0.lock().map(|r|*r).unwrap_or(false);
+                                    let (px,py,_,_)=split_rect_on_side(index,ids.len(),w,(h-top).max(1.0),top,ratios.0,ratios.1,side);
+                                    split_badge_strip_preview(&handle,if split_badge_drop_in_strip(px+x,py+y,w){Some(px+x)}else{None});
+                                });
+                            }
+                        },
+                        "/preview-clear"=>{#[cfg(not(windows))] split_badge_strip_preview(&callback_app,None);},
                         "/drop"=>{
                             let mut x=None;let mut y=None;
                             for (key,value) in url.query_pairs(){
@@ -5455,10 +5508,11 @@ fn spawn_browser_window(address:&str,private:bool)->Result<(),String>{
 }
 fn is_spawned_browser_window()->bool{
     std::env::args().any(|a|matches!(a.as_str(),
-        "--minternet-open-window"|"--minternet-open-private-window"))
+        "--minternet-open-window"|"--minternet-open-private-window"|"--minternet-transfer-window"))
 }
 fn new_window_startup()->Option<(tauri::Url,bool)>{
     let args=std::env::args().collect::<Vec<_>>();
+    if args.iter().any(|a|a=="--minternet-transfer-window"){return tauri::Url::parse(HOME).ok().map(|url|(url,false));}
     args.windows(2).find(|a|matches!(a[0].as_str(),
         "--minternet-open-window"|"--minternet-open-private-window"))
         .and_then(|a|valid_browser_window_url(&a[1]).ok()
@@ -6468,6 +6522,30 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     }
     // All browser context actions are made by the trusted local chrome
     // only. Never accept a tab ID or arbitrary eval script from a webpage.
+    if matches!(name.as_str(),"window-transfer-strip"|"window-transfer-drop"|"window-transfer-start"|"new-browser-window"){
+        if webview.label()!="chrome"{return Err("Window transfer requires trusted browser chrome".into());}
+        match name.as_str(){
+            "window-transfer-strip"=>window_transfer::geometry(&app,Some(&value)),
+            "window-transfer-start"=>{
+                let ids=value.as_array().ok_or("Missing tabs")?.iter()
+                    .filter_map(|v|v.as_u64().and_then(|n|u32::try_from(n).ok())).collect::<Vec<_>>();
+                window_transfer::watch_tab_drag(&app,ids);
+            },
+            "window-transfer-drop"=>{
+                let ids=value.get("ids").and_then(Value::as_array).ok_or("Missing tabs")?
+                    .iter().filter_map(|v|v.as_u64().and_then(|n|u32::try_from(n).ok())).collect::<Vec<_>>();
+                let x=value.get("x").and_then(Value::as_f64).filter(|v|v.is_finite()).ok_or("Invalid drop point")?;
+                let y=value.get("y").and_then(Value::as_f64).filter(|v|v.is_finite()).ok_or("Invalid drop point")?;
+                #[cfg(not(windows))]
+                window_transfer::drop_local(&app,ids,x,y);
+                #[cfg(windows)]
+                let _=(ids,x,y);
+            },
+            _=>{std::process::Command::new(std::env::current_exe().map_err(|e|e.to_string())?)
+                .arg("--minternet-transfer-window").spawn().map_err(|e|e.to_string())?;}
+        }
+        return Ok(json!({"ok":true}));
+    }
     if name=="open-new-browser-window"{
         let address=value.as_str().or_else(||value.get("url").and_then(Value::as_str))
             .ok_or("Select a website to open")?;
@@ -8530,6 +8608,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         "window-drag" => {
             // Only trusted local chrome has this IPC bridge.
             let window=app.get_window("main").ok_or("Window unavailable")?;
+            window_transfer::watch_window_drag(&app);
             window.start_dragging().map_err(|e|e.to_string())?;
             return Ok(json!({"ok":true}));
         }
@@ -9537,6 +9616,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
+        .manage(window_transfer::TransferState::default())
         .manage(PopupDeduper(Mutex::new(HashMap::new())))
         .manage(DownloadsState::default())
         .manage(media_devices::MediaDeviceState::default())
@@ -9713,7 +9793,7 @@ fn main() {
                     // The dashboard is the legitimate HOME sentinel; never
                     // replace it with Google or create a native website view
                     // unless Website is the selected New Tab preference.
-                    if !new_tab_is_dashboard(app.handle()){
+                    if !new_tab_is_dashboard(app.handle()) && !std::env::args().any(|a|a=="--minternet-transfer-window"){
                     for tab in &mut browser.tabs {
                         if tab.url==HOME&&tab.secret_id.is_none(){
                             tab.url=target.clone();
@@ -9728,9 +9808,7 @@ fn main() {
             let chrome_ready_app=app.handle().clone();
             window.add_child(
                 WebviewBuilder::new("chrome",WebviewUrl::App("index.html".into()))
-                    .initialization_script(if startup_gate{
-                        "window.__minternetStartupArmed=true;"
-                    }else{"window.__minternetStartupArmed=false;"})
+                    .initialization_script(format!("window.__minternetStartupArmed={startup_gate};window.__minternetSecondaryWindow={};",is_spawned_browser_window()))
                     // Tauri's native file-drop handler supersedes HTML5
                     // DataTransfer on Windows. Browser/bookmark drags need
                     // actual text/html, uri-list, and File objects in chrome.
@@ -10174,8 +10252,8 @@ fn main() {
             if let Some((address,_private))=new_window_target{
                 let id=app.state::<Mutex<Browser>>().lock()
                     .map_err(|e|std::io::Error::other(e.to_string()))?.active_id;
-                navigate_tab(app.handle(),id,Some(address),true)
-                    .map_err(std::io::Error::other)?;
+                if address.as_str()==HOME{activated(app.handle()).map_err(std::io::Error::other)?;}
+                else{navigate_tab(app.handle(),id,Some(address),true).map_err(std::io::Error::other)?;}
             }else{
                 // A failed saved-page activation is not a reason to abort
                 // the entire application or discard the persisted session.
@@ -10195,6 +10273,7 @@ fn main() {
             }
             #[cfg(windows)]
             if startup_gate{schedule_startup_tab_recovery(app.handle());}
+            window_transfer::start(app.handle());
             let handle = app.handle().clone();
             // Coalesce Windows resize storms to at most one native WebView2
             // bounds pass per display frame. Do not block the UI event handler
@@ -10203,6 +10282,7 @@ fn main() {
             window.on_window_event(move |event| {
                 match event {
                     tauri::WindowEvent::Resized(_) => {
+                        window_transfer::geometry(&handle,None);
                         if resize_pending.swap(true, Ordering::AcqRel) { return; }
                         let app=handle.clone();
                         let pending=resize_pending.clone();
@@ -10222,11 +10302,13 @@ fn main() {
                         });
                     },
                     tauri::WindowEvent::Moved(_) => {
+                        window_transfer::geometry(&handle,None);
                         // A parent HWND move, including cross-monitor dragging,
                         // can invalidate WebView2's DirectComposition surfaces.
                         schedule_surface_restore(&handle);
                     },
                     tauri::WindowEvent::CloseRequested { .. } => {
+                        window_transfer::cleanup(&handle);
                         // On title-bar close / Alt-F4, capture the last SPA path
                         // before the WebView2 controllers and their URLs vanish.
                         // Ordinary browser state is retained; private URLs are excluded.

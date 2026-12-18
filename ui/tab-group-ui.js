@@ -4,8 +4,9 @@
   if (!model || !api) return;
   const $=id=>document.getElementById(id);
   const KEY='minternet.tab-groups.v1';
+  const secondary=window.__minternetSecondaryWindow===true;
   let state;
-  try { state=model.hydrate(localStorage.getItem(KEY)); } catch {state=model.blank();}
+  try { state=secondary?model.blank():model.hydrate(localStorage.getItem(KEY)); } catch {state=model.blank();}
   let latest={tabs:[],activeId:null};
   let lastRenderKey='', lastStoredGroupJson='', editing=null, assignTarget=null, fallbackPending=false;
   // Keyed DOM reuse: changing one active tab must not recreate and rebind
@@ -28,6 +29,19 @@
   const ungroupTarget=$('tabUngroupDrop');
   const tabStrip=$('tabs');
   let groupGesture=null,groupClickSuppressed=null,fileHover=null,fileHoverTimer=0;
+  if(window.__TAURI__){
+    let stripReport='';
+    const reportStrip=()=>{
+      const rect=tabStrip.getBoundingClientRect(), plus=$('newTab')?.getBoundingClientRect();
+      const bounds={left:rect.left,right:Math.max(rect.right,plus?.left||0),top:rect.top,bottom:rect.bottom};
+      const key=JSON.stringify(bounds);
+      if(key!==stripReport){stripReport=key;void api.command('window-transfer-strip',bounds).catch(()=>{});}
+    };
+    new ResizeObserver(reportStrip).observe(tabStrip);
+    window.addEventListener('resize',reportStrip);
+    // The native listener is registered near the end of startup.
+    setTimeout(()=>{stripReport='';reportStrip();},1000);
+  }
   const groupUndoJson=()=>JSON.stringify({
     groups:state.groups,assignments:state.assignments,order:state.order
   });
@@ -75,7 +89,7 @@
       if(colorUndoActive)colorUndoRecorded=true;
     }
     lastGroupUndoJson=current;
-    try {const stored=JSON.parse(model.serialize(state));Object.assign(stored,savedTabSlots(latest.tabs));localStorage.setItem(KEY,JSON.stringify(stored));}
+    try {const stored=JSON.parse(model.serialize(state));Object.assign(stored,savedTabSlots(latest.tabs));if(!secondary)localStorage.setItem(KEY,JSON.stringify(stored));}
     catch { window.minternetToast?.('Cannot save tab groups locally.');}
     repaint();
     if(!skipUndo)window.dispatchEvent(new CustomEvent('minternet:local-change',{detail:{kind:'group'}}));
@@ -398,7 +412,7 @@
     if(lastRenderKey===signature)return;
     lastRenderKey=signature;
     // Save the current slot order so group membership survives native restarts.
-    try {const stored=JSON.parse(model.serialize(state));Object.assign(stored,savedTabSlots(data.tabs));const updated=JSON.stringify(stored);if(updated!==lastStoredGroupJson){localStorage.setItem(KEY,updated);lastStoredGroupJson=updated;}}catch{}
+    try {const stored=JSON.parse(model.serialize(state));Object.assign(stored,savedTabSlots(data.tabs));const updated=JSON.stringify(stored);if(updated!==lastStoredGroupJson){if(!secondary)localStorage.setItem(KEY,updated);lastStoredGroupJson=updated;}}catch{}
     const items=[];
     const takeSuper=entry=>{
       const splitTabs=entry.tabs;
@@ -569,6 +583,45 @@
     insertionMarker.style.height=Math.max(1,Math.round(Math.min(rect.bottom,strip.bottom)-Math.max(rect.top,strip.top)))+'px';
     insertionMarker.hidden=false;
   }
+  function externalTarget(x,excluded=[]){
+    const strip=tabStrip.getBoundingClientRect();
+    const tabs=[...tabStrip.querySelectorAll('.tab[data-tab-id]')].filter(el=>el.getBoundingClientRect().width>0&&!excluded.includes(Number(el.dataset.tabId)));
+    if(!tabs.length)return null;
+    const tab=tabs.find(el=>x<el.getBoundingClientRect().right)||tabs[tabs.length-1];
+    const rect=tab.getBoundingClientRect();
+    return {tab,id:Number(tab.dataset.tabId),after:x>=rect.left+rect.width/2};
+  }
+  function previewTransferred(x){
+    if(x===null){insertionMarker?.remove();insertionMarker=null;return;}
+    const target=externalTarget(x);
+    if(target)showInsertionMarker(target);
+    else{
+      if(!insertionMarker){insertionMarker=document.createElement('div');insertionMarker.className='tab-insertion-marker';document.body.append(insertionMarker);}
+      const rect=tabStrip.getBoundingClientRect();
+      Object.assign(insertionMarker.style,{left:Math.round(rect.left)+'px',top:Math.round(rect.top)+'px',height:Math.max(1,rect.height)+'px'});
+      insertionMarker.hidden=false;
+    }
+  }
+  function placeTransferred(ids,x){
+    const target=externalTarget(x,ids);
+    previewTransferred(null);
+    const anchor=target?.id;
+    const after=target?.after;
+    const attempt=(remaining)=>{
+      if(!ids.every(id=>latest.tabs.some(tab=>tab.id===id))){
+        if(remaining>0)setTimeout(()=>attempt(remaining-1),50);
+        return;
+      }
+      if(anchor!=null&&!ids.includes(anchor)&&latest.tabs.some(t=>t.id===anchor)){
+        const destination=supertabMembers(anchor).filter(id=>!ids.includes(id));
+        const relative=after?destination.at(-1):destination[0];
+        if(relative!=null)model.moveBlockRelative(state,ids,relative,after);
+      }
+      for(const id of ids)if(!latest.tabs.find(t=>t.id===id)?.pinned)model.assign(state,id,null);
+      persist(true);
+    };
+    attempt(100);
+  }
   function updateHover(x,y){
     if(insertionMarker)insertionMarker.hidden=true;
     tabStrip.querySelectorAll('.drag-target,.group-drop-target,.drop-before,.drop-after')
@@ -662,6 +715,7 @@
       draggingTabId=gesture.id;
       createGhost(gesture.id);
       if(window.__TAURI__){
+        void api.command('window-transfer-start',supertabMembers(gesture.id)).catch(()=>{});
         dragOverlay=true;
         void api.command('chrome-overlay',true).then(result=>{
           if(!gesture?.active)return;
@@ -713,7 +767,10 @@
     const groupId=chip?.dataset.groupId;
     const top=document.querySelector('.chrome').getBoundingClientRect().bottom;
     const viewport=dropViewport();
-    if(supertabMembers(finished.id).length===1&&
+    if(window.__TAURI__&&(event.clientX<0||event.clientY<0||event.clientX>viewport.width||event.clientY>viewport.height)){
+      const ids=supertabMembers(finished.id);
+      void api.command('window-transfer-drop',{ids,x:event.clientX,y:event.clientY}).catch(()=>window.minternetToast?.('Could not move tab.'));
+    }else if(supertabMembers(finished.id).length===1&&
        event.clientY>top+6&&event.clientY<=viewport.height &&
        event.clientX>=0&&event.clientX<=viewport.width){
       const x=Math.max(0,Math.min(1,event.clientX/Math.max(viewport.width,1)));
@@ -818,6 +875,7 @@
   document.addEventListener('pointerup',finishPointer,{capture:true,passive:false});
   document.addEventListener('pointercancel',cancelPointer,true);
   window.addEventListener('blur',()=>cancelPointer({}));
+  window.addEventListener('keydown',event=>{if(event.key==='Escape')cancelPointer({});});
   function openEditor(groupId=null,withActive=false) {
     window.minternetBookmarks?.closeOverlay();
     const group=groupId?model.get(state,groupId):null;
@@ -878,7 +936,7 @@
     displayName, groupColor, createGroup, updateGroup, toggleVisible, toggleCollapsed,
     assign, ungroup, pin, removeGroup, openEditor, closeEditor, renderTabs, repaint,
     isVisibleTab:id=>model.isVisibleTab(state,id),
-    restoreUndoGroup,beginColorUndo,endColorUndo,
+    restoreUndoGroup,beginColorUndo,endColorUndo,previewTransferred,placeTransferred,
     applySyncedGroups:(groups,tabs)=>{
       if(!Array.isArray(groups)||!Array.isArray(tabs))return false;
       const parsed=model.hydrate({groups});
@@ -908,3 +966,4 @@
     }
   };
 })();
+

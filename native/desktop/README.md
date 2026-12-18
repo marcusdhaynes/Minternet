@@ -69,3 +69,30 @@ These optimizations reduce Minternet's overhead, not the destination site's netw
 - Hiding or collapsing the selected group chooses another pinned tab first, then any visible ordinary tab; if none exists, it deselects rather than synthesizing a tab. All group tabs remain alive.
 - The Manage Bookmarks button is right-docked. Toolbar's 22px tab row / 30px address row now give equal 3px vertical clearance above and below the 24px address bar.
 - Tab/group menus use custom glass styling; folder menus keep Windows-native cascading behavior. Opening a custom tab menu temporarily covers the website without reloading or closing its WebView.
+
+
+### Multiple windows and tab docking
+
+Ctrl+N opens another full Minternet window. Drag a tab (or SuperTab) outside
+the window to detach it, or release over the tab strip of another Minternet
+window to move it there. On Windows, dragging the title-bar region onto another
+Minternet tab strip docks the entire window's ordinary tabs. The split-pane
+label has a close button and can be dragged into the tab strip; the insertion
+line shows the destination.
+
+The native desktop implementation uses separate processes; moving an ordinary
+tab reconstructs its website renderer using its saved URL/history instead of
+moving a live WebView. Unsaved forms, playback state and page-level JS state
+may not survive. Private, Tor and Secret tabs cannot be moved between processes.
+A failed or rejected transfer keeps source tabs. Secondary windows do not
+overwrite the primary window's saved session or pinned-tab file.
+
+Manual qualification: launch two windows, move an ordinary tab in both
+directions, drop outside on an empty desktop, drag a single-tab window into
+another strip, drag a multi-tab window into a strip, reject a move to a
+destination with no remaining tab capacity, and verify that Private/Tor/Secret
+tabs remain untouched. Test negative-coordinate monitors and mixed DPI,
+close a split badge, and drag split badges between panes and back into the
+strip before/after existing tabs. Check that Escape cancels native drags,
+ordinary reordering still operates, and closing a secondary window does not
+overwrite the main window's restore state.
