@@ -8,3 +8,7 @@ test('Android ribbon uses signed android-latest manifest like Iris',()=>{
  assert.match(main,/case "app-version"/);
  assert.match(main,/case "mobile-android-update-now"/);
 });
+
+test('Android version bridge supports API 26 and 27 without calling API 28 methods',()=>{
+ assert.match(main,/Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.P \? info\.getLongVersionCode\(\) : \(long\) info\.versionCode/);
+});
