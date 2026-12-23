@@ -5,6 +5,7 @@ on:
     paths:
       - 'native/desktop/src-tauri/src/owner_companion_ui_fixture.rs'
       - 'native/desktop/src-tauri/owner-fixture-ui/**'
+      - 'native/desktop/src-tauri/owner-fixture/tauri.conf.json'
       - 'native/desktop/tests/owner_companion_fixture.rs'
       - '.github/workflows/owner-companion-ui-qualification.yml'
   workflow_dispatch:
@@ -44,8 +45,8 @@ jobs:
           Verify-Source 'src-tauri/src/extension_browser_bridge.rs' '015f02b64f824b97e7e644f83e4a1090fb9ae6ed230d36a3f06eb1afd4429cf7'
           Verify-Source 'src-tauri/src/owner_companion_transport.rs' '37b2a78520aa9ae8b21c55721dcf684ec59880a6f51fb5e5aaea5aead65a60d9'
           Verify-Source 'tests/owner_companion_fixture.rs' '5985e68740c85d4781fcca3f58cf6f906156f1990160d57df0a374ddd2a9dcc1'
-          Verify-Source 'src-tauri/src/owner_companion_ui_fixture.rs' 'cd9b679d729d80e38802c04db6417e5cfb578dfb1e71b669d1fbb55e1989ab7d'
-          Verify-Source 'src-tauri/owner-fixture.conf.json' '6dcea5046d78560bc69d666f2e5847f5647a1626123ab6f29fc2bbb232374388'
+          Verify-Source 'src-tauri/src/owner_companion_ui_fixture.rs' 'd6c00b3a291af8b3e8ff616be6004838ba656c668b33ae16226883fee03b4633'
+          Verify-Source 'src-tauri/owner-fixture/tauri.conf.json' '494e4729307c9d3973a9e69b6f34d929120e8a4aea56df6758101757c1ccdc35'
           Verify-Source 'src-tauri/owner-fixture-ui/untrusted.js' '047da3b16b535f454256d5c5ec258d3eab7c310fbd6aa7daeb6c25af3a2d066f'
           Verify-Source 'src-tauri/owner-fixture-ui/operator.js' 'ba4664040842bd4b0d11474b6f45a3de0a521e455273bcd052f85da980191645'
           Verify-Source 'src-tauri/owner-fixture-ui/untrusted.html' 'dee40bfca5b6b31d5adb84fd7a39f06dc429d08a75718c8fa1e1429576964426'
@@ -86,12 +87,12 @@ jobs:
             while (!(Test-Path $marker) -and !$p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250; $p.Refresh() }
             if (!(Test-Path $marker)) { if ($p.HasExited) { Write-Host "Fixture exited without proof, code=$($p.ExitCode)" } else { Write-Host 'Fixture still running at 90-second proof timeout' }; throw 'No native WebView2 fixture proof; compile alone does not pass' }
             $proof = Get-Content $marker -Raw | ConvertFrom-Json
-            foreach ($f in @('ok','native_webview_binding','real_pipe','synthetic_browser_model','operator_grant','scoped_read','local_approval','model_activation','revoke','wrong_label_denied','panel_self_approval_denied')) {
+            foreach ($f in @('ok','native_webview_binding','real_pipe','synthetic_browser_model','operator_grant','scoped_read','local_approval','model_activation','revoke','wrong_label_denied','panel_self_approval_denied','assets_verified')) {
               if ($proof.$f -ne $true) { throw "Missing proof: $f" }
             }
             if (!$p.WaitForExit(10000)) { throw 'Fixture did not shut down after proof' }
             if ($p.ExitCode -ne 0) { throw "Fixture exited with $($p.ExitCode)" }
-            'PASS: isolated WebView2 operator/panel/untrusted views, real independently pinned child pipe, scoped synthetic model activation, local approval and revoke, label denial. No real user profile, production browser UI, vendor login or external service.' >> $env:GITHUB_STEP_SUMMARY
+            'PASS: exact fixture identifier, embedded asset MIME/content/CSP preflight, isolated WebView2 operator/panel/untrusted views, real independently pinned child pipe, scoped synthetic model activation, local approval and revoke, label denial. No real user profile, production browser UI, vendor login or external service.' >> $env:GITHUB_STEP_SUMMARY
           } finally {
             if (Test-Path $trace) { Write-Host 'Bounded synthetic startup/IPC trace:'; Get-Content $trace -TotalCount 160 | Write-Host } else { Write-Host 'No native trace file produced.' }
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }

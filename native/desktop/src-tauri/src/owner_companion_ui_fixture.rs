@@ -42,17 +42,17 @@ fn title_stage(title:&str)->&'static str{match title{
 enum Action{Status,Grant,Read,Preview,Approve,Commit,Revoke,ProbeAfterRevoke}
 struct State{
     harness:Option<Harness>,phase:u8,list:Option<Value>,proposal:Option<String>,
-    denied_site:bool,denied_panel_approve:bool,marker:PathBuf,complete:bool,
+    denied_site:bool,denied_panel_approve:bool,assets_verified:bool,marker:PathBuf,complete:bool,
 }
 impl State{
-    fn new(marker:PathBuf)->Self{Self{harness:None,phase:0,list:None,proposal:None,denied_site:false,denied_panel_approve:false,marker,complete:false}}
+    fn new(marker:PathBuf)->Self{Self{harness:None,phase:0,list:None,proposal:None,denied_site:false,denied_panel_approve:false,assets_verified:false,marker,complete:false}}
     fn maybe_finish(&mut self,app:&AppHandle)->Result<(),String>{
-        if self.phase==7&&self.denied_site&&self.denied_panel_approve&&!self.complete{
+        if self.phase==7&&self.denied_site&&self.denied_panel_approve&&self.assets_verified&&!self.complete{
             self.complete=true;trace("proof-write-start");
             let result=json!({"ok":true,"native_webview_binding":true,"real_pipe":true,
                 "synthetic_browser_model":true,"operator_grant":true,"scoped_read":true,
                 "local_approval":true,"model_activation":true,"revoke":true,
-                "wrong_label_denied":true,"panel_self_approval_denied":true});
+                "wrong_label_denied":true,"panel_self_approval_denied":true,"assets_verified":true});
             std::fs::write(&self.marker,result.to_string()).map_err(|_|DENIED)?;
             trace("proof-written");let handle=app.clone();std::thread::spawn(move||{std::thread::sleep(Duration::from_millis(500));handle.exit(0);});
         }
@@ -120,6 +120,53 @@ fn fixture_bridge(webview:Webview,app:AppHandle,action:Action)->Result<Value,Str
         _=>Err(DENIED.into())
     }
 }
+/// Verify actual application config and production-mode embedded resolver before
+/// opening any view. A missing asset must not fall back to unrelated browser
+/// HTML or accidentally launch the real application's profile.
+fn verify_fixture_assets(app:&AppHandle)->Result<(),String>{
+    trace("embedded-assets-check-start");
+    if app.config().identifier!="app.minternet.ownerbridgefixture"{
+        trace("embedded-config-identifier-mismatch");return Err(DENIED.into())
+    }
+    trace("embedded-fixture-identifier-ok");
+    let resolver=app.asset_resolver();
+    for (name,script,heading) in [
+        ("operator.html","operator.js","Local operator"),
+        ("panel.html","panel.js","Companion panel"),
+        ("untrusted.html","untrusted.js","Untrusted page fixture")
+    ]{
+        let Some(asset)=resolver.get_for_scheme(name.to_owned(),false)else{
+            trace(&format!("embedded-html-missing name={name}"));return Err(DENIED.into())
+        };
+        let mime_ok=asset.mime_type().starts_with("text/html");
+        let body=std::str::from_utf8(asset.bytes()).unwrap_or("");
+        let exact_refs=body.contains(&format!("src=\"{script}\""))&&body.contains(heading)&&body.contains("fixture.css");
+        // Tauri can inject nonce/hash attributes into HTML and extend CSP;
+        // require same self-only script source and no unsafe executable modes.
+        let csp=asset.csp_header().unwrap_or("");
+        let scripts=csp.split(';').find(|v|v.trim_start().starts_with("script-src ")).unwrap_or("");
+        let csp_ok=scripts.split_whitespace().any(|v|v=="'self'")&&
+            !scripts.contains("'unsafe-inline'")&&!scripts.contains("'unsafe-eval'")&&!scripts.contains("http:")&&!scripts.contains("https:");
+        trace(&format!("embedded-html name={name} mime-ok={mime_ok} refs-ok={exact_refs} csp-ok={csp_ok}"));
+        if !mime_ok||!exact_refs||!csp_ok{return Err(DENIED.into())}
+    }
+    for (name,expected) in [
+        ("operator.js",include_bytes!("../owner-fixture-ui/operator.js").as_slice()),
+        ("panel.js",include_bytes!("../owner-fixture-ui/panel.js").as_slice()),
+        ("untrusted.js",include_bytes!("../owner-fixture-ui/untrusted.js").as_slice()),
+        ("fixture.css",include_bytes!("../owner-fixture-ui/fixture.css").as_slice())
+    ]{
+        let Some(asset)=resolver.get_for_scheme(name.to_owned(),false)else{
+            trace(&format!("embedded-static-missing name={name}"));return Err(DENIED.into())
+        };
+        let mime=asset.mime_type();
+        let mime_ok=if name.ends_with(".js"){mime.starts_with("text/javascript")||mime.starts_with("application/javascript")}else{mime.starts_with("text/css")};
+        let bytes_ok=asset.bytes()==expected;
+        trace(&format!("embedded-static name={name} mime-ok={mime_ok} bytes-ok={bytes_ok}"));
+        if !mime_ok||!bytes_ok{return Err(DENIED.into())}
+    }
+    trace("embedded-assets-check-passed");Ok(())
+}
 fn local_child(label:&str,file:&str,root:&Path)->WebviewBuilder<tauri::Wry>{
     let path=format!("/{file}");let nav_path=path.clone();let load_path=path.clone();let view_role=role(label);
     WebviewBuilder::new(label,WebviewUrl::App(file.into()))
@@ -156,13 +203,16 @@ pub(super) fn run()->Result<(),String>{
         .manage(Mutex::new(State::new(marker)))
         .invoke_handler(tauri::generate_handler![fixture_bridge])
         .setup(move|app|{
-            trace("setup-start");let window=WindowBuilder::new(app,"owner-fixture-window").title("Minternet isolated companion fixture").inner_size(970.0,500.0).build()?;
+            trace("setup-start");
+            verify_fixture_assets(&app.handle()).map_err(|_|std::io::Error::other("fixture embedded asset preflight failed"))?;
+            app.state::<Mutex<State>>().lock().map_err(|_|std::io::Error::other("fixture state unavailable"))?.assets_verified=true;
+            let window=WindowBuilder::new(app,"owner-fixture-window").title("Minternet isolated companion fixture").inner_size(970.0,500.0).build()?;
             trace("window-ready");trace("operator-create-start");window.add_child(local_child("owner-fixture-operator","operator.html",&data_root),LogicalPosition::new(0.0,0.0),LogicalSize::new(320.0,500.0))?;
             trace("operator-created");trace("untrusted-create-start");window.add_child(local_child("owner-fixture-untrusted","untrusted.html",&data_root),LogicalPosition::new(320.0,0.0),LogicalSize::new(320.0,500.0))?;
             trace("untrusted-created");trace("panel-create-start");window.add_child(local_child("owner-fixture-panel","panel.html",&data_root),LogicalPosition::new(640.0,0.0),LogicalSize::new(330.0,500.0))?;
             trace("panel-created");trace("setup-complete");Ok(())
         })
-        .run(tauri::generate_context!("owner-fixture.conf.json"))
+        .run(tauri::generate_context!("owner-fixture/tauri.conf.json"))
         .map_err(|_|{trace("tauri-run-error");DENIED.to_owned()})?;
     trace("tauri-run-return");
     let _=std::fs::remove_dir_all(root);

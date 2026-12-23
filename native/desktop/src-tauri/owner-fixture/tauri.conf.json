@@ -1,0 +1,37 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Minternet Owner Bridge Fixture",
+  "version": "0.0.1",
+  "identifier": "app.minternet.ownerbridgefixture",
+  "build": {
+    "frontendDist": "../owner-fixture-ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "capabilities": [
+        {
+          "identifier": "owner-fixture-only",
+          "description": "Synthetic fixture command tests only",
+          "local": true,
+          "webviews": [
+            "owner-fixture-operator",
+            "owner-fixture-panel",
+            "owner-fixture-untrusted"
+          ],
+          "permissions": []
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "../icons/icon.png",
+      "../icons/icon.ico",
+      "../icons/icon.icns"
+    ]
+  }
+}
