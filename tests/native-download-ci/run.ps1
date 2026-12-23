@@ -77,11 +77,49 @@ try {
  Set-Item -LiteralPath $classKey -Value 'Minternet disposable CI proof file'
  foreach($sub in @('shell','shell\open','shell\open\command')){New-Item -Path (Join-Path $classKey $sub) | Out-Null}
  $handler=Join-Path $repo 'tests\native-download-ci\open-proof.ps1'
- $association='"'+$pwshExe+'" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$handler+'" "%1"'
+ # The shell can broker process launch using its own environment. Supply
+ # proof inputs explicitly via a unique config, never via inherited vars.
+ $proofConfig=Join-Path $root 'association-proof.json'
+ $proofNonce=[guid]::NewGuid().ToString('N')
+ $preflight=Join-Path $root 'association-preflight.mntrverify'
+ $preflightBytes=[Text.Encoding]::UTF8.GetBytes("Separate disposable association preflight; not the downloaded fixture.`n")
+ [IO.File]::WriteAllBytes($preflight,$preflightBytes)
+ $preflightSha=(Get-FileHash -LiteralPath $preflight -Algorithm SHA256).Hash.ToLowerInvariant()
+ @{root=$root;nonce=$proofNonce;downloadSha=$fixtureSha;preflightSha=$preflightSha} |
+   ConvertTo-Json -Compress | Set-Content -LiteralPath $proofConfig -Encoding UTF8
+ $association='"'+$pwshExe+'" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$handler+'" -ProofConfig "'+$proofConfig+'" -Nonce "'+$proofNonce+'" -OpenedPath "%1"'
  Set-Item -LiteralPath (Join-Path $classKey 'shell\open\command') -Value $association
  New-Item -Path $extKey | Out-Null;$createdExt=$true
  Set-Item -LiteralPath $extKey -Value $className
  [DownloadFixtureWindows]::SHChangeNotify(0x08000000,0,[IntPtr]::Zero,[IntPtr]::Zero)
+ # Qualify the real OS association with a DIFFERENT harmless file before
+ # starting Minternet. Neither this shell open nor its marker can satisfy
+ # the later proof of a native click on the actual downloaded file.
+ if ((Get-Item -LiteralPath $extKey).GetValue('') -ne $className -or
+     (Get-Item -LiteralPath (Join-Path $classKey 'shell\open\command')).GetValue('') -ne $association) {
+   throw 'Synthetic file association registration readback mismatch'
+ }
+ $startInfo=New-Object System.Diagnostics.ProcessStartInfo
+ $startInfo.FileName=$preflight
+ $startInfo.Verb='open'
+ $startInfo.UseShellExecute=$true
+ $null=[System.Diagnostics.Process]::Start($startInfo)
+ $preflightMarker=Join-Path $root 'preflight-open.json'
+ $errorMarker=Join-Path $root 'association-error.log'
+ $preflightProof=$null
+ for($i=0;$i -lt 60;$i++){
+   if(Test-Path -LiteralPath $errorMarker){throw ('Shell association preflight handler error: '+(Get-Content -LiteralPath $errorMarker -Raw))}
+   if(Test-Path -LiteralPath $preflightMarker){
+     try {$preflightProof=Get-Content -LiteralPath $preflightMarker -Raw | ConvertFrom-Json;break} catch {}
+   }
+   Start-Sleep -Milliseconds 500
+ }
+ if(!$preflightProof -or ![StringComparer]::OrdinalIgnoreCase.Equals($preflightProof.path,$preflight) -or
+    $preflightProof.sha256 -ne $preflightSha -or $preflightProof.bytes -ne $preflightBytes.Length){
+   throw 'Synthetic OS association preflight did not open the correct distinct file'
+ }
+ if(Test-Path -LiteralPath (Join-Path $root 'opened.jsonl')){throw 'Preflight unexpectedly created native-download proof'}
+ Write-Host "PASS independent ShellExecute association preflight; distinct file SHA256 $preflightSha"
  # Fresh UDF is valid here: no extensions are installed or seeded in the
  # fresh hosted runner, so trusted chrome/site use the same native options.
  $env:WEBVIEW2_USER_DATA_FOLDER=$profile
@@ -166,7 +204,7 @@ try {
 } finally {
  try {
     if($prepared){
-      foreach($log in @('target-stdout.txt','target-stderr.txt')){
+      foreach($log in @('target-stdout.txt','target-stderr.txt','association-error.log')){
         $p=Join-Path $root $log
         if(Test-Path -LiteralPath $p){Write-Host "Target $log :"; Get-Content -LiteralPath $p -Tail 40 | Write-Host}
       }

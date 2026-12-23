@@ -1,0 +1,68 @@
+name: Isolated Windows native download association diagnostic
+on:
+  push:
+    branches: [verify/native-download-association]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/verify/native-download-association'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+          cache-on-failure: true
+      - name: Confirm immutable source and fixture-only changes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $parent=(git rev-parse HEAD^).Trim()
+          if($parent -ne '75031b43c239bdcf618fdd754f38b4855763b404'){throw 'Diagnostic parent mismatch'}
+          $changed=@(git diff-tree --no-commit-id --name-only -r HEAD)
+          $allowed=@('.github/workflows/verify-native-download-association.yml','tests/native-download-ci/run.ps1','tests/native-download-ci/open-proof.ps1','tests/native-download-ci/verify.mjs','tests/native-download-ci/harness.test.cjs')
+          if($changed.Count -ne $allowed.Count -or @($changed | Where-Object {$_ -notin $allowed}).Count){throw 'Non-fixture source changes detected'}
+          node --test tests/native-download-ci/harness.test.cjs
+      - name: Install original build dependencies
+        working-directory: native/desktop
+        shell: pwsh
+        run: npm install --no-fund --no-audit
+      - name: Generate original app icons
+        working-directory: native/desktop
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --disable-pip-version-check --quiet pillow
+          python scripts/generate_icons.py
+      - name: Build original app source with original build metadata
+        working-directory: native/desktop
+        env:
+          MINTERNET_BUILD_RUN_ID: '1528'
+          MINTERNET_BUILD_SHA: '75031b43c239bdcf618fdd754f38b4855763b404'
+        run: npm run build
+      - name: Confirm candidate digest and qualify genuine Windows native actions
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $source=(Resolve-Path 'native/desktop/src-tauri/target/release/minternet_native.exe').Path
+          $hash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Original failing build SHA256 fa1b7cf3157b0db928009408c7a09741291d6f219e5ed40b16a154540ebbc596"
+          Write-Host "Rebuilt from same application source and metadata SHA256 $hash"
+          Copy-Item -LiteralPath $source -Destination 'native/desktop/Minternet-Portable-x64.exe'
+          & ./tests/native-download-ci/run.ps1

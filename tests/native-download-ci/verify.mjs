@@ -135,6 +135,22 @@ try{
  // names, and retain CDP only for read-only trusted chrome diagnostics.
  await evaluate(chrome, `(()=>{
   const log=[];window.__nativeDownloadProofEvents=log;
+  // Observe the real UI-initiated command without dispatching it ourselves
+  // or changing its arguments, result, rejection or permission checks.
+  const commands=[];window.__nativeDownloadProofCommands=commands;
+  const original=window.minternet.command;
+  window.minternet.command=async function(name,value){
+    const record=name==='downloads-open'?{name,value}:null;
+    if(record)commands.push(record);
+    try{
+      const result=await original.apply(this,arguments);
+      if(record)record.result={ok:result?.ok===true,message:result?.message||null};
+      return result;
+    }catch(error){
+      if(record)record.result={ok:false,message:String(error?.message||error)};
+      throw error;
+    }
+  };
   const record=(e)=>{const t=e.target instanceof Element?e.target.closest('#downloadsButton,[data-download-id]'):null;
    if(!t&&e.type!=='blur'&&e.type!=='focus')return;
    log.push({type:e.type,trusted:e.isTrusted,target:t?.id||t?.dataset.downloadId||null});
@@ -183,7 +199,19 @@ try{
  const events=await evaluate(chrome,'window.__nativeDownloadProofEvents||[]');
  assert(events.some(e=>e.type==='click'&&e.trusted&&e.target==='downloadsButton'),'No trusted toolbar click observed');
  assert(events.some(e=>e.type==='click'&&e.trusted&&e.target===String(item.id)),'No trusted filename click observed');
- const click=await wait(()=>opened()[0],'OS file association did not receive completed download');
+ const commandProof=await wait(async()=>{
+  const commands=await evaluate(chrome,'window.__nativeDownloadProofCommands||[]');
+  return commands.length===1&&commands[0].result?commands[0]:null;
+ },'Trusted filename click did not complete native downloads-open command');
+ console.log('Actual trusted filename native action '+JSON.stringify(commandProof));
+ assert.equal(commandProof.name,'downloads-open');
+ assert.equal(commandProof.value,item.id);
+ assert(commandProof.result.ok,commandProof.result.message||'Native downloads-open failed');
+ const click=await wait(()=>{
+  const errors=join(root,'association-error.log');
+  if(existsSync(errors))throw Error('Native association handler error: '+readFileSync(errors,'utf8'));
+  return opened()[0];
+ },'OS file association did not receive completed download after successful native command and independent association preflight');
  assert(same(click.path,file),JSON.stringify(click));
  assert.equal(click.sha256,hash);
  assert.equal(click.bytes,bytes.length);
@@ -209,6 +237,7 @@ try{
  assert.equal(digest(readFileSync(file)),hash,'copy drag changed or removed original');
  await new Promise(r=>setTimeout(r,500));
  assert.equal(opened().length,1,'drag triggered unintended open');
+ assert.equal((await evaluate(chrome,'window.__nativeDownloadProofCommands||[]')).length,1,'Drag triggered second native open command');
  console.log('PASS external Windows CF_HDROP/FileDrop: exact path and SHA256, copy retained original, no second open',proof.sha256);
 }finally{
  if(server)await new Promise(r=>{server.close(r);server.closeAllConnections();});

@@ -82,3 +82,26 @@ test('actual application UI and Windows FileDrop acceptance cannot pass a URL-on
  assert.match(handler,/Get-FileHash -LiteralPath \$actual/);
  assert.doesNotMatch(handler,/Invoke-Item|Start-Process|Invoke-Expression/);
 });
+
+test('independent Windows association preflight cannot generate actual download proof; shell launch does not rely on process environment',()=>{
+ const run=read('run.ps1'),handler=read('open-proof.ps1'),verify=read('verify.mjs');
+ assert.match(run,/RUNNER_ENVIRONMENT -ne 'github-hosted'/);
+ assert.match(run,/-ProofConfig "'\+\$proofConfig\+'" -Nonce "'\+\$proofNonce\+'" -OpenedPath "%1"/);
+ assert.match(run,/\$startInfo\.FileName=\$preflight/);
+ assert.match(run,/\$startInfo\.UseShellExecute=\$true/);
+ assert.match(run,/\[System\.Diagnostics\.Process\]::Start\(\$startInfo\)/);
+ assert.match(run,/Preflight unexpectedly created native-download proof/);
+ assert(run.indexOf('PASS independent ShellExecute association preflight')<run.indexOf('$app=Start-Process -FilePath $exe'));
+ assert.match(handler,/\$config\.nonce -cne \$Nonce/);
+ assert.match(handler,/association-preflight\.mntrverify/);
+ assert.match(handler,/\$result=Join-Path \$root 'preflight-open\.json'/);
+ assert.match(handler,/\$result=Join-Path \$root 'opened\.jsonl'/);
+ assert.match(handler,/\$hash -ne \$wanted/);
+ assert.doesNotMatch(handler,/\$env:|Start-Process|Invoke-Item|Invoke-Expression/);
+ assert.match(verify,/original\.apply\(this,arguments\)/);
+ assert.match(verify,/commandProof\.value,item\.id/);
+ assert.match(verify,/commandProof\.result\.ok/);
+ assert.match(verify,/OS file association did not receive completed download after successful native command and independent association preflight/);
+ assert.match(verify,/Drag triggered second native open command/);
+ assert.doesNotMatch(verify,/cmd\('downloads-open'/);
+});
