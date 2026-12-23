@@ -1,0 +1,144 @@
+name: Isolated native owner archive and WebView2 origin qualification
+on:
+  push:
+    branches: ['verify/owner-origin-ipc-fixture']
+    paths:
+      - 'native/desktop/src-tauri/src/owner_origin_fixture.rs'
+      - 'native/desktop/owner-origin-package/**'
+      - 'native/desktop/src-tauri/owner-origin-fixture/tauri.conf.json'
+      - 'native/desktop/tests/owner_companion_fixture.rs'
+      - '.github/workflows/owner-origin-ipc-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: owner-origin-ipc-verification-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows-fixture:
+    if: github.ref == 'refs/heads/verify/owner-origin-ipc-fixture'
+    runs-on: windows-latest
+    timeout-minutes: 85
+    defaults:
+      run:
+        working-directory: native/desktop
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+      - name: Verify exact test sources and disposable fixture entry; build synthetic archive
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          function Verify-Source($path, $expected) {
+            $content = [IO.File]::ReadAllText((Resolve-Path $path).Path).Replace([string][char]13+[char]10,[string][char]10)
+            $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($content))).ToLowerInvariant()
+            if ($actual -ne $expected) { throw "Unexpected source $path" }
+          }
+          Verify-Source 'src-tauri/src/owner_origin_fixture.rs' '6a0c539fefc25d7395f20496c998c7b730037faff432b67b2f233052cb38a3d4'
+          Verify-Source 'src-tauri/owner-origin-fixture/tauri.conf.json' '06e716fde173a20e73c5ceea78bf311ade80920e941be5f1746e8b32ab1bb66b'
+          Verify-Source 'owner-origin-package/panel.html' 'd72334ea3966deaffd2bc998ee82889a47a3817d7d2a87b47345a540b8f6e1e3'
+          Verify-Source 'owner-origin-package/frame.js' 'b652a0e49010a32b9df08e160685d1c1e8e45d6bedc8def666930af126795665'
+          Verify-Source 'owner-origin-package/panel.js' '88bf5f59a1fd6dbe7c2d92b66592af226eb900f18f98b4e9cc8b10a04bdb8f81'
+          Verify-Source 'owner-origin-package/frame.html' 'ebc0c7db728a118be7848c18bd6701c87717315d6e48ce40161e0e26257f4943'
+          Verify-Source 'owner-origin-package/manifest.json' '711fa1418d9e67116d798e8f0e1f6bd45475b05ccce67d8abc1ce83fdaa51751'
+          Verify-Source 'src-tauri/owner-origin-public/public.html' '8ea5cd0db1456963128c1d2e40074316dc781da0a6d0e7bc1e9b160a83e3f5bc'
+          Verify-Source 'src-tauri/owner-origin-public/public.js' 'b652a0e49010a32b9df08e160685d1c1e8e45d6bedc8def666930af126795665'
+          Verify-Source 'src-tauri/owner-origin-bootstrap/index.html' '04b5ac3c6b8e31c324c265897bbe0bba9c6fa95f386a967a3fb3a53510470700'
+          # Main and Cargo.toml are untouched in the committed branch. Inject
+          # the fixture-only feature/module entry only in this disposable runner.
+          # Verify exact baseline Git objects, unique anchors, and resulting
+          # Git blob identities; never continue from a different source base.
+          if ((git rev-parse "$($env:GITHUB_SHA):native/desktop/src-tauri/src/main.rs").Trim() -ne '869b798be2184069390518187150b9d97f3d18e1') { throw 'Unexpected committed main.rs' }
+          if ((git rev-parse "$($env:GITHUB_SHA):native/desktop/src-tauri/Cargo.toml").Trim() -ne 'adeafc91747099fccac7ad326e2f3ddcdc2ec850') { throw 'Unexpected committed Cargo.toml' }
+          $mainPath=(Resolve-Path 'src-tauri/src/main.rs').Path
+          $cargoPath=(Resolve-Path 'src-tauri/Cargo.toml').Path
+          $lf=[string][char]10
+          $m=[IO.File]::ReadAllText($mainPath).Replace([string][char]13+[char]10,$lf)
+          $c=[IO.File]::ReadAllText($cargoPath).Replace([string][char]13+[char]10,$lf)
+          [IO.File]::WriteAllText($mainPath,$m,[Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText($cargoPath,$c,[Text.UTF8Encoding]::new($false))
+          if ((git hash-object --no-filters $mainPath).Trim() -ne '869b798be2184069390518187150b9d97f3d18e1') { throw 'Unexpected working main.rs' }
+          if ((git hash-object --no-filters $cargoPath).Trim() -ne 'adeafc91747099fccac7ad326e2f3ddcdc2ec850') { throw 'Unexpected working Cargo.toml' }
+          $module='mod extension_companion;'
+          $entry='fn main() {'+$lf
+          $feature='[build-dependencies]'
+          if ([regex]::Matches($m,[regex]::Escape($module)).Count -ne 1 -or [regex]::Matches($m,[regex]::Escape($entry)).Count -ne 1 -or [regex]::Matches($c,[regex]::Escape($feature)).Count -ne 1 -or $c.Contains('[features]')) { throw 'Non-unique fixture injection anchors' }
+          $m=$m.Replace($module,$module+$lf+'#[cfg(all(windows,feature="owner-origin-ipc-fixture"))]'+$lf+'mod owner_origin_fixture;')
+          $m=$m.Replace($entry,$entry+'    #[cfg(all(windows,feature="owner-origin-ipc-fixture"))]'+$lf+'    { let code=if owner_origin_fixture::run().is_ok(){0}else{1}; std::process::exit(code); }'+$lf)
+          $c=$c.Replace($feature,'[features]'+$lf+'owner-origin-ipc-fixture = []'+$lf+$lf+$feature)
+          [IO.File]::WriteAllText($mainPath,$m,[Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText($cargoPath,$c,[Text.UTF8Encoding]::new($false))
+          if ((git hash-object --no-filters $mainPath).Trim() -ne '4ad1603961f155344092f6fc8f8fb46ff42ec897') { throw 'Unexpected injected main.rs' }
+          if ((git hash-object --no-filters $cargoPath).Trim() -ne '04967daee3bae6b0c89314d573bd3fa027ca3a5e') { throw 'Unexpected injected Cargo.toml' }
+          "Verified disposable fixture injection. Committed main and Cargo unchanged." >> $env:GITHUB_STEP_SUMMARY
+          $archive = Join-Path $env:RUNNER_TEMP 'owner-origin-fixture.mext'
+          if (Test-Path $archive) { throw 'Unexpected stale archive' }
+          # The reviewed exact source files are hashed above. Construct a
+          # deterministic fixture archive, then hash independently of its manifest.
+          Add-Type -AssemblyName System.IO.Compression
+          $stream = [IO.File]::Open($archive,[IO.FileMode]::CreateNew)
+          try {
+            $zip = [IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Create,$true)
+            try {
+              foreach ($name in @('manifest.json','panel.html','panel.js','frame.html','frame.js')) {
+                $entry=$zip.CreateEntry($name,[IO.Compression.CompressionLevel]::NoCompression)
+                $entry.LastWriteTime=[DateTimeOffset]::new(2025,1,1,0,0,0,[TimeSpan]::Zero)
+                $out=$entry.Open()
+                try { $bytes=[IO.File]::ReadAllBytes((Resolve-Path ("owner-origin-package/"+$name)).Path); $out.Write($bytes,0,$bytes.Length) } finally { $out.Dispose() }
+              }
+            } finally { $zip.Dispose() }
+          } finally { $stream.Dispose() }
+          $pin=(Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "MINTERNET_ORIGIN_ARCHIVE=$archive" >> $env:GITHUB_ENV
+          "MINTERNET_ORIGIN_ARCHIVE_SHA256=$pin" >> $env:GITHUB_ENV
+          "Reviewed fixture archive digest: $pin" >> $env:GITHUB_STEP_SUMMARY
+      - name: Build fixture-only native Minternet executable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --manifest-path src-tauri/Cargo.toml --release --features owner-origin-ipc-fixture
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture native compile failed' }
+      - name: Launch isolated WebView2 fixture and require exact native proof
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $marker = Join-Path $env:RUNNER_TEMP 'owner-origin-proof.json'
+          $trace = Join-Path $env:RUNNER_TEMP 'owner-origin-trace.txt'
+          if ((Test-Path $marker) -or (Test-Path $trace)) { throw 'Unexpected stale fixture proof or trace' }
+          $env:MINTERNET_OWNER_ORIGIN_FIXTURE = 'synthetic-only'
+          $exe = (Resolve-Path "src-tauri/target/release/minternet_native.exe").Path
+          $p = Start-Process -FilePath $exe -PassThru
+          Write-Host 'Synthetic fixture launched; awaiting native proof.'
+          try {
+            $deadline = (Get-Date).AddSeconds(90)
+            while (!(Test-Path $marker) -and !$p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250; $p.Refresh() }
+            if (!(Test-Path $marker)) { if ($p.HasExited) { Write-Host "Fixture exited without proof, code=$($p.ExitCode)" } else { Write-Host 'Fixture still running at 90-second proof timeout' }; throw 'No native WebView2 fixture proof; compile alone does not pass' }
+            $proof = Get-Content $marker -Raw | ConvertFrom-Json
+            foreach ($f in @('ok','owner_pin','wrong_pin_denied','tamper_denied','native_sender','frame_denied','actual_public_view','wrong_origin_denied','reload_epoch','stale_denied','revoked_denied','typed_read')) {
+              if ($proof.$f -ne $true) { throw "Missing proof: $f" }
+            }
+            if (!$p.WaitForExit(10000)) { throw 'Fixture did not shut down after proof' }
+            if ($p.ExitCode -ne 0) { throw "Fixture exited with $($p.ExitCode)" }
+            'PASS: independently pinned synthetic archive, native WebView2 top-level sender/source/document generation, wrong frame and public origin denied, real navigation reload and stale/revoked epoch denied. No production browser, vendor, user profile, or external listener.' >> $env:GITHUB_STEP_SUMMARY
+          } finally {
+            if (Test-Path $trace) { Write-Host 'Bounded synthetic startup/IPC trace:'; Get-Content $trace -TotalCount 128 | Write-Host } else { Write-Host 'No native trace file produced.' }
+            if (!$p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
+            Write-Host "Fixture exit code: $($p.ExitCode)"
+          }
+      - name: Preserve synthetic proof and bounded diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owner-origin-proof
+          path: |
+            ${{ runner.temp }}/owner-origin-proof.json
+            ${{ runner.temp }}/owner-origin-trace.txt
+          if-no-files-found: ignore
+          retention-days: 3

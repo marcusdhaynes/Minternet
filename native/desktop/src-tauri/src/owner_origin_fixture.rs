@@ -1,0 +1,218 @@
+//! Windows feature-only synthetic owner archive + native WebView2 sender/epoch
+//! qualification. No Tauri invoke, actual Chrome/Muse runtime, user profile,
+//! arbitrary code/command, external listener, or production registration.
+#![cfg(all(windows,feature="owner-origin-ipc-fixture"))]
+use super::{Browser,new_sync_id};
+use serde::Deserialize;
+use serde_json::{json,Value};
+use sha2::{Digest,Sha256};
+use std::{collections::{HashMap,HashSet},fs,io::{Cursor,Read,Write},path::{Path,PathBuf},sync::{Mutex,OnceLock,atomic::{AtomicUsize,Ordering}},time::{Duration,Instant}};
+use tauri::{AppHandle,Manager,Webview,WebviewUrl,LogicalPosition,LogicalSize,window::WindowBuilder,webview::{WebviewBuilder,NewWindowResponse,PermissionResponse}};
+use windows::core::{BOOL,HSTRING,Interface,IUnknown,PWSTR};
+use webview2_com::{WebMessageReceivedEventHandler,NavigationStartingEventHandler,NavigationCompletedEventHandler,FrameCreatedEventHandler,FrameWebMessageReceivedEventHandler,
+ Microsoft::Web::WebView2::Win32::{ICoreWebView2,ICoreWebView2_3,ICoreWebView2_4,ICoreWebView2Frame2,ICoreWebView2WebMessageReceivedEventArgs,COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY}};
+const PANEL:&str="https://owner-extension.test/panel.html";
+const FRAME:&str="https://owner-extension.test/frame.html";
+const PUBLIC:&str="https://owner-public.test/public.html";
+const DENIED:&str="Fixture denied";
+const FILES:[&str;5]=["manifest.json","panel.html","panel.js","frame.html","frame.js"];
+static TRACE:OnceLock<PathBuf>=OnceLock::new();
+static TRACE_COUNT:AtomicUsize=AtomicUsize::new(0);
+static TRACE_LOCK:Mutex<()>=Mutex::new(());
+fn log(stage:&str){if TRACE_COUNT.fetch_add(1,Ordering::Relaxed)>=128{return}let Some(path)=TRACE.get()else{return};let Ok(_lock)=TRACE_LOCK.lock()else{return};if let Ok(mut f)=fs::OpenOptions::new().create(true).append(true).open(path){let _=writeln!(f,"{stage}");}}
+fn archive(bytes:&[u8],pin:&str)->Result<HashMap<String,Vec<u8>>,String>{
+ if bytes.is_empty()||bytes.len()>128*1024||pin.len()!=64||format!("{:x}",Sha256::digest(bytes))!=pin{return Err(DENIED.into())}
+ let mut zip=zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_|DENIED)?;
+ if zip.len()!=FILES.len(){return Err(DENIED.into())}
+ let mut out=HashMap::new();
+ for i in 0..zip.len(){
+  let mut f=zip.by_index(i).map_err(|_|DENIED)?;
+  let name=f.name().to_owned();
+  if !FILES.contains(&name.as_str())||out.contains_key(&name)||f.is_dir()||f.size()==0||f.size()>32*1024||f.unix_mode().is_some_and(|m|m&0o170000!=0&&m&0o170000!=0o100000){return Err(DENIED.into())}
+  let mut data=Vec::new();(&mut f).take(32*1024+1).read_to_end(&mut data).map_err(|_|DENIED)?;
+  if data.len()>32*1024||data.len() as u64!=f.size(){return Err(DENIED.into())}
+  out.insert(name,data);
+ }
+ let manifest:Value=serde_json::from_slice(out.get("manifest.json").ok_or(DENIED)?).map_err(|_|DENIED)?;
+ if manifest!=json!({"manifest_version":3,"name":"Minternet owner IPC synthetic fixture","version":"1.0.0","side_panel":{"default_path":"panel.html"},"permissions":["tab.read"]}){return Err(DENIED.into())}
+ Ok(out)
+}
+fn stage_archive(root:&Path)->Result<PathBuf,String>{
+ let path=PathBuf::from(std::env::var_os("MINTERNET_ORIGIN_ARCHIVE").ok_or(DENIED)?);
+ let pin=std::env::var("MINTERNET_ORIGIN_ARCHIVE_SHA256").map_err(|_|DENIED)?;
+ if path.extension().and_then(|s|s.to_str())!=Some("mext")||fs::metadata(&path).map_err(|_|DENIED)?.len()>128*1024{return Err(DENIED.into())}
+ let bytes=fs::read(path).map_err(|_|DENIED)?;
+ let files=archive(&bytes,&pin)?;
+ // Exact reviewed archive independently pinned by workflow, not self hash.
+ let mut tampered=bytes.clone();tampered[0]^=1;
+ if archive(&tampered,&pin).is_ok()||archive(&bytes,&"0".repeat(64)).is_ok(){return Err(DENIED.into())}
+ let dir=root.join("owner-package");fs::create_dir(&dir).map_err(|_|DENIED)?;
+ for name in FILES{fs::write(dir.join(name),files.get(name).ok_or(DENIED)?).map_err(|_|DENIED)?}
+ log("owner-pin-tamper-wrong-pin-passed");Ok(dir)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request{op:String,epoch:String}
+fn parse_request(args:&ICoreWebView2WebMessageReceivedEventArgs)->Option<(String,Request)>{
+ let mut raw=PWSTR::null();unsafe{args.Source(&mut raw).ok()?};
+ let from=take(raw)?;
+ let mut raw=PWSTR::null();unsafe{args.WebMessageAsJson(&mut raw).ok()?};
+ let body=take(raw)?;if body.len()>512{return None}
+ let req=serde_json::from_str::<Request>(&body).ok()?;
+ if req.op!="read"||req.epoch.len()!=32||!req.epoch.bytes().all(|b|b.is_ascii_hexdigit()){return None}
+ Some((from,req))
+}
+fn take(raw:PWSTR)->Option<String>{
+ if raw.is_null(){return None}
+ let result=unsafe{raw.to_string().ok()};
+ unsafe{windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast()))};result
+}
+fn source(core:&ICoreWebView2)->Option<String>{let mut raw=PWSTR::null();unsafe{core.Source(&mut raw).ok()?};take(raw)}
+fn identity(core:&ICoreWebView2)->Option<usize>{core.cast::<IUnknown>().ok().map(|v|v.as_raw() as usize)}
+fn post(core:&ICoreWebView2,value:Value)->windows::core::Result<()>{unsafe{core.PostWebMessageAsJson(&HSTRING::from(value.to_string()))}}
+struct State{
+ marker:PathBuf,browser:Browser,opaque_tab:String,panel_id:Option<usize>,public_id:Option<usize>,
+ pending_nav:Option<u64>,epoch:Option<String>,old_epoch:Option<String>,expires:Instant,
+ navs:u8,first:bool,second:bool,frame_denied:bool,wrong_denied:bool,stale_denied:bool,revoked:bool,revoked_denied:bool,reload_requested:bool,complete:bool,
+}
+impl State{
+ fn new(marker:PathBuf)->Self{
+  let mut b=Browser::new();let id=b.add(false).unwrap();let tab=b.tabs.iter_mut().find(|t|t.id==id).unwrap();
+  tab.url=PUBLIC.into();tab.view=Some("owner-native-public".into());
+  Self{marker,browser:b,opaque_tab:new_sync_id(),panel_id:None,public_id:None,pending_nav:None,epoch:None,old_epoch:None,expires:Instant::now()+Duration::from_secs(90),navs:0,first:false,second:false,frame_denied:false,wrong_denied:false,stale_denied:false,revoked:false,revoked_denied:false,reload_requested:false,complete:false}
+ }
+ fn maybe_finish(&mut self,app:&AppHandle){
+  if !self.complete&&self.first&&self.second&&self.frame_denied&&self.wrong_denied&&self.stale_denied&&self.revoked&&self.revoked_denied&&self.navs>=2{
+   self.complete=true;let proof=json!({"ok":true,"owner_pin":true,"wrong_pin_denied":true,"tamper_denied":true,"native_sender":true,"frame_denied":true,"actual_public_view":true,"wrong_origin_denied":true,"reload_epoch":true,"stale_denied":true,"revoked_denied":true,"typed_read":true});
+   if fs::write(&self.marker,proof.to_string()).is_err(){log("proof-write-failed");app.exit(1);return}
+   log("all-proof-flags-written");let app=app.clone();std::thread::spawn(move||{std::thread::sleep(Duration::from_millis(500));app.exit(0);});
+  }
+ }
+ fn public_read(&self,app:&AppHandle)->Option<Value>{
+  let tab=self.browser.tabs.first()?;
+  if tab.private||tab.tor||tab.secret_id.is_some()||tab.url!=PUBLIC||tab.view.as_deref()!=Some("owner-native-public"){return None}
+  if app.get_webview("owner-native-public")?.url().ok()?.as_str()!=PUBLIC||!self.wrong_denied{return None}
+  Some(json!({"kind":"result","tabs":[{"id":self.opaque_tab,"origin":"https://owner-public.test"}]}))
+ }
+}
+fn register_panel(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
+ let id=identity(core).ok_or(DENIED)?;app.state::<Mutex<State>>().lock().map_err(|_|DENIED)?.panel_id=Some(id);
+ let owner=app.clone();let handler=NavigationStartingEventHandler::create(Box::new(move|sender,args|{
+  let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
+  if identity(&sender)!=Some(id){return Ok(())}
+  let mut nav=0;unsafe{args.NavigationId(&mut nav)?};
+  if let Ok(mut s)=owner.state::<Mutex<State>>().lock(){if let Some(epoch)=s.epoch.take(){s.old_epoch=Some(epoch)}s.pending_nav=Some(nav);log("native-navigation-invalidated-epoch");}
+  Ok(())
+ }));let mut token=0;unsafe{core.add_NavigationStarting(&handler,&mut token)}.map_err(|_|"register-start")?;
+ let owner=app.clone();let handler=NavigationCompletedEventHandler::create(Box::new(move|sender,args|{
+  let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
+  if identity(&sender)!=Some(id)||source(&sender).as_deref()!=Some(PANEL){return Ok(())}
+  let mut success=BOOL::default();let mut nav=0;
+  unsafe{args.IsSuccess(&mut success)?;args.NavigationId(&mut nav)?;}
+  if !success.as_bool(){return Ok(())}
+  let challenge={let managed=owner.state::<Mutex<State>>();let Ok(mut s)=managed.lock()else{return Ok(())};
+   if s.pending_nav!=Some(nav)||s.revoked||Instant::now()>=s.expires{return Ok(())}
+   s.pending_nav=None;s.navs=s.navs.saturating_add(1);s.epoch=Some(new_sync_id());
+   log("native-committed-fresh-epoch");
+   json!({"kind":"challenge","epoch":s.epoch,"stale":s.old_epoch})
+  };
+  post(&sender,challenge)?;Ok(())
+ }));let mut token=0;unsafe{core.add_NavigationCompleted(&handler,&mut token)}.map_err(|_|"register-complete")?;
+ let owner=app.clone();let frame_handler=FrameCreatedEventHandler::create(Box::new(move|sender,args|{
+  let (Some(sender),Some(args))=(sender,args)else{return Ok(())};if identity(&sender)!=Some(id){return Ok(())}
+  let frame=unsafe{args.Frame()?}.cast::<ICoreWebView2Frame2>()?;
+  let owner=owner.clone();let handler=FrameWebMessageReceivedEventHandler::create(Box::new(move|_,args|{
+   if let Some(args)=args{if let Some((from,_))=parse_request(&args){if from==FRAME{
+      if let Ok(mut s)=owner.state::<Mutex<State>>().lock(){s.frame_denied=true;log("native-frame-request-denied");s.maybe_finish(&owner);}
+   }}}
+   // No frame handler ever dispatches a tool or returns a capability.
+   Ok(())
+  }));let mut token=0;unsafe{frame.add_WebMessageReceived(&handler,&mut token)?};Ok(())
+ }));let mut token=0;unsafe{core.cast::<ICoreWebView2_4>().map_err(|_|DENIED)?.add_FrameCreated(&frame_handler,&mut token)}.map_err(|_|"register-frame")?;
+ let owner=app.clone();let handler=WebMessageReceivedEventHandler::create(Box::new(move|sender,args|{
+  let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
+  let Some((from,request))=parse_request(&args)else{return Ok(())};
+  if identity(&sender)!=Some(id)||from!=PANEL||source(&sender).as_deref()!=Some(PANEL){log("native-panel-sender-denied");return Ok(())}
+  let(mut response,mut reload)=(None,false);
+  {
+   let managed=owner.state::<Mutex<State>>();let Ok(mut s)=managed.lock()else{return Ok(())};
+   if s.panel_id!=Some(id)||Instant::now()>=s.expires||s.pending_nav.is_some(){return Ok(())}
+   if s.revoked{s.revoked_denied=true;log("native-revoked-request-denied");s.maybe_finish(&owner);return Ok(())}
+   if s.epoch.as_deref()!=Some(request.epoch.as_str()){
+    if s.old_epoch.as_deref()==Some(request.epoch.as_str())&&s.navs>=2{s.stale_denied=true;log("native-stale-request-denied")}
+    return Ok(())
+   }
+   if let Some(result)=s.public_read(&owner){
+    if s.navs==1{
+     if !s.first{s.first=true;log("native-first-scoped-read");response=Some(result)}
+     if s.frame_denied&&s.wrong_denied&&!s.reload_requested{s.reload_requested=true;reload=true}
+    }else if s.navs>=2&&s.stale_denied{
+     s.second=true;s.revoked=true;log("native-second-scoped-read-then-revoke");
+     response=Some(json!({"kind":"revoked"}));
+    }
+   }
+  }
+  if let Some(response)=response{post(&sender,response)?}
+  if reload{unsafe{sender.Reload()?}}
+  Ok(())
+ }));let mut token=0;unsafe{core.add_WebMessageReceived(&handler,&mut token)}.map_err(|_|"register-panel")?;
+ Ok(())
+}
+fn register_public(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
+ let id=identity(core).ok_or(DENIED)?;app.state::<Mutex<State>>().lock().map_err(|_|DENIED)?.public_id=Some(id);
+ let owner=app.clone();let handler=WebMessageReceivedEventHandler::create(Box::new(move|sender,args|{
+  if let(Some(sender),Some(args))=(sender,args){if let Some((from,_))=parse_request(&args){
+   if identity(&sender)==Some(id)&&from==PUBLIC&&source(&sender).as_deref()==Some(PUBLIC){
+    if let Ok(mut s)=owner.state::<Mutex<State>>().lock(){if s.public_id==Some(id){s.wrong_denied=true;log("native-public-wrong-origin-denied");s.maybe_finish(&owner);}}
+   }
+  }}
+  // Ordinary public tab has no tool dispatch, regardless of payload.
+  Ok(())
+ }));let mut token=0;unsafe{core.add_WebMessageReceived(&handler,&mut token)}.map_err(|_|"register-public")?;Ok(())
+}
+fn attach(app:&AppHandle,view:&Webview,folder:PathBuf,panel:bool)->Result<(),String>{
+ let owner=app.clone();
+ view.with_webview(move|native|{
+  let result=(||->Result<(),String>{
+   let core=unsafe{native.controller().CoreWebView2()}.map_err(|_|"core unavailable")?;
+   let folder=folder.to_str().ok_or(DENIED)?;
+   let(host,target)=if panel{("owner-extension.test",PANEL)}else{("owner-public.test",PUBLIC)};
+   let mapping=core.cast::<ICoreWebView2_3>().map_err(|_|"mapping unsupported")?;
+   unsafe{mapping.SetVirtualHostNameToFolderMapping(&HSTRING::from(host),&HSTRING::from(folder),COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY)}.map_err(|_|"mapping failed")?;
+   if panel{register_panel(&owner,&core)?}else{register_public(&owner,&core)?}
+   log(if panel{"native-panel-attached"}else{"native-public-attached"});
+   unsafe{core.Navigate(&HSTRING::from(target))}.map_err(|_|"navigate failed")?;
+   Ok(())
+  })();
+  if let Err(stage)=result{log(&stage);owner.exit(1)}
+ }).map_err(|_|"with-webview failed".into())
+}
+fn builder(label:&str,target:&'static str,root:&Path)->WebviewBuilder<tauri::Wry>{
+ WebviewBuilder::new(label,WebviewUrl::External(tauri::Url::parse("about:blank").unwrap())).data_directory(root.join(label))
+  .on_navigation(move|u|u.as_str()=="about:blank"||u.as_str()==target)
+  .on_new_window(|_,_|NewWindowResponse::Deny).on_permission_request(|_,_|PermissionResponse::Deny).disable_drag_drop_handler()
+}
+pub(super) fn run()->Result<(),String>{
+ if std::env::var("MINTERNET_OWNER_ORIGIN_FIXTURE").ok().as_deref()!=Some("synthetic-only"){return Err(DENIED.into())}
+ let runner=PathBuf::from(std::env::var_os("RUNNER_TEMP").ok_or(DENIED)?).canonicalize().map_err(|_|DENIED)?;
+ let marker=runner.join("owner-origin-proof.json");let trace=runner.join("owner-origin-trace.txt");
+ if marker.exists()||trace.exists(){return Err(DENIED.into())}TRACE.set(trace).map_err(|_|DENIED)?;
+ std::panic::set_hook(Box::new(|_|log("fixture-panic")));
+ let root=runner.join(format!("minternet-owner-origin-{}",new_sync_id()));fs::create_dir(&root).map_err(|_|DENIED)?;
+ let package=stage_archive(&root)?;
+ let public=root.join("ordinary-public");fs::create_dir(&public).map_err(|_|DENIED)?;
+ fs::write(public.join("public.html"),include_bytes!("../owner-origin-public/public.html")).map_err(|_|DENIED)?;
+ fs::write(public.join("public.js"),include_bytes!("../owner-origin-public/public.js")).map_err(|_|DENIED)?;
+ let data=root.clone();
+ tauri::Builder::default().manage(Mutex::new(State::new(marker)))
+  .setup(move|app|{
+   if app.config().identifier!="app.minternet.owneroriginfixture"{return Err(std::io::Error::other("wrong fixture config").into())}
+   let win=WindowBuilder::new(app,"owner-origin-window").title("Owner native origin fixture").inner_size(900.0,500.0).build()?;
+   let public_view=win.add_child(builder("owner-native-public",PUBLIC,&data),LogicalPosition::new(0.0,0.0),LogicalSize::new(450.0,500.0))?;
+   attach(app.handle(),&public_view,public.clone(),false).map_err(std::io::Error::other)?;
+   let panel_view=win.add_child(builder("owner-native-panel",PANEL,&data),LogicalPosition::new(450.0,0.0),LogicalSize::new(450.0,500.0))?;
+   attach(app.handle(),&panel_view,package.clone(),true).map_err(std::io::Error::other)?;
+   Ok(())
+  }).run(tauri::generate_context!("owner-origin-fixture/tauri.conf.json")).map_err(|_|DENIED.to_owned())?;
+ let _=fs::remove_dir_all(root);Ok(())
+}

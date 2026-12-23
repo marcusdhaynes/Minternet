@@ -1,0 +1,9 @@
+{
+  "$schema":"https://schema.tauri.app/config/2",
+  "productName":"Minternet Owner Origin Fixture",
+  "version":"0.0.1",
+  "identifier":"app.minternet.owneroriginfixture",
+  "build":{"frontendDist":"../owner-origin-bootstrap"},
+  "app":{"withGlobalTauri":false,"windows":[],"security":{"csp":"default-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'","capabilities":[{"identifier":"owner-origin-fixture-empty","local":true,"webviews":["owner-native-panel","owner-native-public"],"permissions":[]}]}},
+  "bundle":{"active":false,"icon":["../icons/icon.png","../icons/icon.ico","../icons/icon.icns"]}
+}
