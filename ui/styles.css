@@ -2875,3 +2875,17 @@ html.minternet-startup-armed .startup-curtain{
 
 /* Installed Marmaladeum launcher: immediately before Downloads. */
 .marmalade-extension-buttons{display:inline-flex;flex:none}.marmalade-extension-buttons[hidden],.marmalade-extension-popup[hidden]{display:none!important}.marmalade-extension-button img{width:19px;height:19px;object-fit:contain;border-radius:4px;pointer-events:none}.marmalade-extension-popup{position:fixed;z-index:10050;width:184px;padding:6px;display:grid;gap:4px;border:1px solid #66514a;border-radius:9px;background:#201a20;color:#f1e4db;box-shadow:0 6px 25px #0008}.marmalade-extension-popup button{font:inherit;text-align:left;color:inherit;background:#302729;border:1px solid #ffffff20;border-radius:6px;padding:8px;cursor:pointer}.marmalade-extension-popup button:hover:not(:disabled){border-color:#e8b17f}.marmalade-extension-popup button:disabled{opacity:.4;cursor:default}
+
+/* Expand pinned tabs to the user's configured normal tab width. */
+.tabs .tab.pinned-tab {
+  transition: width 160ms ease, min-width 160ms ease, max-width 160ms ease, flex-basis 160ms ease;
+}
+.tabs .tab.pinned-tab:hover {
+  flex-basis:var(--minternet-regular-tab-width)!important;
+  width:var(--minternet-regular-tab-width)!important;
+  min-width:var(--minternet-regular-tab-width)!important;
+  max-width:var(--minternet-regular-tab-width)!important;
+}
+.tabs .tab.pinned-tab:hover .tab-choose {flex:1 1 auto;min-width:0;justify-content:flex-start;gap:3px;}
+.tabs .tab.pinned-tab:hover .tab-text {display:block!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+@media(prefers-reduced-motion:reduce){.tabs .tab.pinned-tab{transition:none;}}
