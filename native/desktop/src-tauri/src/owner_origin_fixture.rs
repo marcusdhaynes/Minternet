@@ -56,9 +56,12 @@ struct Request{op:String,epoch:String}
 fn parse_request(args:&ICoreWebView2WebMessageReceivedEventArgs)->Option<(String,Request)>{
  let mut raw=PWSTR::null();unsafe{args.Source(&mut raw).ok()?};
  let from=take(raw)?;
- let mut raw=PWSTR::null();unsafe{args.WebMessageAsJson(&mut raw).ok()?};
- let body=take(raw)?;if body.len()>512{return None}
- let req=serde_json::from_str::<Request>(&body).ok()?;
+ let mut raw=PWSTR::null();unsafe{args.TryGetWebMessageAsString(&mut raw).ok()?};
+ let envelope=take(raw)?;if envelope.len()>512{return None}
+ // Wry 0.58.2's preceding top-level native handler expects a string. Use a
+ // dedicated non-invoke prefix and exact typed schema, never a generic dispatcher.
+ let body=envelope.strip_prefix("minternet-owner-origin-fixture:")?;
+ let req=serde_json::from_str::<Request>(body).ok()?;
  if req.op!="read"||req.epoch.len()!=32||!req.epoch.bytes().all(|b|b.is_ascii_hexdigit()){return None}
  Some((from,req))
 }
