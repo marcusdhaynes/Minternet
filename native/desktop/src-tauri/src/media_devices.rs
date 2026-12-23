@@ -510,23 +510,12 @@ pub fn attach(app:&AppHandle,id:u32,view:&tauri::Webview,private:bool){
                 if unsafe{args.WebMessageAsJson(&mut data)}.is_err(){return Ok(());}
                 let payload=from_wide(data);
                 if payload.len()>22000{return Ok(());}
-                // Wry's WebMessageReceived IPC handler expects strings. The
-                // Watch Together protocol therefore uses a JSON-encoded string.
-                // Only unwrap strings belonging to this narrow bridge; normal
-                // Tauri invoke messages and all other IPC are left untouched.
-                let Ok(mut message)=serde_json::from_str::<Value>(&payload)else{return Ok(())};
-                if let Some(encoded)=message.as_str(){
-                    let Ok(inner)=serde_json::from_str::<Value>(encoded)else{return Ok(())};
-                    if inner.get("minternetMarmalade").and_then(Value::as_i64)!=Some(1){return Ok(());}
-                    message=inner;
-                }
-                if message.get("minternetMarmalade").and_then(Value::as_i64)==Some(1){
-                    let mut sender=PWSTR::null();
-                    if unsafe{args.Source(&mut sender)}.is_ok(){
-                        crate::marmalade_watch::message(&telemetry_app,id,&from_wide(sender),message);
-                    }
-                    return Ok(());
-                }
+                // This receiver owns media telemetry only. Watch Together
+                // has its own per-WebView receiver (marmalade_watch::attach),
+                // which validates the exact top-level URL and dispatches
+                // outside the COM callback. Never forward its messages here:
+                // doing so duplicates every offer, answer and acknowledgement.
+                let Ok(message)=serde_json::from_str::<Value>(&payload)else{return Ok(())};
                 if message.get("minternetMedia").and_then(Value::as_i64)!=Some(1){
                     return Ok(());
                 }
