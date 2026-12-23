@@ -933,6 +933,30 @@ struct LayoutCache {
     shown: HashSet<String>,
     bookmark_bar_visible: bool,
     overlay_open: bool,
+    // Downloads own their native surface lifetime independently of generic
+    // popup dismissals, including asynchronous autofill/history commands.
+    downloads_overlay_open: bool,
+}
+impl LayoutCache {
+    fn any_overlay_open(&self)->bool {
+        self.overlay_open || self.downloads_overlay_open
+    }
+}
+#[cfg(test)]
+#[test]
+fn downloads_overlay_lease_is_independent() {
+    let mut cache=LayoutCache::default();
+    assert!(!cache.any_overlay_open());
+    cache.downloads_overlay_open=true;
+    cache.overlay_open=true;
+    cache.overlay_open=false;
+    assert!(cache.any_overlay_open());
+    cache.downloads_overlay_open=false;
+    assert!(!cache.any_overlay_open());
+    cache.overlay_open=true;
+    cache.downloads_overlay_open=true;
+    cache.downloads_overlay_open=false;
+    assert!(cache.any_overlay_open());
 }
 
 fn new_sync_id()->String {
@@ -2614,7 +2638,7 @@ fn refresh_layout(app: &tauri::AppHandle) {
     let (bar_visible, overlay_open) = {
         let cache = app.state::<Mutex<LayoutCache>>();
         let Ok(state) = cache.lock() else { return };
-        (state.bookmark_bar_visible, state.overlay_open)
+        (state.bookmark_bar_visible, state.any_overlay_open())
     };
     let top = CHROME + if bar_visible { BOOKMARK_BAR } else { 0.0 }
         + if find_visible(app) {FIND_BAR} else {0.0};
@@ -2691,7 +2715,7 @@ fn refresh_layout(app: &tauri::AppHandle) {
     // be retried on the next resize/tab switch, never permanently skipped.
     let cache = app.state::<Mutex<LayoutCache>>();
     if let Ok(mut state) = cache.lock() {
-        if state.bookmark_bar_visible == bar_visible && state.overlay_open == overlay_open {
+        if state.bookmark_bar_visible == bar_visible && state.any_overlay_open() == overlay_open {
             state.size_and_home = if applied {Some(signature)} else {None};
         }
     };
@@ -3061,7 +3085,7 @@ fn reconcile_visible_child_bounds(app:&tauri::AppHandle)->bool {
     let (bar_visible,overlay_open)={
         let cache=app.state::<Mutex<LayoutCache>>();
         let Ok(value)=cache.lock() else{return false};
-        (value.bookmark_bar_visible,value.overlay_open)
+        (value.bookmark_bar_visible,value.any_overlay_open())
     };
     let top=CHROME+if bar_visible {BOOKMARK_BAR} else {0.0}
         +if find_visible(app){FIND_BAR}else{0.0};
@@ -8081,7 +8105,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                     // Reveal the underlying site before entering the OS
                     // drag loop so browser upload targets can receive files.
                     if let Ok(mut layout)=handle.state::<Mutex<LayoutCache>>().lock(){
-                        layout.overlay_open=false;layout.size_and_home=None;
+                        layout.downloads_overlay_open=false;layout.size_and_home=None;
                     }
                     display_active(&handle);
                     // Revalidate by ID at the moment of dispatch.
@@ -8886,12 +8910,19 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             display_active(&app);
             return Ok(json!({"ok": true}));
         }
-        "chrome-overlay" => {
+        "chrome-overlay" | "downloads-overlay" => {
+            if name=="downloads-overlay" && webview.label()!="chrome"{
+                return Err("Downloads overlay belongs to trusted browser chrome".into());
+            }
             let open = value.as_bool().ok_or("Overlay setting must be true or false")?;
             {
                 let cache = app.state::<Mutex<LayoutCache>>();
                 let mut state = cache.lock().map_err(|e| e.to_string())?;
-                state.overlay_open = open;
+                if name=="downloads-overlay"{
+                    state.downloads_overlay_open = open;
+                }else{
+                    state.overlay_open = open;
+                }
                 state.size_and_home = None;
             }
             display_active(&app);

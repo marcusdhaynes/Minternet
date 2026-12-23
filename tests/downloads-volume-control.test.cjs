@@ -93,3 +93,71 @@ test('trusted in-page gesture retries a pre-gesture pending AudioContext resume'
   handlers.pointerdown({type:'pointerdown',isTrusted:true});
   assert.equal(resumes,2);
 });
+
+test('downloads lease survives unrelated history/form-suggestion close and native reconcile until explicit dismissal',async()=>{
+  const body=new Element('body'),button=new Element('button'),badge=new Element('span');
+  const controls={downloadsButton:button,downloadsBadge:badge,back:new Element('button'),forward:new Element('button')};
+  const listeners={},keys={},calls=[],classes=new Map();
+  let generic=false,downloads=false,height=74;
+  const reconcile=()=>height=generic||downloads?669:74;
+  const document={body,documentElement:{classList:{toggle:(name,on)=>classes.set(name,on)}},
+    createElement:t=>new Element(t),getElementById:id=>controls[id]||null,
+    addEventListener:(name,cb)=>{keys[name]=cb;},removeEventListener:(name)=>{delete keys[name];}};
+  const window={__TAURI__:{event:{listen:async()=>()=>{}},core:{invoke:async(name,args)=>{
+    if(name!=='browser_action')return {tabs:[]};
+    calls.push(args);
+    if(args.name==='chrome-overlay'){generic=args.value;reconcile();}
+    if(args.name==='downloads-overlay'){downloads=args.value;reconcile();}
+    if(args.name==='downloads-list')return [{id:17,name:'synthetic.txt',status:'completed'}];
+    return {ok:true};
+  }}},addEventListener:(name,cb)=>{(listeners[name]??=[]).push(cb);}};
+  const context={window,document,innerWidth:670,innerHeight:669,setInterval(){},setTimeout(){},clearTimeout(){},localStorage:{getItem(){return null;}}};
+  vm.runInNewContext(read('ui/native-bridge.js'),context);
+  vm.runInNewContext(read('ui/downloads-ui.js'),context);
+  vm.runInNewContext(read('ui/navigation-history-ui.js'),context);
+  vm.runInNewContext(read('ui/form-suggestions.js'),context);
+  await tick();
+  button.fire('click');await tick();
+  assert.equal(button.attributes['aria-expanded'],'true');
+  assert.equal(height,669);
+  assert.equal(body.querySelector('.downloads-entries').children[0].dataset.downloadId,'17');
+  window.minternetNavigationHistory.close();
+  window.minternetFormSuggestions.close();
+  await tick();
+  reconcile(); // model the periodic native bounds check
+  assert.equal(height,669);
+  assert.equal(classes.get('minternet-overlay-active'),true);
+  assert.equal(body.querySelector('.downloads-popup')!==null,true);
+  assert.equal(calls.filter(x=>x.name==='chrome-overlay'&&x.value===false).length,2);
+  button.fire('click');await tick();
+  assert.equal(button.attributes['aria-expanded'],'false');
+  assert.equal(height,74);
+  assert.equal(classes.get('minternet-overlay-active'),false);
+  assert.equal(body.querySelector('.downloads-popup'),null);
+  // The downloads lease must likewise not close another legitimate overlay.
+  await window.minternet.command('chrome-overlay',true);
+  button.fire('click');await tick();button.fire('click');await tick();
+  assert.equal(height,669);
+  assert.equal(classes.get('minternet-overlay-active'),true);
+  await window.minternet.command('chrome-overlay',false);
+  button.fire('click');await tick();
+  listeners.blur.forEach(fn=>fn());await tick();
+  assert.equal(height,74);
+  assert.equal(body.querySelector('.downloads-popup'),null);
+});
+test('both native layout paths and trusted drag release share download lease semantics',()=>{
+  const source=read('native/desktop/src-tauri/src/main.rs');
+  assert.match(source,/fn any_overlay_open[^}]+self\.overlay_open \|\| self\.downloads_overlay_open/);
+  const refresh=source.slice(source.indexOf('fn refresh_layout('),source.indexOf('struct StartupPresentation'));
+  const periodic=source.slice(source.indexOf('fn reconcile_visible_child_bounds('),source.indexOf('fn schedule_startup_bounds_reconciliation('));
+  assert.match(refresh,/state\.any_overlay_open\(\)/);
+  assert.match(refresh,/state\.any_overlay_open\(\) == overlay_open/);
+  assert.match(periodic,/value\.any_overlay_open\(\)/);
+  assert.match(periodic,/if home\|\|overlay_open \{height\}else\{top\.min\(height\)\}/);
+  const command=source.slice(source.indexOf('"chrome-overlay" | "downloads-overlay" =>'),source.indexOf('"split-status" =>'));
+  assert.match(command,/name=="downloads-overlay" && webview\.label\(\)!="chrome"/);
+  assert.match(command,/state\.downloads_overlay_open = open;\s*\}else\{\s*state\.overlay_open = open;/);
+  const drag=source.slice(source.indexOf('"downloads-drag" =>'),source.indexOf('"downloads-open"'));
+  assert.match(drag,/layout\.downloads_overlay_open=false;layout\.size_and_home=None/);
+  assert.doesNotMatch(drag,/layout\.overlay_open=false/);
+});

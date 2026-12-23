@@ -8,6 +8,15 @@
   if(!api||!button||!badge)return;
   let entries=[],panel=null,refreshing=false,activeProgress=false,dragPending=false;
   let acknowledging=false,ackPending=false;
+  let opening=false,generation=0,overlayQueue=Promise.resolve();
+  // Serialize only this panel's native lease. A stale close/open response
+  // must not undo a later click or let other popups shrink the WebView.
+  function overlay(open){
+    if(!window.__TAURI__)return Promise.resolve({ok:true});
+    const next=overlayQueue.then(()=>command('downloads-overlay',open));
+    overlayQueue=next.catch(()=>{});
+    return next;
+  }
   const command=(name,value)=>api.command(name,value);
   async function fileAction(name,id){
     try{
@@ -16,12 +25,13 @@
     }catch(error){window.minternetToast?.(String(error?.message||error));}
   }
   function close(){
-    if(!panel)return;
-    panel.remove();panel=null;dragPending=false;
+    if(!panel&&!opening)return;
+    generation++;opening=false;
+    panel?.remove();panel=null;dragPending=false;
     button.setAttribute('aria-expanded','false');
     document.removeEventListener('pointerdown',outside,true);
     document.removeEventListener('keydown',key,true);
-    if(window.__TAURI__)void command('chrome-overlay',false);
+    void overlay(false).catch(()=>{});
   }
   function outside(event){
     if(panel&&!panel.contains(event.target)&&!button.contains(event.target))close();
@@ -210,11 +220,20 @@
     panel.style.top=Math.min(innerHeight-box.height-4,rect.bottom+5)+'px';
   }
   async function open(){
-    if(panel){close();return;}
+    if(panel||opening){close();return;}
+    opening=true;
+    const token=++generation;
     // Clear existing notifications *persistently* on every open,
     // including those restored from an earlier browsing session.
     await acknowledgeDownloads();
-    if(window.__TAURI__)await command('chrome-overlay',true);
+    if(token!==generation)return;
+    let expanded;
+    try{expanded=await overlay(true);}
+    catch(error){if(token===generation){close();window.minternetToast?.(String(error));}return;}
+    if(token!==generation)return;
+    if(expanded?.message||expanded?.ok===false){
+      close();window.minternetToast?.(expanded.message||'Could not open downloads');return;
+    }
     const host=document.createElement('section');
     host.className='system-popup-root minternet-context-menu downloads-popup';
     host.id='downloadsPopup';
@@ -245,7 +264,7 @@
     footer.append(footerLabel,openFolder);
     host.append(header,list,footer);
     document.body.append(host);
-    panel=host;button.setAttribute('aria-expanded','true');
+    opening=false;panel=host;button.setAttribute('aria-expanded','true');
     position();render();
     document.addEventListener('pointerdown',outside,true);
     document.addEventListener('keydown',key,true);
@@ -254,7 +273,11 @@
     position();
   }
   button.addEventListener('click',()=>{void open();});
-  window.addEventListener('blur',()=>{if(panel)close();});
+  window.addEventListener('blur',close);
+  window.addEventListener('pagehide',close);
+  // A reused chrome controller after page reload cannot inherit a lease
+  // from the previous DOM. Native process/window teardown drops the cache.
+  void overlay(false).catch(()=>{});
   if(window.__TAURI__?.event?.listen){
     window.__TAURI__.event.listen('minternet:download-blocked',event=>{
       // Make silent native failures visible without showing approval dialogs.

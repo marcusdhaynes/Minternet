@@ -22,6 +22,7 @@ if (window.__TAURI__ && !window.minternet) {
     }).catch(()=>{popupListenerStarted=false;});
   }
   ensurePopupListener();
+  let genericOverlayOpen=false,downloadsOverlayOpen=false;
   window.minternet={
     command:async (name,value)=>{
       try {
@@ -32,7 +33,12 @@ if (window.__TAURI__ && !window.minternet) {
           : value===undefined?null:value;
         // A native transparent chrome WebView remains over the live page while
         // menus are open. Never blur, hide, or replace the underlying webpage.
-        if(name==='chrome-overlay')document.documentElement.classList.toggle('minternet-overlay-active',Boolean(payload));
+        if(name==='chrome-overlay'||name==='downloads-overlay'){
+          if(name==='downloads-overlay')downloadsOverlayOpen=Boolean(payload);
+          else genericOverlayOpen=Boolean(payload);
+          document.documentElement.classList.toggle('minternet-overlay-active',
+            genericOverlayOpen||downloadsOverlayOpen);
+        }
         return await api.core.invoke('browser_action',{name,value:payload});
       }
       catch(err){ return {message:String(err)}; }

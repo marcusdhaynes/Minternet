@@ -144,6 +144,20 @@ jobs:
           "Minternet standalone EXE: $bytes bytes" >> $env:GITHUB_STEP_SUMMARY
           if ($bytes -ge 50000000) { throw "Portable executable exceeds 50,000,000 bytes" }
           Copy-Item $files[0].FullName "Minternet-Portable-x64.exe"
+      # Run on the fresh hosted runner BEFORE any other smoke launches a
+      # site or creates a Minternet profile. A failed exact-download proof
+      # must block the package, artifact upload and release publication.
+      - name: Qualify exact built EXE actual download open and OS file-copy drag
+        id: native_download
+        timeout-minutes: 15
+        shell: pwsh
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          node --test tests/native-download-ci/harness.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Native download harness guard regression' }
+          & ./tests/native-download-ci/run.ps1
       - name: Verify native media asset playback in actual Windows WebView2
         shell: pwsh
         run: |
@@ -1090,6 +1104,8 @@ jobs:
       - name: Package verified and versioned portable EXE
         id: package
         shell: pwsh
+        env:
+          QUALIFIED_DOWNLOAD_SHA256: ${{ steps.native_download.outputs.sha256 }}
         run: |
           $ErrorActionPreference = "Stop"
           $config = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
@@ -1112,6 +1128,9 @@ jobs:
             throw "Portable EXE size outside the 100 KB to 50 MB bounds: $size"
           }
           $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($env:QUALIFIED_DOWNLOAD_SHA256 -notmatch '^[0-9a-f]{64}$' -or $hash -ne $env:QUALIFIED_DOWNLOAD_SHA256) {
+            throw 'Release candidate does not match exact executable qualified by actual OS download gate'
+          }
           "$hash  $exeName" | Set-Content -Encoding ascii (Join-Path $destinationDir "SHA256SUMS.txt")
           "version_label=$label" >> $env:GITHUB_OUTPUT
           "artifact_name=$artifactName" >> $env:GITHUB_OUTPUT
