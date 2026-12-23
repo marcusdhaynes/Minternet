@@ -3,11 +3,14 @@
   // No bridge outside this owner's static fixture. Epochs are native challenge
   // values, not credentials. Stale replay is deliberately synthetic.
   const bridge=window.chrome?.webview;
-  if(!bridge)return;
+  if(!bridge){document.title='fixture:ipc-missing';return;}
+  document.title='fixture:panel-script-ready';
   let epoch=null, timer=null;
+  let attempts=0;const probe=setInterval(()=>{if(++attempts>=30){clearInterval(probe);return;}if(!epoch)bridge.postMessage({op:'read',epoch:'00000000000000000000000000000000'});},350);
   bridge.addEventListener('message',({data})=>{
     if(data?.kind==='challenge'&&typeof data.epoch==='string'){
-      epoch=data.epoch;
+      if(epoch===data.epoch)return;
+      epoch=data.epoch;clearInterval(probe);
       if(typeof data.stale==='string')bridge.postMessage({op:'read',epoch:data.stale});
       bridge.postMessage({op:'read',epoch});
       clearInterval(timer);timer=setInterval(()=>bridge.postMessage({op:'read',epoch}),250);

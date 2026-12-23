@@ -42,11 +42,11 @@ jobs:
             $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($content))).ToLowerInvariant()
             if ($actual -ne $expected) { throw "Unexpected source $path" }
           }
-          Verify-Source 'src-tauri/src/owner_origin_fixture.rs' 'd7c0d3ed2e6a71c92de68668b2f728ecebb53ef43b853a91ea47b0a3f0d30404'
+          Verify-Source 'src-tauri/src/owner_origin_fixture.rs' 'b2c6415e7d48a5b986f11c1e3df9f157f6c69e2f6065d8e8f239bdae55f5090e'
           Verify-Source 'src-tauri/owner-origin-fixture/tauri.conf.json' '06e716fde173a20e73c5ceea78bf311ade80920e941be5f1746e8b32ab1bb66b'
           Verify-Source 'owner-origin-package/panel.html' 'd72334ea3966deaffd2bc998ee82889a47a3817d7d2a87b47345a540b8f6e1e3'
-          Verify-Source 'owner-origin-package/frame.js' 'b652a0e49010a32b9df08e160685d1c1e8e45d6bedc8def666930af126795665'
-          Verify-Source 'owner-origin-package/panel.js' '88bf5f59a1fd6dbe7c2d92b66592af226eb900f18f98b4e9cc8b10a04bdb8f81'
+          Verify-Source 'owner-origin-package/frame.js' '9fdf0f49f3869af109dc7c69e8ee6f18b01846afad6cbcf68a398df67f3870c5'
+          Verify-Source 'owner-origin-package/panel.js' 'b0acc77358f0a986731fefa0fb813a5a3f3f582987659558a0e385483a71224d'
           Verify-Source 'owner-origin-package/frame.html' 'ebc0c7db728a118be7848c18bd6701c87717315d6e48ce40161e0e26257f4943'
           Verify-Source 'owner-origin-package/manifest.json' '711fa1418d9e67116d798e8f0e1f6bd45475b05ccce67d8abc1ce83fdaa51751'
           Verify-Source 'src-tauri/owner-origin-public/public.html' '8ea5cd0db1456963128c1d2e40074316dc781da0a6d0e7bc1e9b160a83e3f5bc'

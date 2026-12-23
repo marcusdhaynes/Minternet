@@ -72,14 +72,14 @@ fn identity(core:&ICoreWebView2)->Option<usize>{core.cast::<IUnknown>().ok().map
 fn post(core:&ICoreWebView2,value:Value)->windows::core::Result<()>{unsafe{core.PostWebMessageAsJson(&HSTRING::from(value.to_string()))}}
 struct State{
  marker:PathBuf,browser:Browser,opaque_tab:String,panel_id:Option<usize>,public_id:Option<usize>,
- pending_nav:Option<u64>,epoch:Option<String>,old_epoch:Option<String>,expires:Instant,
+ public_pending:Option<u64>,public_live:bool,panel_seen:bool,public_seen:bool,pending_nav:Option<u64>,epoch:Option<String>,old_epoch:Option<String>,expires:Instant,
  navs:u8,first:bool,second:bool,frame_denied:bool,wrong_denied:bool,stale_denied:bool,revoked:bool,revoked_denied:bool,reload_requested:bool,complete:bool,
 }
 impl State{
  fn new(marker:PathBuf)->Self{
   let mut b=Browser::new();let id=b.add(false).unwrap();let tab=b.tabs.iter_mut().find(|t|t.id==id).unwrap();
   tab.url=PUBLIC.into();tab.view=Some("owner-native-public".into());
-  Self{marker,browser:b,opaque_tab:new_sync_id(),panel_id:None,public_id:None,pending_nav:None,epoch:None,old_epoch:None,expires:Instant::now()+Duration::from_secs(90),navs:0,first:false,second:false,frame_denied:false,wrong_denied:false,stale_denied:false,revoked:false,revoked_denied:false,reload_requested:false,complete:false}
+  Self{marker,browser:b,opaque_tab:new_sync_id(),panel_id:None,public_id:None,public_pending:None,public_live:false,panel_seen:false,public_seen:false,pending_nav:None,epoch:None,old_epoch:None,expires:Instant::now()+Duration::from_secs(90),navs:0,first:false,second:false,frame_denied:false,wrong_denied:false,stale_denied:false,revoked:false,revoked_denied:false,reload_requested:false,complete:false}
  }
  fn maybe_finish(&mut self,app:&AppHandle){
   if !self.complete&&self.first&&self.second&&self.frame_denied&&self.wrong_denied&&self.stale_denied&&self.revoked&&self.revoked_denied&&self.navs>=2{
@@ -91,7 +91,9 @@ impl State{
  fn public_read(&self,app:&AppHandle)->Option<Value>{
   let tab=self.browser.tabs.first()?;
   if tab.private||tab.tor||tab.secret_id.is_some()||tab.url!=PUBLIC||tab.view.as_deref()!=Some("owner-native-public"){return None}
-  if app.get_webview("owner-native-public")?.url().ok()?.as_str()!=PUBLIC||!self.wrong_denied{return None}
+  // The actual public controller establishes Source and matching completed navigation in its own native callbacks; every new navigation immediately invalidates the proof. Never synchronously dispatch to a second WebView under this COM callback/state lock.
+  if !self.public_live||!self.wrong_denied{return None}
+  let _=app;
   Some(json!({"kind":"result","tabs":[{"id":self.opaque_tab,"origin":"https://owner-public.test"}]}))
  }
 }
@@ -116,7 +118,7 @@ fn register_panel(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
    log("native-committed-fresh-epoch");
    json!({"kind":"challenge","epoch":s.epoch,"stale":s.old_epoch})
   };
-  post(&sender,challenge)?;Ok(())
+  match post(&sender,challenge){Ok(())=>log("native-challenge-posted"),Err(_)=>log("native-challenge-post-failed")};Ok(())
  }));let mut token=0;unsafe{core.add_NavigationCompleted(&handler,&mut token)}.map_err(|_|"register-complete")?;
  let owner=app.clone();let frame_handler=FrameCreatedEventHandler::create(Box::new(move|sender,args|{
   let (Some(sender),Some(args))=(sender,args)else{return Ok(())};if identity(&sender)!=Some(id){return Ok(())}
@@ -131,18 +133,19 @@ fn register_panel(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
  }));let mut token=0;unsafe{core.cast::<ICoreWebView2_4>().map_err(|_|DENIED)?.add_FrameCreated(&frame_handler,&mut token)}.map_err(|_|"register-frame")?;
  let owner=app.clone();let handler=WebMessageReceivedEventHandler::create(Box::new(move|sender,args|{
   let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
-  let Some((from,request))=parse_request(&args)else{return Ok(())};
+  let Some((from,request))=parse_request(&args)else{log("native-panel-parse-denied");return Ok(())};
   if identity(&sender)!=Some(id)||from!=PANEL||source(&sender).as_deref()!=Some(PANEL){log("native-panel-sender-denied");return Ok(())}
   let(mut response,mut reload)=(None,false);
   {
    let managed=owner.state::<Mutex<State>>();let Ok(mut s)=managed.lock()else{return Ok(())};
+   if !s.panel_seen{s.panel_seen=true;log("native-panel-top-message-observed");}
    if s.panel_id!=Some(id)||Instant::now()>=s.expires||s.pending_nav.is_some(){return Ok(())}
    if s.revoked{s.revoked_denied=true;log("native-revoked-request-denied");s.maybe_finish(&owner);return Ok(())}
    if s.epoch.as_deref()!=Some(request.epoch.as_str()){
-    if s.old_epoch.as_deref()==Some(request.epoch.as_str())&&s.navs>=2{s.stale_denied=true;log("native-stale-request-denied")}
-    return Ok(())
-   }
-   if let Some(result)=s.public_read(&owner){
+    if s.old_epoch.as_deref()==Some(request.epoch.as_str())&&s.navs>=2{s.stale_denied=true;log("native-stale-request-denied");return Ok(())}
+    // Fixed invalid probe only requests redelivery of an already-committed native challenge; never records a read/grant.
+    if request.epoch=="00000000000000000000000000000000"&&s.epoch.is_some(){response=Some(json!({"kind":"challenge","epoch":s.epoch,"stale":s.old_epoch}));log("native-challenge-redelivery");}
+   }else if let Some(result)=s.public_read(&owner){
     if s.navs==1{
      if !s.first{s.first=true;log("native-first-scoped-read");response=Some(result)}
      if s.frame_denied&&s.wrong_denied&&!s.reload_requested{s.reload_requested=true;reload=true}
@@ -160,12 +163,18 @@ fn register_panel(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
 }
 fn register_public(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
  let id=identity(core).ok_or(DENIED)?;app.state::<Mutex<State>>().lock().map_err(|_|DENIED)?.public_id=Some(id);
+ let owner=app.clone();let start=NavigationStartingEventHandler::create(Box::new(move|sender,args|{
+  if let(Some(sender),Some(args))=(sender,args){if identity(&sender)==Some(id){let mut nav=0;unsafe{args.NavigationId(&mut nav)?};if let Ok(mut s)=owner.state::<Mutex<State>>().lock(){s.public_live=false;s.wrong_denied=false;s.public_pending=Some(nav);log("native-public-navigation-invalidated");}}}Ok(())
+ }));let mut token=0;unsafe{core.add_NavigationStarting(&start,&mut token)}.map_err(|_|"register-public-start")?;
+ let owner=app.clone();let completed=NavigationCompletedEventHandler::create(Box::new(move|sender,args|{
+  if let(Some(sender),Some(args))=(sender,args){if identity(&sender)==Some(id){let mut nav=0;let mut success=BOOL::default();unsafe{args.NavigationId(&mut nav)?;args.IsSuccess(&mut success)?};let exact=source(&sender).as_deref()==Some(PUBLIC);if let Ok(mut s)=owner.state::<Mutex<State>>().lock(){s.public_live=success.as_bool()&&exact&&s.public_pending==Some(nav);s.public_pending=None;log(if s.public_live{"native-public-committed"}else{"native-public-commit-denied"});}}}Ok(())
+ }));let mut token=0;unsafe{core.add_NavigationCompleted(&completed,&mut token)}.map_err(|_|"register-public-complete")?;
  let owner=app.clone();let handler=WebMessageReceivedEventHandler::create(Box::new(move|sender,args|{
   if let(Some(sender),Some(args))=(sender,args){if let Some((from,_))=parse_request(&args){
    if identity(&sender)==Some(id)&&from==PUBLIC&&source(&sender).as_deref()==Some(PUBLIC){
-    if let Ok(mut s)=owner.state::<Mutex<State>>().lock(){if s.public_id==Some(id){s.wrong_denied=true;log("native-public-wrong-origin-denied");s.maybe_finish(&owner);}}
+    if let Ok(mut s)=owner.state::<Mutex<State>>().lock(){if !s.public_seen{s.public_seen=true;log("native-public-top-message-observed");}if s.public_id==Some(id)&&s.public_live&&!s.wrong_denied{s.wrong_denied=true;log("native-public-wrong-origin-denied");s.maybe_finish(&owner);}}
    }
-  }}
+  }else{log("native-public-parse-denied");}}
   // Ordinary public tab has no tool dispatch, regardless of payload.
   Ok(())
  }));let mut token=0;unsafe{core.add_WebMessageReceived(&handler,&mut token)}.map_err(|_|"register-public")?;Ok(())
@@ -190,6 +199,7 @@ fn attach(app:&AppHandle,view:&Webview,folder:PathBuf,panel:bool)->Result<(),Str
 fn builder(label:&str,target:&'static str,root:&Path)->WebviewBuilder<tauri::Wry>{
  WebviewBuilder::new(label,WebviewUrl::External(tauri::Url::parse("about:blank").unwrap())).data_directory(root.join(label))
   .on_navigation(move|u|u.as_str()=="about:blank"||u.as_str()==target)
+  .on_document_title_changed(move|_,title|{if title=="fixture:panel-script-ready"{log("panel-script-ready")}else if title=="fixture:public-script-ready"{log("public-script-ready")}else if title=="fixture:ipc-missing"{log("fixture-ipc-missing")}})
   .on_new_window(|_,_|NewWindowResponse::Deny).on_permission_request(|_,_|PermissionResponse::Deny).disable_drag_drop_handler()
 }
 pub(super) fn run()->Result<(),String>{
