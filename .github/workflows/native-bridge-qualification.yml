@@ -1,0 +1,69 @@
+name: Isolated native extension bridge model qualification
+on:
+  push:
+    branches: ['verify/meta-muse-native-bridge']
+    paths:
+      - 'native/desktop/src-tauri/src/extension_browser_bridge.rs'
+      - '.github/workflows/native-bridge-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-bridge-verification-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows-model:
+    if: github.ref == 'refs/heads/verify/meta-muse-native-bridge'
+    runs-on: windows-latest
+    timeout-minutes: 85
+    defaults:
+      run:
+        working-directory: native/desktop
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+      - name: Confirm scope and exact isolated source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          $source = 'src-tauri/src/extension_browser_bridge.rs'
+          $content = [System.IO.File]::ReadAllText((Resolve-Path $source).Path).Replace([string][char]13 + [char]10, [string][char]10)
+          $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($content))).ToLowerInvariant()
+          if ($sha -ne '45f87b46939220cdd4930c9928d74a46026b91c291af15f979b08198a50f2fdc') { throw 'Unexpected bridge source' }
+          $entry = (Resolve-Path 'src-tauri/src/main.rs').Path
+          $entryCode = [System.IO.File]::ReadAllText($entry)
+          $pattern = '(?m)^mod extension_companion;(?=\r?$)'
+          if ([regex]::Matches($entryCode,$pattern).Count -ne 1 -or $entryCode.Contains('mod extension_browser_bridge;')) { throw 'Unexpected production entry point' }
+          # Temporarily register the module solely in this disposable test checkout.
+          $entryCode = [regex]::Replace($entryCode,$pattern,"mod extension_companion;`nmod extension_browser_bridge;")
+          [System.IO.File]::WriteAllText($entry,$entryCode,[Text.UTF8Encoding]::new($false))
+          if (!(Select-String -Path $entry -Pattern '^mod extension_browser_bridge;$' -Quiet)) { throw 'Test module missing' }
+          "Verified exact checkout: $env:GITHUB_SHA, native bridge: $sha" >> $env:GITHUB_STEP_SUMMARY
+      - name: Compile actual Windows native application test target and run isolated model tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --manifest-path src-tauri/Cargo.toml --release extension_browser_bridge::tests:: -- --test-threads=1 --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/native-bridge-model.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Rust compilation or bridge model test failed' }
+          $report = Get-Content "$env:RUNNER_TEMP/native-bridge-model.txt" -Raw
+          foreach ($test in @('real_browser_model_scope_and_redaction','exact_proposal_local_approval_generation_binding_and_revoke','deny_model_live_mismatch_missing_document_and_wildcard')) {
+            if ($report -notmatch ("test extension_browser_bridge::tests::" + $test + " \.\.\. ok")) { throw "Missing successful expected test: $test" }
+          }
+          if ($report -notmatch 'test result: ok\. 3 passed; 0 failed; 0 ignored') { throw 'Unexpected test count' }
+          "PASS: Windows native compile + 3/3 real Browser model tests. No app launch, profile, vendor account, RPC, release or runtime WebView proof." >> $env:GITHUB_STEP_SUMMARY
+      - name: Preserve diagnostic output only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolated-native-bridge-model-log
+          path: ${{ runner.temp }}/native-bridge-model.txt
+          if-no-files-found: ignore
+          retention-days: 3
