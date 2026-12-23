@@ -194,20 +194,32 @@ jobs:
           git -C $watchRepo fetch --depth=1 origin 9cf23482a9cc6a59abb8cba24261ada847d6491f
           git -C $watchRepo checkout --detach FETCH_HEAD
           $env:MARMALADE_WATCH_ROOT = $watchRepo
-          $env:MINTERNET_CODEC_CDP = 'http://127.0.0.1:19226'
-          # A preceding smoke kills its host; WebView2 may retain the shared
-          # browser process and ignore new launch arguments. Use a fresh CI-only
-          # data folder so this test owns its actual browser process.
-          $codecProfile = Join-Path $env:RUNNER_TEMP ('minternet-codec-profile-' + [guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $codecProfile | Out-Null
-          $env:WEBVIEW2_USER_DATA_FOLDER = $codecProfile
+          # The existing global UDF override collapses the trusted chrome
+          # and extension-enabled site into one incompatible WebView2
+          # environment. Preserve production profile isolation. Only the
+          # disposable hosted runner's Minternet-specific LocalAppData root
+          # is temporarily moved; never touch real users or other apps.
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Codec qualification requires a disposable GitHub-hosted Windows runner' }
+          if (Test-Path Env:WEBVIEW2_USER_DATA_FOLDER) { throw 'Unexpected global WebView2 data-folder override' }
+          $codecProfile = Join-Path $env:LOCALAPPDATA 'app.minternet.browser'
+          $profileBackup = $codecProfile + '.codec-ci-backup-' + [guid]::NewGuid().ToString('N')
+          $profilePrepared = $false
+          $profileMoved = $false
+          $env:MINTERNET_CODEC_PROFILE_ROOT = $codecProfile
+          # Match only WebView2 children of this precise app data root,
+          # including the nested extension-sites profile.
+          $profilePattern = [regex]::Escape($codecProfile) + '(?:[\\/"\s]|$)'
+          function Stop-CodecProfileProcesses {
+            Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object {
+              $_.CommandLine -and $_.CommandLine -match $profilePattern
+            } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          }
           # Runtime 150+ ignores user-controlled browser arguments for elevated
           # hosts (MicrosoftEdge/WebView2Feedback#5645). On this disposable
           # hosted runner only, use the supported exact-executable HKLM policy.
           # Never change wildcard policies or ship a debugging switch.
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Codec qualification requires a disposable GitHub-hosted Windows runner' }
           $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
-          $flags = '--remote-debugging-port=19226 --remote-debugging-address=127.0.0.1 --autoplay-policy=no-user-gesture-required'
+          $flags = '--remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --autoplay-policy=no-user-gesture-required'
           $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $flags
           $policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
           $policyName = [System.IO.Path]::GetFileName($exe)
@@ -224,6 +236,14 @@ jobs:
             }
           }
           try {
+            Stop-CodecProfileProcesses
+            Start-Sleep -Seconds 1
+            if (Test-Path -LiteralPath $codecProfile) {
+              if (Test-Path -LiteralPath $profileBackup) { throw 'CI profile backup destination unexpectedly exists' }
+              Move-Item -LiteralPath $codecProfile -Destination $profileBackup
+              $profileMoved = $true
+            }
+            $profilePrepared = $true
             if (!$keyExisted) { New-Item -Path $policyPath -Force | Out-Null }
             New-ItemProperty -LiteralPath $policyPath -Name $policyName -Value $flags -PropertyType String -Force | Out-Null
             if ((Get-Item -LiteralPath $policyPath).GetValue($policyName) -ne $flags) { throw 'WebView2 CI policy readback mismatch' }
@@ -234,13 +254,25 @@ jobs:
               $p.Refresh()
               if ($p.HasExited) { throw 'Minternet exited during codec smoke' }
               try {
-                $null = Invoke-RestMethod "$env:MINTERNET_CODEC_CDP/json/version" -TimeoutSec 2
-                $ready = $true; break
-              } catch { Start-Sleep -Seconds 1 }
+                # Chromium writes the allocated port in the actual UDF.
+                # WebView2 runtimes may place it below EBWebView.
+                foreach ($relative in @('DevToolsActivePort','EBWebView\DevToolsActivePort')) {
+                  $portFile = Join-Path $codecProfile $relative
+                  if (!(Test-Path -LiteralPath $portFile)) { continue }
+                  $portText = Get-Content -LiteralPath $portFile -TotalCount 1
+                  if ($portText -notmatch '^[1-9][0-9]{0,4}$' -or [int]$portText -gt 65535) { continue }
+                  $candidateEndpoint = "http://127.0.0.1:$portText"
+                  $null = Invoke-RestMethod "$candidateEndpoint/json/version" -TimeoutSec 2
+                  $env:MINTERNET_CODEC_CDP = $candidateEndpoint
+                  $ready = $true; break
+                }
+                if ($ready) { break }
+              } catch {}
+              Start-Sleep -Seconds 1
             }
             if (!$ready) {
               Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | ForEach-Object {
-                [pscustomobject]@{ ProcessId=$_.ProcessId; ParentProcessId=$_.ParentProcessId; CodecProfile=($_.CommandLine -like "*$codecProfile*"); DebugPort=($_.CommandLine -like '*remote-debugging-port=19226*') }
+                [pscustomobject]@{ ProcessId=$_.ProcessId; ParentProcessId=$_.ParentProcessId; CodecProfile=($_.CommandLine -match $profilePattern); DynamicDebugPort=($_.CommandLine -like '*remote-debugging-port=0*') }
               } | Format-Table | Out-String | Write-Host
               throw 'Actual WebView2 debug endpoint unavailable'
             }
@@ -249,21 +281,30 @@ jobs:
           } finally {
             try {
               if ($null -ne $p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
-              # Stop only the dedicated synthetic WebView2 browser tree.
-              Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like "*$codecProfile*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+              # Stop only the exact disposable Minternet profile processes.
+              if ($profilePrepared) { Stop-CodecProfileProcesses; Start-Sleep -Seconds 1 }
             } finally {
-              if (Test-Path $policyPath) {
-                if ($hadPrior) {
-                  (Get-Item -LiteralPath $policyPath).SetValue($policyName,$prior,$priorKind)
-                } else {
-                  Remove-ItemProperty -LiteralPath $policyPath -Name $policyName -ErrorAction SilentlyContinue
-                  if ((Get-Item -LiteralPath $policyPath).GetValueNames() -contains $policyName) { throw 'CI debug policy cleanup failed' }
-                  if (!$keyExisted -and (Get-Item -LiteralPath $policyPath).ValueCount -eq 0 -and (Get-Item -LiteralPath $policyPath).SubKeyCount -eq 0) { Remove-Item -LiteralPath $policyPath -Force }
+              try {
+                if (Test-Path $policyPath) {
+                  if ($hadPrior) {
+                    (Get-Item -LiteralPath $policyPath).SetValue($policyName,$prior,$priorKind)
+                  } else {
+                    Remove-ItemProperty -LiteralPath $policyPath -Name $policyName -ErrorAction SilentlyContinue
+                    if ((Get-Item -LiteralPath $policyPath).GetValueNames() -contains $policyName) { throw 'CI debug policy cleanup failed' }
+                    if (!$keyExisted -and (Get-Item -LiteralPath $policyPath).ValueCount -eq 0 -and (Get-Item -LiteralPath $policyPath).SubKeyCount -eq 0) { Remove-Item -LiteralPath $policyPath -Force }
+                  }
                 }
+              } finally {
+                Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
+                Remove-Item Env:MINTERNET_CODEC_CDP -ErrorAction SilentlyContinue
+                Remove-Item Env:MINTERNET_CODEC_PROFILE_ROOT -ErrorAction SilentlyContinue
+                # Remove only the synthetic profile created during this test.
+                # Restore the pre-existing runner app profile, even on failure.
+                if ($profilePrepared -and (Test-Path -LiteralPath $codecProfile)) {
+                  Remove-Item -LiteralPath $codecProfile -Recurse -Force
+                }
+                if ($profileMoved) { Move-Item -LiteralPath $profileBackup -Destination $codecProfile }
               }
-              Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
-              Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
-              Remove-Item -LiteralPath $codecProfile -Recurse -Force -ErrorAction SilentlyContinue
             }
           }
       - name: Test real website navigation INSIDE native WebView2 via chrome IPC

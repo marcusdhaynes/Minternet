@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,mkdirSync,rmSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
+import {chromium} from 'playwright';
+import {waitForProfileEndpoint} from './webview2-cdp-profile.mjs';
 export async function verifyWatchTogether(browser,source,tmp){
  assert.equal(process.env.RUNNER_ENVIRONMENT,'github-hosted');
  const root=process.env.MARMALADE_WATCH_ROOT;
@@ -21,14 +23,21 @@ export async function verifyWatchTogether(browser,source,tmp){
  const cmd=async(name,value)=>{const r=await chrome.evaluate(({name,value})=>window.minternet.command(name,value),{name,value});assert(!r?.message,r?.message);return r;};
  const snapshot=()=>chrome.evaluate(()=>window.__TAURI__.core.invoke('browser_snapshot'));
  const getTab=async url=>{for(let i=0;i<80;i++){const s=await snapshot(),t=s.tabs.find(t=>t.url===url);if(t)return t;await new Promise(r=>setTimeout(r,250));}throw Error('Native browser tab missing: '+url);};
- let room;
+ let room,roomBrowser;
  try{
   const list=await cmd('extensions-list');assert(list.extensions.some(e=>e.name==='Marmaladeum'&&e.enabled&&e.marmaladeToolbar));
   await source.route('https://example.com/minternet-watch-*',r=>r.request().url().endsWith('.webm')?r.fulfill({path:movie,contentType:'video/webm'}):r.fulfill({contentType:'text/html',body:'<!doctype html><video id="source" width="640" height="360" src="/minternet-watch-video.webm" loop></video>'}));
   await source.goto(sourceUrl);await source.locator('#source').evaluate(v=>v.play());await source.waitForFunction(()=>document.querySelector('#source').currentTime>.3);
   const srcTab=await getTab(sourceUrl);
   await cmd('new-url',roomUrl);
-  for(let i=0;i<80&&!room;i++){room=browser.contexts().flatMap(c=>c.pages()).find(p=>p.url()===roomUrl);if(!room)await new Promise(r=>setTimeout(r,250));}
+  // The room belongs to the extension-enabled native profile, never to
+  // trusted chrome's WebView2 browser process. Connect to its own CDP port.
+  assert(process.env.MINTERNET_CODEC_PROFILE_ROOT,'Missing runner-local profile root');
+  const roomCdp=await waitForProfileEndpoint(join(process.env.MINTERNET_CODEC_PROFILE_ROOT,'extension-sites'));
+  assert.notEqual(roomCdp,process.env.MINTERNET_CODEC_CDP,'Extension and trusted chrome unexpectedly share one WebView2 process');
+  roomBrowser=await chromium.connectOverCDP(roomCdp,{timeout:30000});
+  for(let i=0;i<80&&!room;i++){room=roomBrowser.contexts().flatMap(c=>c.pages()).find(p=>p.url()===roomUrl);if(!room)await new Promise(r=>setTimeout(r,250));}
+  assert(!(await Promise.all(roomBrowser.contexts().flatMap(c=>c.pages()).map(p=>p.evaluate(()=>!!window.minternet?.command).catch(()=>false)))).some(Boolean),'Trusted chrome leaked into extension profile');
   assert(room,'Native room WebView2 was not created');
   await room.route('https://marmaladeum.com/**',r=>r.fulfill({contentType:'text/html',body:'<!doctype html><div id="dropZone"><div id="internetSurface" hidden><div id="internetVideo"></div><button id="internetOpen"></button><button id="internetMirror"></button><button id="internetStopMirror"></button><span id="internetNotice"></span></div></div><button id="internetSource"></button><button id="timestampToggle"></button>'}));
   await room.goto(roomUrl,{waitUntil:'domcontentloaded'});
@@ -51,5 +60,5 @@ export async function verifyWatchTogether(browser,source,tmp){
   console.log('PASS actual Minternet WebView2 native acknowledgement and decoded local video',report,state);
   await room.locator('#internetStopMirror').evaluate(b=>b.click());
   await room.waitForFunction(()=>!document.querySelector('#internetLocalMirror'));
- }finally{rmSync(ext,{recursive:true,force:true});}
+ }finally{await roomBrowser?.close().catch(()=>{});rmSync(ext,{recursive:true,force:true});}
 }
