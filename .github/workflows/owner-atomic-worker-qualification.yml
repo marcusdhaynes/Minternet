@@ -1,0 +1,95 @@
+name: Isolated atomic typed companion worker qualification
+on:
+  push:
+    branches: ['verify/owner-atomic-typed-worker']
+    paths:
+      - 'native/desktop/src-tauri/src/owner_atomic_launch.rs'
+      - 'native/desktop/tests/owner_atomic_fixture.rs'
+      - '.github/workflows/owner-atomic-worker-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: owner-atomic-verification-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows-atomic:
+    if: github.ref == 'refs/heads/verify/owner-atomic-typed-worker'
+    runs-on: windows-latest
+    timeout-minutes: 85
+    defaults:
+      run:
+        working-directory: native/desktop
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+      - name: Verify exact test sources and build standalone synthetic child
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          function Verify-Source($path, $expected) {
+            $content = [IO.File]::ReadAllText((Resolve-Path $path).Path).Replace([string][char]13+[char]10,[string][char]10)
+            $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($content))).ToLowerInvariant()
+            if ($actual -ne $expected) { throw "Unexpected source $path" }
+          }
+          Verify-Source 'src-tauri/src/owner_atomic_launch.rs' '7b19d3cc8571d4801cd914865d385dcd199bc0f3bb5076c3012c048412007caa'
+          Verify-Source 'tests/owner_atomic_fixture.rs' 'd3e2c5243fe34c58f7f81a74e2e48ba6b626b73bb23d82bb3ebe16ed688bdcb3'
+          $main = 'src-tauri/src/main.rs'
+          $cargo = 'src-tauri/Cargo.toml'
+          if ((git rev-parse ("HEAD:native/desktop/"+$main)).Trim() -ne '869b798be2184069390518187150b9d97f3d18e1') { throw 'Unexpected native base' }
+          if ((git rev-parse ("HEAD:native/desktop/"+$cargo)).Trim() -ne 'adeafc91747099fccac7ad326e2f3ddcdc2ec850') { throw 'Unexpected cargo base' }
+          $mainText = [IO.File]::ReadAllText((Resolve-Path $main).Path)
+          if ([regex]::Matches($mainText,'(?m)^mod extension_companion;\r?$').Count -ne 1 -or $mainText.Contains('mod owner_atomic_launch;')) { throw 'Main injection anchor changed' }
+          $mainText = $mainText.Replace('mod extension_companion;', "mod extension_companion;`n#[cfg(all(test,windows))]`nmod owner_atomic_launch;")
+          [IO.File]::WriteAllText((Resolve-Path $main).Path,$mainText,[Text.UTF8Encoding]::new($false))
+          $cargoText = [IO.File]::ReadAllText((Resolve-Path $cargo).Path)
+          if ($cargoText.Contains("[target.'cfg(windows)'.dev-dependencies]")) { throw 'Cargo injection anchor changed' }
+          $cargoText += @'
+
+          [target.'cfg(windows)'.dev-dependencies]
+          windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+          '@
+          [IO.File]::WriteAllText((Resolve-Path $cargo).Path,$cargoText,[Text.UTF8Encoding]::new($false))
+          $dir = Join-Path $env:RUNNER_TEMP 'owner-atomic-isolated'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $fixture = Join-Path $dir 'owner-atomic-fixture.exe'
+          rustc --edition 2021 -C opt-level=2 tests/owner_atomic_fixture.rs -o $fixture
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $fixture)) { throw 'Fixture compile failed' }
+          $pin = (Get-FileHash $fixture -Algorithm SHA256).Hash.ToLowerInvariant()
+          # Independently recorded pin from reviewed fixture build, not fixture
+          # manifest/output or user's actual executable. No real secrets.
+          "MINTERNET_ATOMIC_FIXTURE=$fixture" >> $env:GITHUB_ENV
+          "MINTERNET_ATOMIC_FIXTURE_SHA=$pin" >> $env:GITHUB_ENV
+          "MINTERNET_ATOMIC_DECOY=synthetic-only" >> $env:GITHUB_ENV
+          "Verified exact source: $env:GITHUB_SHA. Synthetic fixture digest: $pin." >> $env:GITHUB_STEP_SUMMARY
+      - name: Compile Windows native target and exercise owner companion fixture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --manifest-path src-tauri/Cargo.toml --release owner_atomic_launch:: -- --test-threads=1 --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/owner-atomic-launch.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Rust compilation or transport tests failed' }
+          $report = Get-Content "$env:RUNNER_TEMP/owner-atomic-launch.txt" -Raw
+          foreach ($test in @('atomic_job_handle_allowlist_and_exact_image_before_resume','wrong_digest_or_expired_approval_fails_before_spawn','closing_job_kills_suspended_before_any_execution','expiry_between_creation_and_resume_fails_closed')) {
+            if (!$report.Contains("test owner_atomic_launch::$test ... ok")) { throw "Missing expected successful test $test" }
+          }
+          foreach ($test in @('typed_read_and_activation_plan_fixed_scope','cancel_during_delayed_read_kills_exact_child','deadline_during_delayed_read_kills_exact_child','independent_wrong_pin_denied_at_worker_start')) {
+            if (!$report.Contains("test owner_atomic_launch::typed_worker_tests::$test ... ok")) { throw "Missing expected successful test $test" }
+          }
+          if (!$report.Contains('test result: ok. 8 passed; 0 failed; 0 ignored')) { throw 'Unexpected test count' }
+          'PASS: four atomic launch regressions and four typed worker tests. No real activation or production integration. No user profile, browser launch, external listener, real account, live connector, release or production registration.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Preserve diagnostic log only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owner-atomic-launch-log
+          path: ${{ runner.temp }}/owner-atomic-launch.txt
+          if-no-files-found: ignore
+          retention-days: 3
