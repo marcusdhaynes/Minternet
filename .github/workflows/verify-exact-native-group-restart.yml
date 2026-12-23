@@ -1,0 +1,22 @@
+name: Exact published Minternet Windows grouped native session restart
+on:
+  push:
+    branches: [verify/exact-native-download-os]
+    paths: ['.github/workflows/verify-exact-native-group-restart.yml','tests/windows-published-group-restart.cjs','tests/windows-published-group-restart.ps1']
+permissions:
+  contents: read
+jobs:
+  exact-native-groups:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Qualify exact public portable EXE with real WebView2 and graceful close
+        shell: pwsh
+        run: |
+          & ./tests/windows-published-group-restart.ps1

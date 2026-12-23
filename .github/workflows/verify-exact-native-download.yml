@@ -1,0 +1,23 @@
+name: Exact published Minternet Windows download and OS file drag
+on:
+  push:
+    branches: [verify/exact-native-download-os]
+    paths: ['.github/workflows/verify-exact-native-download.yml','tests/native-download-ci/**']
+permissions:
+  contents: read
+jobs:
+  exact-native:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --no-save --no-package-lock playwright@1.56.1
+      - name: Verify exact published portable EXE and genuine Windows actions
+        shell: pwsh
+        run: |
+          & ./tests/native-download-ci/run.ps1
