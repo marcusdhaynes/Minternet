@@ -5,6 +5,9 @@ description = "Minternet lightweight native system-webview browser"
 authors = ["Minternet"]
 edition = "2021"
 
+[features]
+owner-companion-ui-fixture = []
+
 [build-dependencies]
 tauri-build = "2"
 

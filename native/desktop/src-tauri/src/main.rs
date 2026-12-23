@@ -9,6 +9,11 @@ mod firefox_bookmarks;
 mod secret_bookmarks;
 mod media_devices;
 mod extension_companion;
+mod extension_browser_bridge;
+#[cfg(windows)]
+mod owner_companion_transport;
+#[cfg(all(windows,feature="owner-companion-ui-fixture"))]
+mod owner_companion_ui_fixture;
 mod site_fullscreen;
 mod site_video_resume;
 mod marmalade_watch;
@@ -9759,6 +9764,8 @@ fn install_panic_diagnostics(app:&tauri::AppHandle){
     }));
 }
 fn main() {
+    #[cfg(all(windows,feature="owner-companion-ui-fixture"))]
+    { let code=if owner_companion_ui_fixture::run().is_ok(){0}else{1}; std::process::exit(code); }
     #[cfg(any(windows,target_os="linux"))]
     if std::env::args().any(|arg|arg=="--minternet-tor-transport-smoke"){
         match tor_live_probe::run(){

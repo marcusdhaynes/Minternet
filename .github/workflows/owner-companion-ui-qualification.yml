@@ -1,0 +1,101 @@
+name: Isolated owner companion WebView2 panel qualification
+on:
+  push:
+    branches: ['verify/owner-companion-ui-fixture']
+    paths:
+      - 'native/desktop/src-tauri/src/owner_companion_ui_fixture.rs'
+      - 'native/desktop/src-tauri/owner-fixture-ui/**'
+      - 'native/desktop/tests/owner_companion_fixture.rs'
+      - '.github/workflows/owner-companion-ui-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: owner-companion-ui-verification-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows-fixture:
+    if: github.ref == 'refs/heads/verify/owner-companion-ui-fixture'
+    runs-on: windows-latest
+    timeout-minutes: 85
+    defaults:
+      run:
+        working-directory: native/desktop
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+      - name: Verify exact test sources and build standalone synthetic child
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          function Verify-Source($path, $expected) {
+            $content = [IO.File]::ReadAllText((Resolve-Path $path).Path).Replace([string][char]13+[char]10,[string][char]10)
+            $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($content))).ToLowerInvariant()
+            if ($actual -ne $expected) { throw "Unexpected source $path" }
+          }
+          Verify-Source 'src-tauri/src/extension_browser_bridge.rs' '015f02b64f824b97e7e644f83e4a1090fb9ae6ed230d36a3f06eb1afd4429cf7'
+          Verify-Source 'src-tauri/src/owner_companion_transport.rs' '37b2a78520aa9ae8b21c55721dcf684ec59880a6f51fb5e5aaea5aead65a60d9'
+          Verify-Source 'tests/owner_companion_fixture.rs' '5985e68740c85d4781fcca3f58cf6f906156f1990160d57df0a374ddd2a9dcc1'
+          Verify-Source 'src-tauri/src/owner_companion_ui_fixture.rs' 'ec4a02cda406d5b18fe81a54d05be28cde3fb4d963df7b4c95703f4e34605f72'
+          Verify-Source 'src-tauri/owner-fixture.conf.json' '6dcea5046d78560bc69d666f2e5847f5647a1626123ab6f29fc2bbb232374388'
+          Verify-Source 'src-tauri/owner-fixture-ui/untrusted.js' 'f2ae339fa2c5c7172dad621d8e82ff304dbe05d686297a0bcf47ea089241810d'
+          Verify-Source 'src-tauri/owner-fixture-ui/operator.js' '7f0b297e3c707f039be4c4354feed64ce78470fd32659b4fe4de6de64cc6adde'
+          Verify-Source 'src-tauri/owner-fixture-ui/untrusted.html' 'dee40bfca5b6b31d5adb84fd7a39f06dc429d08a75718c8fa1e1429576964426'
+          Verify-Source 'src-tauri/owner-fixture-ui/panel.html' '2605651ac5f63474eabaad97c4c9e71e9fe04e1180021e6bbfdcfeb4536c97ff'
+          Verify-Source 'src-tauri/owner-fixture-ui/panel.js' '1662af2c47b3885f9d7e38248991688b211e6cb0a8ab1bfec5bf19963f89cdfc'
+          Verify-Source 'src-tauri/owner-fixture-ui/fixture.css' '928b82072eaeafffb41965fbe9b2b76327b904133458f54497db348ee06b28ad'
+          Verify-Source 'src-tauri/owner-fixture-ui/operator.html' 'f63d3ff4ba135b0e27147d7a664fcbb73e573960a3f513f1cd2a685ff49b41fb'
+          if (!(Select-String -Path 'src-tauri/src/main.rs' -Pattern '^mod owner_companion_transport;$' -Quiet)) { throw 'Transport module missing' }
+          $dir = Join-Path $env:RUNNER_TEMP 'owner-companion-isolated'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $fixture = Join-Path $dir 'owner-companion-fixture.exe'
+          rustc --edition 2021 -C opt-level=2 tests/owner_companion_fixture.rs -o $fixture
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $fixture)) { throw 'Fixture compile failed' }
+          $pin = (Get-FileHash $fixture -Algorithm SHA256).Hash.ToLowerInvariant()
+          # Independently recorded pin from reviewed fixture build, not fixture
+          # manifest/output or user's actual executable. No real secrets.
+          "MINTERNET_OWNER_FIXTURE=$fixture" >> $env:GITHUB_ENV
+          "MINTERNET_OWNER_FIXTURE_SHA256=$pin" >> $env:GITHUB_ENV
+          "Verified exact source: $env:GITHUB_SHA. Synthetic fixture digest: $pin." >> $env:GITHUB_STEP_SUMMARY
+      - name: Build fixture-only native Minternet executable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --manifest-path src-tauri/Cargo.toml --release --features owner-companion-ui-fixture
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture native compile failed' }
+      - name: Launch isolated WebView2 fixture and require exact native proof
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $marker = Join-Path $env:RUNNER_TEMP 'owner-companion-ui-proof.json'
+          if (Test-Path $marker) { throw 'Unexpected stale proof marker' }
+          $env:MINTERNET_OWNER_UI_FIXTURE = 'synthetic-only'
+          $exe = (Resolve-Path "src-tauri/target/release/minternet_native.exe").Path
+          $p = Start-Process -FilePath $exe -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(90)
+            while (!(Test-Path $marker) -and !$p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250; $p.Refresh() }
+            if (!(Test-Path $marker)) { throw 'No native WebView2 fixture proof; compile alone does not pass' }
+            $proof = Get-Content $marker -Raw | ConvertFrom-Json
+            foreach ($f in @('ok','native_webview_binding','real_pipe','synthetic_browser_model','operator_grant','scoped_read','local_approval','model_activation','revoke','wrong_label_denied','panel_self_approval_denied')) {
+              if ($proof.$f -ne $true) { throw "Missing proof: $f" }
+            }
+            if (!$p.WaitForExit(10000)) { throw 'Fixture did not shut down after proof' }
+            if ($p.ExitCode -ne 0) { throw "Fixture exited with $($p.ExitCode)" }
+            'PASS: isolated WebView2 operator/panel/untrusted views, real independently pinned child pipe, scoped synthetic model activation, local approval and revoke, label denial. No real user profile, production browser UI, vendor login or external service.' >> $env:GITHUB_STEP_SUMMARY
+          } finally { if (!$p.HasExited) { Stop-Process -Id $p.Id -Force } }
+      - name: Preserve synthetic boolean proof only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owner-companion-ui-proof
+          path: ${{ runner.temp }}/owner-companion-ui-proof.json
+          if-no-files-found: ignore
+          retention-days: 3
