@@ -27,7 +27,7 @@ fn archive(bytes:&[u8],pin:&str)->Result<HashMap<String,Vec<u8>>,String>{
  let mut out=HashMap::new();
  for i in 0..zip.len(){
   let mut f=zip.by_index(i).map_err(|_|DENIED)?;
-  let name=f.name().to_owned();
+  let name=f.name().map_err(|_|DENIED)?.into_owned();
   if !FILES.contains(&name.as_str())||out.contains_key(&name)||f.is_dir()||f.size()==0||f.size()>32*1024||f.unix_mode().is_some_and(|m|m&0o170000!=0&&m&0o170000!=0o100000){return Err(DENIED.into())}
   let mut data=Vec::new();(&mut f).take(32*1024+1).read_to_end(&mut data).map_err(|_|DENIED)?;
   if data.len()>32*1024||data.len() as u64!=f.size(){return Err(DENIED.into())}

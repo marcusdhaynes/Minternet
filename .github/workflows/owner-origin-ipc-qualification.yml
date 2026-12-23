@@ -42,7 +42,7 @@ jobs:
             $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($content))).ToLowerInvariant()
             if ($actual -ne $expected) { throw "Unexpected source $path" }
           }
-          Verify-Source 'src-tauri/src/owner_origin_fixture.rs' '6a0c539fefc25d7395f20496c998c7b730037faff432b67b2f233052cb38a3d4'
+          Verify-Source 'src-tauri/src/owner_origin_fixture.rs' 'd7c0d3ed2e6a71c92de68668b2f728ecebb53ef43b853a91ea47b0a3f0d30404'
           Verify-Source 'src-tauri/owner-origin-fixture/tauri.conf.json' '06e716fde173a20e73c5ceea78bf311ade80920e941be5f1746e8b32ab1bb66b'
           Verify-Source 'owner-origin-package/panel.html' 'd72334ea3966deaffd2bc998ee82889a47a3817d7d2a87b47345a540b8f6e1e3'
           Verify-Source 'owner-origin-package/frame.js' 'b652a0e49010a32b9df08e160685d1c1e8e45d6bedc8def666930af126795665'
