@@ -1,1 +1,1 @@
-{"manifest_version":3,"name":"Minternet owner IPC synthetic fixture","version":"1.0.0","side_panel":{"default_path":"panel.html"},"permissions":["tab.read"]}
+{"manifest_version":3,"name":"Minternet owner IPC synthetic fixture","version":"1.0.0","options_page":"panel.html","permissions":[]}

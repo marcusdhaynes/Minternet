@@ -1,7 +1,7 @@
-name: Isolated native owner archive and WebView2 origin qualification
+name: Isolated official MV3 options page and native origin qualification
 on:
   push:
-    branches: ['verify/owner-origin-ipc-fixture']
+    branches: ['verify/owner-mv3-ipc-fixture']
     paths:
       - 'native/desktop/src-tauri/src/owner_origin_fixture.rs'
       - 'native/desktop/owner-origin-package/**'
@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   windows-fixture:
-    if: github.ref == 'refs/heads/verify/owner-origin-ipc-fixture'
+    if: github.ref == 'refs/heads/verify/owner-mv3-ipc-fixture'
     runs-on: windows-latest
     timeout-minutes: 85
     defaults:
@@ -42,13 +42,13 @@ jobs:
             $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($content))).ToLowerInvariant()
             if ($actual -ne $expected) { throw "Unexpected source $path" }
           }
-          Verify-Source 'src-tauri/src/owner_origin_fixture.rs' '217672e031b98cdee49bd7383eda2f2c667b86c388ef73e69979fe20d2649c0d'
+          Verify-Source 'src-tauri/src/owner_origin_fixture.rs' 'fa63572b67e6bee1efb0394c20a89f23317a72955e2c159eb65a66a70dd09e56'
           Verify-Source 'src-tauri/owner-origin-fixture/tauri.conf.json' '06e716fde173a20e73c5ceea78bf311ade80920e941be5f1746e8b32ab1bb66b'
           Verify-Source 'owner-origin-package/panel.html' 'd72334ea3966deaffd2bc998ee82889a47a3817d7d2a87b47345a540b8f6e1e3'
-          Verify-Source 'owner-origin-package/frame.js' '9babf6d88429f9fbe3a3893f2e37d1a15ffe7e09203a27a45e076d3d900de6db'
-          Verify-Source 'owner-origin-package/panel.js' 'a1e5e7296d28459e3ca17acfbf705777422a375b20dba16130b573ddee87e493'
+          Verify-Source 'owner-origin-package/frame.js' '0c32aa92964565f12091e52b8acef366973cf040cc8afdfad51827b9650b68f7'
+          Verify-Source 'owner-origin-package/panel.js' '7ba9e45ad0c22db639656c643b3e8de45ba0a94575845859bd0e79b62f8e9b67'
           Verify-Source 'owner-origin-package/frame.html' 'ebc0c7db728a118be7848c18bd6701c87717315d6e48ce40161e0e26257f4943'
-          Verify-Source 'owner-origin-package/manifest.json' '711fa1418d9e67116d798e8f0e1f6bd45475b05ccce67d8abc1ce83fdaa51751'
+          Verify-Source 'owner-origin-package/manifest.json' 'f95b584a4b5cecc78ac246726d2cec0354006a1a78ce6a8ff2e442e0a2dc9b4b'
           Verify-Source 'src-tauri/owner-origin-public/public.html' '8ea5cd0db1456963128c1d2e40074316dc781da0a6d0e7bc1e9b160a83e3f5bc'
           Verify-Source 'src-tauri/owner-origin-public/public.js' 'f5683d45251ab59374606366ae760ece55c385c88ccc29140e89e251ccaeb0cc'
           Verify-Source 'src-tauri/owner-origin-bootstrap/index.html' '04b5ac3c6b8e31c324c265897bbe0bba9c6fa95f386a967a3fb3a53510470700'
@@ -121,12 +121,12 @@ jobs:
             while (!(Test-Path $marker) -and !$p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250; $p.Refresh() }
             if (!(Test-Path $marker)) { if ($p.HasExited) { Write-Host "Fixture exited without proof, code=$($p.ExitCode)" } else { Write-Host 'Fixture still running at 90-second proof timeout' }; throw 'No native WebView2 fixture proof; compile alone does not pass' }
             $proof = Get-Content $marker -Raw | ConvertFrom-Json
-            foreach ($f in @('ok','owner_pin','wrong_pin_denied','tamper_denied','native_sender','frame_denied','actual_public_view','wrong_origin_denied','reload_epoch','stale_denied','revoked_denied','typed_read')) {
+            foreach ($f in @('ok','owner_pin','wrong_pin_denied','tamper_denied','native_sender','frame_denied','actual_public_view','wrong_origin_denied','reload_epoch','stale_denied','revoked_denied','typed_read','official_mv3_install','actual_extension_origin_and_runtime_id')) {
               if ($proof.$f -ne $true) { throw "Missing proof: $f" }
             }
             if (!$p.WaitForExit(10000)) { throw 'Fixture did not shut down after proof' }
             if ($p.ExitCode -ne 0) { throw "Fixture exited with $($p.ExitCode)" }
-            'PASS: independently pinned synthetic archive, native WebView2 top-level sender/source/document generation, wrong frame and public origin denied, real navigation reload and stale/revoked epoch denied. No production browser, vendor, user profile, or external listener.' >> $env:GITHUB_STEP_SUMMARY
+            'PASS: independently pinned synthetic MV3 archive installed by official AddBrowserExtension, returned enabled extension ID, ordinary options page native Source/runtime ID, wrong frame/public origin, stale/revoked epoch denied. Not a SIDE_PANEL context, no production browser, vendor, user profile, or external listener.' >> $env:GITHUB_STEP_SUMMARY
           } finally {
             if (Test-Path $trace) { Write-Host 'Bounded synthetic startup/IPC trace:'; Get-Content $trace -TotalCount 128 | Write-Host } else { Write-Host 'No native trace file produced.' }
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }

@@ -6,13 +6,11 @@ use super::{Browser,new_sync_id};
 use serde::Deserialize;
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
-use std::{collections::{HashMap,HashSet},fs,io::{Cursor,Read,Write},path::{Path,PathBuf},sync::{Mutex,OnceLock,atomic::{AtomicUsize,Ordering}},time::{Duration,Instant}};
+use std::{collections::{HashMap,HashSet},fs,io::{Cursor,Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,OnceLock,atomic::{AtomicUsize,Ordering}},time::{Duration,Instant}};
 use tauri::{AppHandle,Manager,Webview,WebviewUrl,LogicalPosition,LogicalSize,window::WindowBuilder,webview::{WebviewBuilder,NewWindowResponse,PermissionResponse}};
 use windows::core::{BOOL,HSTRING,Interface,IUnknown,PWSTR};
-use webview2_com::{WebMessageReceivedEventHandler,NavigationStartingEventHandler,NavigationCompletedEventHandler,FrameCreatedEventHandler,FrameWebMessageReceivedEventHandler,
- Microsoft::Web::WebView2::Win32::{ICoreWebView2,ICoreWebView2_3,ICoreWebView2_4,ICoreWebView2Frame2,ICoreWebView2WebMessageReceivedEventArgs,COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY}};
-const PANEL:&str="https://owner-extension.test/panel.html";
-const FRAME:&str="https://owner-extension.test/frame.html";
+use webview2_com::{WebMessageReceivedEventHandler,NavigationStartingEventHandler,NavigationCompletedEventHandler,FrameCreatedEventHandler,FrameWebMessageReceivedEventHandler,ProfileAddBrowserExtensionCompletedHandler,
+ Microsoft::Web::WebView2::Win32::{ICoreWebView2,ICoreWebView2_3,ICoreWebView2_4,ICoreWebView2_13,ICoreWebView2Profile7,ICoreWebView2Frame2,ICoreWebView2WebMessageReceivedEventArgs,COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY}};
 const PUBLIC:&str="https://owner-public.test/public.html";
 const DENIED:&str="Fixture denied";
 const FILES:[&str;5]=["manifest.json","panel.html","panel.js","frame.html","frame.js"];
@@ -34,7 +32,7 @@ fn archive(bytes:&[u8],pin:&str)->Result<HashMap<String,Vec<u8>>,String>{
   out.insert(name,data);
  }
  let manifest:Value=serde_json::from_slice(out.get("manifest.json").ok_or(DENIED)?).map_err(|_|DENIED)?;
- if manifest!=json!({"manifest_version":3,"name":"Minternet owner IPC synthetic fixture","version":"1.0.0","side_panel":{"default_path":"panel.html"},"permissions":["tab.read"]}){return Err(DENIED.into())}
+ if manifest!=json!({"manifest_version":3,"name":"Minternet owner IPC synthetic fixture","version":"1.0.0","options_page":"panel.html","permissions":[]}){return Err(DENIED.into())}
  Ok(out)
 }
 fn stage_archive(root:&Path)->Result<PathBuf,String>{
@@ -52,7 +50,7 @@ fn stage_archive(root:&Path)->Result<PathBuf,String>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request{op:String,epoch:String}
+struct Request{op:String,epoch:String,#[serde(default)] runtime_id:Option<String>}
 fn parse_request(args:&ICoreWebView2WebMessageReceivedEventArgs)->Option<(String,Request)>{
  let mut raw=PWSTR::null();unsafe{args.Source(&mut raw).ok()?};
  let from=take(raw)?;
@@ -86,7 +84,7 @@ impl State{
  }
  fn maybe_finish(&mut self,app:&AppHandle){
   if !self.complete&&self.first&&self.second&&self.frame_denied&&self.wrong_denied&&self.stale_denied&&self.revoked&&self.revoked_denied&&self.navs>=2{
-   self.complete=true;let proof=json!({"ok":true,"owner_pin":true,"wrong_pin_denied":true,"tamper_denied":true,"native_sender":true,"frame_denied":true,"actual_public_view":true,"wrong_origin_denied":true,"reload_epoch":true,"stale_denied":true,"revoked_denied":true,"typed_read":true});
+   self.complete=true;let proof=json!({"ok":true,"owner_pin":true,"wrong_pin_denied":true,"tamper_denied":true,"native_sender":true,"frame_denied":true,"actual_public_view":true,"wrong_origin_denied":true,"reload_epoch":true,"stale_denied":true,"revoked_denied":true,"typed_read":true,"official_mv3_install":true,"actual_extension_origin_and_runtime_id":true});
    if fs::write(&self.marker,proof.to_string()).is_err(){log("proof-write-failed");app.exit(1);return}
    log("all-proof-flags-written");let app=app.clone();std::thread::spawn(move||{std::thread::sleep(Duration::from_millis(500));app.exit(0);});
   }
@@ -100,7 +98,8 @@ impl State{
   Some(json!({"kind":"result","tabs":[{"id":self.opaque_tab,"origin":"https://owner-public.test"}]}))
  }
 }
-fn register_panel(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
+fn register_panel(app:&AppHandle,core:&ICoreWebView2,extension_id:String)->Result<(),String>{
+ let panel_uri=format!("chrome-extension://{extension_id}/panel.html");let frame_uri=format!("chrome-extension://{extension_id}/frame.html");
  let id=identity(core).ok_or(DENIED)?;app.state::<Mutex<State>>().lock().map_err(|_|DENIED)?.panel_id=Some(id);
  let owner=app.clone();let handler=NavigationStartingEventHandler::create(Box::new(move|sender,args|{
   let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
@@ -109,9 +108,9 @@ fn register_panel(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
   if let Ok(mut s)=owner.state::<Mutex<State>>().lock(){if let Some(epoch)=s.epoch.take(){s.old_epoch=Some(epoch)}s.pending_nav=Some(nav);log("native-navigation-invalidated-epoch");}
   Ok(())
  }));let mut token=0;unsafe{core.add_NavigationStarting(&handler,&mut token)}.map_err(|_|"register-start")?;
- let owner=app.clone();let handler=NavigationCompletedEventHandler::create(Box::new(move|sender,args|{
+ let owner=app.clone();let committed_uri=panel_uri.clone();let handler=NavigationCompletedEventHandler::create(Box::new(move|sender,args|{
   let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
-  if identity(&sender)!=Some(id)||source(&sender).as_deref()!=Some(PANEL){return Ok(())}
+  if identity(&sender)!=Some(id)||source(&sender).as_deref()!=Some(committed_uri.as_str()){return Ok(())}
   let mut success=BOOL::default();let mut nav=0;
   unsafe{args.IsSuccess(&mut success)?;args.NavigationId(&mut nav)?;}
   if !success.as_bool(){return Ok(())}
@@ -123,11 +122,11 @@ fn register_panel(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
   };
   match post(&sender,challenge){Ok(())=>log("native-challenge-posted"),Err(_)=>log("native-challenge-post-failed")};Ok(())
  }));let mut token=0;unsafe{core.add_NavigationCompleted(&handler,&mut token)}.map_err(|_|"register-complete")?;
- let owner=app.clone();let frame_handler=FrameCreatedEventHandler::create(Box::new(move|sender,args|{
+ let owner=app.clone();let frame_extension_id=extension_id.clone();let frame_handler=FrameCreatedEventHandler::create(Box::new(move|sender,args|{
   let (Some(sender),Some(args))=(sender,args)else{return Ok(())};if identity(&sender)!=Some(id){return Ok(())}
   let frame=unsafe{args.Frame()?}.cast::<ICoreWebView2Frame2>()?;
-  let owner=owner.clone();let handler=FrameWebMessageReceivedEventHandler::create(Box::new(move|_,args|{
-   if let Some(args)=args{if let Some((from,_))=parse_request(&args){if from==FRAME{
+  let owner=owner.clone();let expected_uri=frame_uri.clone();let expected_id=frame_extension_id.clone();let handler=FrameWebMessageReceivedEventHandler::create(Box::new(move|_,args|{
+   if let Some(args)=args{if let Some((from,request))=parse_request(&args){if from==expected_uri&&request.runtime_id.as_deref()==Some(expected_id.as_str()){
       if let Ok(mut s)=owner.state::<Mutex<State>>().lock(){s.frame_denied=true;log("native-frame-request-denied");s.maybe_finish(&owner);}
    }}}
    // No frame handler ever dispatches a tool or returns a capability.
@@ -137,7 +136,7 @@ fn register_panel(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
  let owner=app.clone();let handler=WebMessageReceivedEventHandler::create(Box::new(move|sender,args|{
   let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
   let Some((from,request))=parse_request(&args)else{log("native-panel-parse-denied");return Ok(())};
-  if identity(&sender)!=Some(id)||from!=PANEL||source(&sender).as_deref()!=Some(PANEL){log("native-panel-sender-denied");return Ok(())}
+  if identity(&sender)!=Some(id)||from!=panel_uri||source(&sender).as_deref()!=Some(panel_uri.as_str())||request.runtime_id.as_deref()!=Some(extension_id.as_str()){log("native-panel-sender-or-extension-id-denied");return Ok(())}
   let(mut response,mut reload)=(None,false);
   {
    let managed=owner.state::<Mutex<State>>();let Ok(mut s)=managed.lock()else{return Ok(())};
@@ -182,26 +181,51 @@ fn register_public(app:&AppHandle,core:&ICoreWebView2)->Result<(),String>{
   Ok(())
  }));let mut token=0;unsafe{core.add_WebMessageReceived(&handler,&mut token)}.map_err(|_|"register-public")?;Ok(())
 }
-fn attach(app:&AppHandle,view:&Webview,folder:PathBuf,panel:bool)->Result<(),String>{
+fn attach(app:&AppHandle,view:&Webview,folder:PathBuf,target:Option<Arc<Mutex<Option<String>>>>)->Result<(),String>{
  let owner=app.clone();
  view.with_webview(move|native|{
   let result=(||->Result<(),String>{
    let core=unsafe{native.controller().CoreWebView2()}.map_err(|_|"core unavailable")?;
-   let folder=folder.to_str().ok_or(DENIED)?;
-   let(host,target)=if panel{("owner-extension.test",PANEL)}else{("owner-public.test",PUBLIC)};
-   let mapping=core.cast::<ICoreWebView2_3>().map_err(|_|"mapping unsupported")?;
-   unsafe{mapping.SetVirtualHostNameToFolderMapping(&HSTRING::from(host),&HSTRING::from(folder),COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY)}.map_err(|_|"mapping failed")?;
-   if panel{register_panel(&owner,&core)?}else{register_public(&owner,&core)?}
-   log(if panel{"native-panel-attached"}else{"native-public-attached"});
-   unsafe{core.Navigate(&HSTRING::from(target))}.map_err(|_|"navigate failed")?;
+   if let Some(target)=target{
+    let profile=unsafe{core.cast::<ICoreWebView2_13>().map_err(|_|DENIED)?.Profile()}.map_err(|_|DENIED)?.cast::<ICoreWebView2Profile7>().map_err(|_|"extension API unavailable")?;
+    let owner=owner.clone();let core=core.clone();
+    let handler=ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move|status,extension|{
+     let installed=(||->Result<(),String>{
+      status.map_err(|_|"official MV3 install failed")?;
+      let ext=extension.ok_or("official extension handle missing")?;
+      let mut raw=PWSTR::null();let mut enabled=BOOL::default();
+      unsafe{ext.Id(&mut raw)}.map_err(|_|"extension id unavailable")?;
+      let id=take(raw).ok_or("extension id unavailable")?;
+      unsafe{ext.IsEnabled(&mut enabled)}.map_err(|_|"extension enabled unavailable")?;
+      if !enabled.as_bool()||id.len()!=32||!id.bytes().all(|b|(b'a'..=b'p').contains(&b)){return Err("official extension identity invalid".into())}
+      let uri=format!("chrome-extension://{id}/panel.html");
+      *target.lock().map_err(|_|DENIED)?=Some(uri.clone());
+      register_panel(&owner,&core,id)?;
+      log("official-mv3-installed-id-enabled");
+      unsafe{core.Navigate(&HSTRING::from(uri))}.map_err(|_|"extension page navigate failed")?;
+      Ok(())
+     })();
+     if let Err(stage)=installed{log(&stage);owner.exit(1)}
+     Ok(())
+    }));
+    unsafe{profile.AddBrowserExtension(&HSTRING::from(folder.as_path()),&handler)}.map_err(|_|"official extension install dispatch failed")?;
+    log("official-mv3-install-dispatched");
+   }else{
+    let folder=folder.to_str().ok_or(DENIED)?;
+    let mapping=core.cast::<ICoreWebView2_3>().map_err(|_|"mapping unsupported")?;
+    unsafe{mapping.SetVirtualHostNameToFolderMapping(&HSTRING::from("owner-public.test"),&HSTRING::from(folder),COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY)}.map_err(|_|"mapping failed")?;
+    register_public(&owner,&core)?;log("native-public-attached");
+    unsafe{core.Navigate(&HSTRING::from(PUBLIC))}.map_err(|_|"navigate failed")?;
+   }
    Ok(())
   })();
   if let Err(stage)=result{log(&stage);owner.exit(1)}
  }).map_err(|_|"with-webview failed".into())
 }
-fn builder(label:&str,target:&'static str,root:&Path)->WebviewBuilder<tauri::Wry>{
+fn builder(label:&str,target:Arc<Mutex<Option<String>>>,root:&Path,panel:bool)->WebviewBuilder<tauri::Wry>{
  WebviewBuilder::new(label,WebviewUrl::External(tauri::Url::parse("about:blank").unwrap())).data_directory(root.join(label))
-  .on_navigation(move|u|u.as_str()=="about:blank"||u.as_str()==target)
+  .browser_extensions_enabled(panel)
+  .on_navigation(move|u|u.as_str()=="about:blank"||target.lock().ok().and_then(|v|v.clone()).as_deref()==Some(u.as_str()))
   .on_document_title_changed(move|_,title|{if title=="fixture:panel-script-ready"{log("panel-script-ready")}else if title=="fixture:public-script-ready"{log("public-script-ready")}else if title=="fixture:ipc-missing"{log("fixture-ipc-missing")}})
   .on_new_window(|_,_|NewWindowResponse::Deny).on_permission_request(|_,_|PermissionResponse::Deny).disable_drag_drop_handler()
 }
@@ -221,10 +245,11 @@ pub(super) fn run()->Result<(),String>{
   .setup(move|app|{
    if app.config().identifier!="app.minternet.owneroriginfixture"{return Err(std::io::Error::other("wrong fixture config").into())}
    let win=WindowBuilder::new(app,"owner-origin-window").title("Owner native origin fixture").inner_size(900.0,500.0).build()?;
-   let public_view=win.add_child(builder("owner-native-public",PUBLIC,&data),LogicalPosition::new(0.0,0.0),LogicalSize::new(450.0,500.0))?;
-   attach(app.handle(),&public_view,public.clone(),false).map_err(std::io::Error::other)?;
-   let panel_view=win.add_child(builder("owner-native-panel",PANEL,&data),LogicalPosition::new(450.0,0.0),LogicalSize::new(450.0,500.0))?;
-   attach(app.handle(),&panel_view,package.clone(),true).map_err(std::io::Error::other)?;
+   let public_view=win.add_child(builder("owner-native-public",Arc::new(Mutex::new(Some(PUBLIC.into()))),&data,false),LogicalPosition::new(0.0,0.0),LogicalSize::new(450.0,500.0))?;
+   attach(app.handle(),&public_view,public.clone(),None).map_err(std::io::Error::other)?;
+   let target=Arc::new(Mutex::new(None));
+   let panel_view=win.add_child(builder("owner-native-panel",target.clone(),&data,true),LogicalPosition::new(450.0,0.0),LogicalSize::new(450.0,500.0))?;
+   attach(app.handle(),&panel_view,package.clone(),Some(target)).map_err(std::io::Error::other)?;
    Ok(())
   }).run(tauri::generate_context!("owner-origin-fixture/tauri.conf.json")).map_err(|_|DENIED.to_owned())?;
  let _=fs::remove_dir_all(root);Ok(())
