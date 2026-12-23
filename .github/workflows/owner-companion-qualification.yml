@@ -1,0 +1,83 @@
+name: Isolated owner companion Windows transport qualification
+on:
+  push:
+    branches: ['verify/owner-companion-transport']
+    paths:
+      - 'native/desktop/src-tauri/src/owner_companion_transport.rs'
+      - 'native/desktop/tests/owner_companion_fixture.rs'
+      - '.github/workflows/owner-companion-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: owner-companion-verification-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows-transport:
+    if: github.ref == 'refs/heads/verify/owner-companion-transport'
+    runs-on: windows-latest
+    timeout-minutes: 85
+    defaults:
+      run:
+        working-directory: native/desktop
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+      - name: Verify exact test sources and build standalone synthetic child
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          function Verify-Source($path, $expected) {
+            $content = [IO.File]::ReadAllText((Resolve-Path $path).Path).Replace([string][char]13+[char]10,[string][char]10)
+            $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($content))).ToLowerInvariant()
+            if ($actual -ne $expected) { throw "Unexpected source $path" }
+          }
+          Verify-Source 'src-tauri/src/owner_companion_transport.rs' 'b32039b5341c1ddadfba44b3fa94b5adfe62265ecbe6b621b2aa3c95ca14e89b'
+          Verify-Source 'tests/owner_companion_fixture.rs' '3c759c270f52502a10186a0c39c6fc21d6d5f5392c0645b587b7c2afbde6e370'
+          $entry = (Resolve-Path 'src-tauri/src/main.rs').Path
+          $entryCode = [System.IO.File]::ReadAllText($entry)
+          $pattern = '(?m)^mod extension_companion;(?=\r?$)'
+          if ([regex]::Matches($entryCode,$pattern).Count -ne 1 -or $entryCode.Contains('mod owner_companion_transport;')) { throw 'Unexpected production entry point' }
+          # Temporary module registration only inside the disposable Windows test checkout.
+          $entryCode = [regex]::Replace($entryCode,$pattern,'mod extension_companion;'+[Environment]::NewLine+'#[cfg(windows)]'+[Environment]::NewLine+'mod owner_companion_transport;')
+          [System.IO.File]::WriteAllText($entry,$entryCode,[Text.UTF8Encoding]::new($false))
+          if (!(Select-String -Path $entry -Pattern '^mod owner_companion_transport;$' -Quiet)) { throw 'Test module missing' }
+          $dir = Join-Path $env:RUNNER_TEMP 'owner-companion-isolated'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $fixture = Join-Path $dir 'owner-companion-fixture.exe'
+          rustc --edition 2021 -C opt-level=2 tests/owner_companion_fixture.rs -o $fixture
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $fixture)) { throw 'Fixture compile failed' }
+          $pin = (Get-FileHash $fixture -Algorithm SHA256).Hash.ToLowerInvariant()
+          # Independently recorded pin from reviewed fixture build, not fixture
+          # manifest/output or user's actual executable. No real secrets.
+          "MINTERNET_OWNER_FIXTURE=$fixture" >> $env:GITHUB_ENV
+          "MINTERNET_OWNER_FIXTURE_SHA256=$pin" >> $env:GITHUB_ENV
+          "Verified exact source: $env:GITHUB_SHA. Synthetic fixture digest: $pin." >> $env:GITHUB_STEP_SUMMARY
+      - name: Compile Windows native target and exercise owner companion fixture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --manifest-path src-tauri/Cargo.toml --release owner_companion_transport::tests:: -- --test-threads=1 --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/owner-companion-transport.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Rust compilation or transport tests failed' }
+          $report = Get-Content "$env:RUNNER_TEMP/owner-companion-transport.txt" -Raw
+          foreach ($test in @('approved_exact_pin_and_private_protocol_revoke_kills_child','tampered_pin_or_expired_approval_never_launches','wrong_sequence_oversize_unknown_fields_fail_closed','child_timeout_and_crash_revoke','owner_generation_change_and_expiry_revoke')) {
+            if (!$report.Contains("test owner_companion_transport::tests::$test ... ok")) { throw "Missing expected successful test $test" }
+          }
+          if (!$report.Contains('test result: ok. 5 passed; 0 failed; 0 ignored')) { throw 'Unexpected test count' }
+          'PASS: Windows native compile and five inherited synthetic child process qualification tests. No user profile, browser launch, external listener, real account, live connector, release or production registration.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Preserve diagnostic log only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owner-companion-transport-log
+          path: ${{ runner.temp }}/owner-companion-transport.txt
+          if-no-files-found: ignore
+          retention-days: 3
