@@ -157,64 +157,19 @@ impl Vault {
         let preferred=eligible.into_iter().filter(|e|e.preferred).collect::<Vec<_>>();
         if preferred.len()==1{Some((*preferred[0]).clone())}else{None}
     }
-    /// Automatic selection refuses conflicting WGU accounts or passwords.
-    /// Explicitly saved exact-site settings always take precedence.
+    /// A login can only fill its own explicitly saved HTTPS origin.
+    /// A former institution-wide preference must not send it to another subdomain.
     pub fn matching_site(&self,destination:&str,manual:bool,username:Option<&str>,
                          source_origin:Option<&str>)->Option<Entry>{
         if !self.unlocked(){return None;}
-        if manual{
-            let source=source_origin.unwrap_or(destination);
-            if source!=destination &&
-               !(trusted_wgu_origin(source)&&trusted_wgu_origin(destination)){
-                return None;
-            }
-            return self.matching(source,true,username);
-        }
-        // A destination's explicit opt-out always takes precedence. A
-        // preferred WGU credential must never override that safety setting.
-        if self.entries.iter().any(|e|e.origin==destination&&!e.autofill){
+        if source_origin.is_some_and(|source|source!=destination){return None;}
+        if !manual && self.entries.iter().any(|e|e.origin==destination&&!e.autofill){
             return None;
         }
-        if trusted_wgu_origin(destination){
-            // The user selects one WGU-wide default in the Logins manager.
-            // It overrides an old, enabled exact-site credential on other
-            // WGU subdomains without ever matching phishing lookalikes.
-            let preferred=self.entries.iter().filter(|entry|
-                entry.preferred && entry.autofill &&
-                trusted_wgu_origin(&entry.origin)).collect::<Vec<_>>();
-            if preferred.len()==1{return Some((*preferred[0]).clone());}
-            if preferred.len()>1{return None;}
-        }
-        if self.entries.iter().any(|e|e.origin==destination){
-            return self.matching(destination,false,None);
-        }
-        if !trusted_wgu_origin(destination){return None;}
-        let mut choices=Vec::<&Entry>::new();
-        for entry in self.entries.iter().filter(|e|
-            e.autofill && trusted_wgu_origin(&e.origin)){
-            if !choices.iter().any(|known|known.username==entry.username &&
-                                  known.password==entry.password){
-                choices.push(entry);
-            }
-        }
-        if choices.len()==1{return Some((*choices[0]).clone());}
-        let preferred=choices.into_iter().filter(|choice|
-            self.entries.iter().any(|entry|entry.preferred &&
-                entry.username==choice.username && entry.password==choice.password &&
-                trusted_wgu_origin(&entry.origin))).collect::<Vec<_>>();
-        if preferred.len()==1{Some(preferred[0].clone())}else{None}
+        self.matching(destination,manual,username)
     }
     pub fn prefer_site(&mut self,origin:&str,username:&str)->bool{
-        if !self.unlocked(){return false;}
-        if !self.entries.iter().any(|e|e.origin==origin &&
-            e.username==username&&e.autofill){return false;}
-        let shared=trusted_wgu_origin(origin);
-        for item in &mut self.entries{
-            if item.origin==origin || (shared&&trusted_wgu_origin(&item.origin)){
-                item.preferred=item.origin==origin && item.username==username;
-            }
-        }
-        true
+        self.prefer(origin,username)
     }
     fn key_from(password:&str,salt:&[u8;16]) -> Result<[u8;32],String> {
         if password.len()<12||password.len()>1024{return Err("Master password must contain 12–1024 characters".into());}
@@ -672,37 +627,33 @@ mod tests {
         let _=fs::remove_file(file);
     }
     #[test]
-    fn wgu_subdomains_share_only_an_unambiguous_enabled_login(){
-        let path=std::env::temp_dir().join(format!("minternet-wgu-test-{}.enc",rand::random::<u64>()));
+    fn website_matching_is_exact_even_on_wgu_subdomains(){
+        let path=std::env::temp_dir().join(format!("minternet-exact-site-test-{}.enc",rand::random::<u64>()));
         let mut vault=Vault::default();
         vault.unlock(&path,"correct horse battery staple",true).unwrap();
         vault.put("https://my.wgu.edu".into(),"student".into(),"first-secret".into(),true).unwrap();
-        assert_eq!(vault.matching_site("https://access.wgu.edu",false,None,None)
-            .unwrap().password,"first-secret");
-        assert_eq!(vault.matching_site("https://arbitrary.wgu.edu",false,None,None)
-            .unwrap().username,"student");
+        assert!(vault.matching_site("https://access.wgu.edu",false,None,None).is_none());
+        assert!(vault.matching_site("https://arbitrary.wgu.edu",false,None,None).is_none());
         assert!(vault.matching_site("https://access.wgu.edu.evil.example",false,None,None).is_none());
         assert!(vault.matching_site("https://fakewgu.edu",false,None,None).is_none());
         assert!(!trusted_wgu_origin("http://access.wgu.edu"));
         assert!(!trusted_wgu_origin("https://wgu.edu.attacker.example"));
         assert!(!trusted_wgu_origin("https://access.wgu.edu:8443"));
         vault.put("https://access.wgu.edu".into(),"student".into(),"second-secret".into(),true).unwrap();
-        assert!(vault.matching_site("https://other.wgu.edu",false,None,None).is_none());
         assert!(vault.prefer_site("https://my.wgu.edu","student"));
-        assert_eq!(vault.matching_site("https://other.wgu.edu",false,None,None)
-            .unwrap().password,"first-secret");
         assert_eq!(vault.matching_site("https://access.wgu.edu",false,None,None)
-            .unwrap().password,"first-secret");
+            .unwrap().password,"second-secret");
+        assert!(vault.matching_site("https://other.wgu.edu",true,
+            Some("student"),Some("https://my.wgu.edu")).is_none());
         vault.put("https://other.wgu.edu".into(),"student".into(),"disabled".into(),false).unwrap();
         assert!(vault.matching_site("https://other.wgu.edu",false,None,None).is_none());
-        assert_eq!(vault.matching_site("https://access.wgu.edu",false,None,None)
-            .unwrap().password,"first-secret");
-        // A user-selected record can fill another verified WGU origin.
-        assert_eq!(vault.matching_site("https://other.wgu.edu",true,
-            Some("student"),Some("https://my.wgu.edu")).unwrap().password,"first-secret");
-        assert!(vault.matching_site("https://notwgu.example",true,
+        assert!(vault.matching_site("https://access.wgu.edu",true,
             Some("student"),Some("https://my.wgu.edu")).is_none());
-        vault.lock();let _=fs::remove_file(path);
+        assert_eq!(vault.matching_site("https://access.wgu.edu",true,
+            Some("student"),Some("https://access.wgu.edu")).unwrap().password,"second-secret");
+        vault.lock();
+        assert!(vault.matching_site("https://access.wgu.edu",false,None,None).is_none());
+        let _=fs::remove_file(path);
     }
     #[test]
     fn editing_saved_login_retains_old_password_unless_replaced(){

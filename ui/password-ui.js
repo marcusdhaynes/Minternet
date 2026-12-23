@@ -12,15 +12,7 @@
   const call=(name,value)=>window.minternet?.command(name,value);
   let existing=false,unlocked=false;
   let entries=[],editing=null;
-  const isWguOrigin=origin=>{
-    try{
-      const url=new URL(origin),host=url.hostname.toLowerCase();
-      return url.protocol==='https:'&&(url.port===''||url.port==='443')&&
-        (host==='wgu.edu'||host.endsWith('.wgu.edu'));
-    }catch{return false;}
-  };
-  const siteMatches=(source,destination)=>source===destination||
-    (isWguOrigin(source)&&isWguOrigin(destination));
+  const siteMatches=(source,destination)=>Boolean(source&&source===destination);
   function resetEditor(){
     editing=null;
     $('vaultEntryTitle').textContent='Add Login';
@@ -108,10 +100,10 @@
       username.textContent=entry.origin+' · '+entry.username;
       caption.append(domain,username);
       const fill=document.createElement('button');fill.type='button';fill.textContent='Fill';
-      fill.title='Fill the current matching HTTPS site (WGU family supported)';
+      fill.title='Fill the current exact HTTPS website';
       fill.addEventListener('click',async()=>{
         if(!siteMatches(entry.origin,activeSite())){
-          report('Open '+entry.origin+' or a verified matching website first.');return;
+          report('Open '+entry.origin+' first.');return;
         }
         const answer=await invoke('vault-fill',{origin:entry.origin,username:entry.username});
         if(!answer?.filled){
@@ -127,48 +119,48 @@
         screen.hidden=true;
         void call('chrome-overlay',false).catch(()=>{});
         window.minternetToast?.('Filling saved login…');
-        let confirmed=false,redirected=false;
+        let confirmed=false,redirected=false,usernameOnly=false;
         for(let attempt=0;attempt<12;attempt++){
           if(startingSite&&activeSite()&&activeSite()!==startingSite){
             redirected=true;
-            window.minternetToast?.('Sign-on redirected; continue any WGU verification.');
+            window.minternetToast?.('The website changed. Continue on the new page.');
             break;
           }
           await new Promise(done=>setTimeout(done,450));
           let status=null;
           try{status=await call('vault-fill-status');}catch{}
+          if(status?.usernameFilled)usernameOnly=true;
           if(status?.usernameFilled&&status?.passwordFilled){
             confirmed=true;
-            window.minternetToast?.(
-              status.submitted?'WGU Sign On submitted; complete any required verification.':
-              'Username and password filled successfully.');
+            window.minternetToast?.('Username and password filled. Sign in when ready.');
             break;
           }
         }
         if(!confirmed&&!redirected){
           window.minternetToast?.(
-            'Fill was not confirmed. Check the saved WGU login and unlock status.');
+            usernameOnly?'Username filled. Continue on the website for the password step.':
+            'Fill was not confirmed. Check the saved website, form and vault unlock status.');
         }
         screen.hidden=false;
         close(); // Apply the chosen auto-lock AFTER the verification.
       });
-      if(isWguOrigin(entry.origin)){
+      {
         const wguDefault=document.createElement('button');
         wguDefault.type='button';wguDefault.className='vault-wgu-default';
-        wguDefault.textContent=entry.preferred?'WGU Default ✓':'Use For WGU';
-        wguDefault.title='Autofill this saved login on verified WGU websites';
+        wguDefault.textContent=entry.preferred?'Site Default ✓':'Use For This Site';
+        wguDefault.title='Autofill this saved login only on its exact HTTPS origin';
         wguDefault.disabled=entry.autofill===false;
         wguDefault.addEventListener('click',async()=>{
-          const result=await invoke('vault-wgu-default',{
+          const result=await invoke('vault-prefer-login',{
             origin:entry.origin,username:entry.username
           });
           if(result?.ok){
             await list();
-            report('Selected WGU login will autofill on verified WGU sign-in pages while Logins is unlocked.');
+            report('Selected login will autofill only on this exact website while Logins is unlocked.');
           }
         });
         row.append(caption,fill,wguDefault);
-      }else row.append(caption,fill);
+      }
       const edit=document.createElement('button');edit.type='button';
       edit.textContent='Edit';edit.className='vault-edit';
       edit.title='Edit this saved login';
@@ -198,7 +190,7 @@
     await protection?.refresh();
     await refresh();
     if(!unlocked)report('Enter your existing password to access saved data.');
-    else if(isWguOrigin(activeSite())){
+    else if(activeSite()){
       const diagnostic=await invoke('vault-autofill-check');
       if(diagnostic&&!diagnostic.ready)report(diagnostic.reason);
     }

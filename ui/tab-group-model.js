@@ -1,6 +1,6 @@
 'use strict';
-// Tiny, dependency-free tab-group model. Group definitions persist; tab assignments
-// are deliberately session-only because native tab IDs restart when Minternet opens.
+// Tiny, dependency-free tab-group model. Stable native sync IDs survive browser restart;
+// transient native IDs, private/Tor/Secret tabs never enter persistent membership.
 (function (root, factory) {
   const result = factory();
   if (typeof module === 'object' && module.exports) module.exports = result;
@@ -31,6 +31,7 @@
     // Assignments are restored separately against the native session's ordered tabs.
     state.restoredSlots=Array.isArray(raw.slots)?raw.slots.slice(0,100).map(x=>typeof x==='string'?x:null):null;
     state.restoredOrder=Array.isArray(raw.visualOrder)?raw.visualOrder.filter(n=>Number.isSafeInteger(n)&&n>=0&&n<100):null;
+    state.restoredTabState=raw.version===3&&Array.isArray(raw.tabState)?raw.tabState.slice(0,10000):null;
     return state;
   }
   const serialize = state => JSON.stringify({ version: 2, groups: state.groups, slots: state.order.map(id=>state.assignments[String(id)]||null) });
@@ -109,6 +110,58 @@
     state.order=state.order.filter(id=>valid.has(String(id)));
     for(const id of tabIds)if(!state.order.includes(id))state.order.push(id);
   }
+  const persistentTab=t=>t&&!t.private&&!t.tor&&!t.isTor&&!t.secretTab&&!t.secretPending;
+  const stableId=t=>persistentTab(t)&&typeof t.syncId==='string'&&/^[a-f0-9]{32}$/i.test(t.syncId)?t.syncId.toLowerCase():null;
+  function persistentSnapshot(state,tabs){
+    const normal=tabs.filter(persistentTab);
+    const eligible=new Set(normal.map(t=>t.id));
+    const protectedGroups=new Set(tabs.filter(t=>!persistentTab(t)).map(t=>state.assignments[String(t.id)]).filter(Boolean));
+    const ordinaryGroups=new Set(normal.map(t=>state.assignments[String(t.id)]).filter(Boolean));
+    const groups=state.groups.filter(g=>!protectedGroups.has(g.id)||ordinaryGroups.has(g.id));
+    const allowed=new Set(groups.map(g=>g.id));
+    const map=new Map(normal.map(t=>[t.id,t]));
+    const ids=[...new Set([...state.order.filter(id=>eligible.has(id)),...normal.map(t=>t.id)])];
+    if(normal.length&&normal.some(t=>!stableId(t))){
+      // Older chrome engines without persistent IDs retain conservative v2 compatibility.
+      const positions=new Map(normal.map((t,i)=>[t.id,i]));
+      return {version:2,groups,slots:normal.map(t=>!t.pinned&&allowed.has(state.assignments[String(t.id)])?state.assignments[String(t.id)]:null),visualOrder:ids.map(id=>positions.get(id)).filter(i=>i!==undefined)};
+    }
+    const seen=new Set(),tabState=[];
+    for(const id of ids){
+      const t=map.get(id),syncId=stableId(t);
+      if(!syncId||seen.has(syncId))continue;
+      seen.add(syncId);
+      const groupId=state.assignments[String(id)];
+      tabState.push({syncId,groupId:!t.pinned&&allowed.has(groupId)?groupId:null});
+    }
+    return {version:3,groups,tabState};
+  }
+  function restorePersistent(state,tabs){
+    if(!tabs.length)return false;
+    if(state.restoredTabState!==null&&state.restoredTabState!==undefined){
+      const map=new Map(),ambiguous=new Set();
+      for(const t of tabs){const key=stableId(t);if(!key)continue;if(map.has(key)){ambiguous.add(key);map.delete(key);}else if(!ambiguous.has(key))map.set(key,t);}
+      const restored=[],used=new Set();
+      for(const record of state.restoredTabState){
+        const key=typeof record?.syncId==='string'?record.syncId.toLowerCase():'';
+        const t=map.get(key);
+        if(!t||used.has(t.id))continue;
+        used.add(t.id);restored.push(t.id);
+        if(!t.pinned&&get(state,record.groupId))assign(state,t.id,record.groupId);
+      }
+      state.order=[...restored,...tabs.map(t=>t.id).filter(id=>!used.has(id))];
+      state.restoredTabState=null;state.restoredSlots=null;state.restoredOrder=null;
+      return true;
+    }
+    // Legacy slots excluded only private tabs and had no identity. Never
+    // guess when the record counts differ, since the wrong tab could be hidden.
+    if(state.restoredSlots&&tabs.every(persistentTab)&&state.restoredSlots.length===tabs.length){
+      tabs.forEach((t,i)=>{if(!t.pinned&&get(state,state.restoredSlots[i]))assign(state,t.id,state.restoredSlots[i]);});
+      if(state.restoredOrder)state.order=[...new Set([...state.restoredOrder.map(i=>tabs[i]?.id).filter(Boolean),...tabs.map(t=>t.id)])];
+    }
+    state.restoredSlots=null;state.restoredOrder=null;
+    return true;
+  }
   function sortedTabs(state,tabs) {
     const pos=new Map(state.order.map((id,i)=>[id,i]));
     return [...tabs].sort((a,b)=>(pos.get(a.id)??Infinity)-(pos.get(b.id)??Infinity));
@@ -146,5 +199,5 @@
   }
   return { colors, MAX_GROUPS, blank, hydrate, serialize, get, findTab, create, update, remove,
     assign, assignMany, prune, sortedTabs, insertAfter, moveRelative, moveBlockRelative, moveGroupRelative,
-    tabsIn, isVisibleTab, visibleFallback };
+    tabsIn, isVisibleTab, visibleFallback, persistentSnapshot, restorePersistent };
 });

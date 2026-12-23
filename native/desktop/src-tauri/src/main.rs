@@ -27,6 +27,7 @@ mod extensions;
 mod extension_archive;
 mod portable_updater;
 mod session_lifecycle;
+mod session_persistence;
 mod auth_popup;
 mod passkey_support;
 #[cfg(any(windows,target_os="linux"))]
@@ -330,6 +331,7 @@ struct Snapshot {
     split_ids: Vec<u32>,
     split_left: bool,
     split_layouts: Vec<SavedSplit>,
+    group_session: Value,
 }
 
 // Opening the folder alone never authorizes opening individual sites.
@@ -384,6 +386,7 @@ struct Browser {
     last_notified: Option<Snapshot>,
     warming: HashSet<u32>,
     tab_limit: usize,
+    group_session: Value,
 }
 
 #[derive(Clone,Serialize,Deserialize)]
@@ -727,6 +730,26 @@ fn checked_download_path(app:&tauri::AppHandle,id:u64)->Result<PathBuf,String>{
         || path.file_name().and_then(|n|n.to_str())!=Some(saved.1.as_str()){
         return Err("Download path is no longer valid".into());
     }
+    // A file may have been replaced after its original download. Never
+    // open/drag a newly disguised PE or a mislabeled executable.
+    if is_disguised_executable(&path) || (path.extension().and_then(|x|x.to_str())
+        .is_some_and(|x|x.eq_ignore_ascii_case("exe")) && download_signature(&path)!=Some("exe")){
+        return Err("Downloaded executable is no longer valid".into());
+    }
+    #[cfg(windows)]
+    {
+        // Canonicalization establishes the allowed-directory boundary but
+        // ShellExecute/Explorer expect conventional DOS/UNC names. Strip
+        // only the verbatim prefix, preserving the validated absolute path.
+        let text=path.to_string_lossy();
+        if let Some(rest)=text.strip_prefix(r"\\?\UNC\"){
+            return Ok(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest)=text.strip_prefix(r"\\?\"){
+            let conventional=PathBuf::from(rest);
+            if conventional.is_absolute(){return Ok(conventional);}
+        }
+    }
     Ok(path)
 }
 #[cfg(windows)]
@@ -927,6 +950,7 @@ impl Browser {
             last_notified: None,
             warming: HashSet::new(),
             tab_limit: 0,
+            group_session: Value::Null,
         }
     }
     fn active(&self) -> Option<&Tab> {
@@ -973,6 +997,7 @@ impl Browser {
             active_id: self.active_id,
             extensions_count: 0,
             split_ids:Vec::new(),split_left:false,split_layouts:Vec::new(),
+            group_session:self.group_session.clone(),
             tabs: self.tabs.iter().map(|t| PublicTab {
                 id:t.id,
                 title:if t.secret_id.is_some(){"Secret Tab".into()}else{t.title.clone()},
@@ -1090,7 +1115,47 @@ fn session_file(app: &tauri::AppHandle) -> Result<PathBuf,String> {
         return Ok(std::env::temp_dir().join("minternet-supertab-fixture.v1.json"));
     }
     let dir=app.path().app_data_dir().map_err(|e|e.to_string())?;
+    if is_spawned_browser_window(){
+        static WINDOW_ID:std::sync::OnceLock<String>=std::sync::OnceLock::new();
+        let unique=WINDOW_ID.get_or_init(new_sync_id);
+        return Ok(dir.join(format!("browser-session.window.{}.{unique}.json",std::process::id())));
+    }
     Ok(dir.join("browser-session.v1.json"))
+}
+static SESSION_CLOSING:AtomicBool=AtomicBool::new(false);
+static SESSION_WRITE:Mutex<()>=Mutex::new(());
+fn eligible_group_tabs(browser:&Browser)->HashMap<String,bool>{
+    browser.tabs.iter().filter(|t|!t.private&&!t.tor&&t.secret_id.is_none())
+        .map(|t|(t.sync_id.to_ascii_lowercase(),t.pinned)).collect()
+}
+// Secondary windows have separate atomic checkpoints. A new primary may
+// recover only closed windows or definitely dead prior processes.
+fn recoverable_window_sessions(dir:&std::path::Path)->Vec<(PathBuf,Value)>{
+    let Ok(entries)=std::fs::read_dir(dir) else{return Vec::new()};
+    let mut paths=HashSet::new();
+    for entry in entries.flatten(){
+        let file=entry.file_name();let file=file.to_string_lossy();
+        let Some(rest)=file.strip_prefix("browser-session.window.") else{continue};
+        let Some((pid,tail))=rest.split_once('.') else{continue};
+        let Ok(pid)=pid.parse::<u32>() else{continue};
+        let Some((nonce,extension))=tail.split_once('.') else{continue};
+        if pid==std::process::id()||nonce.len()!=32||!nonce.bytes().all(|b|b.is_ascii_hexdigit())||!matches!(extension,"json"|"tmp"|"bak"){continue;}
+        paths.insert((pid,dir.join(format!("browser-session.window.{pid}.{nonce}.json"))));
+    }
+    let mut paths=paths.into_iter().collect::<Vec<_>>();paths.sort_by(|a,b|a.1.cmp(&b.1));
+    paths.into_iter().filter_map(|(pid,path)|{
+        let data=read_session_data(&path)?;
+        if data["windowPid"].as_u64()!=Some(pid as u64){return None;}
+        if data["closed"].as_bool()!=Some(true)&&session_lifecycle::is_running(pid){return None;}
+        Some((path,data))
+    }).collect()
+}
+fn consume_window_checkpoints(paths:&[(PathBuf,Value)]){
+    for (path,_) in paths{
+        for candidate in [path.clone(),path.with_extension("tmp"),path.with_extension("bak"),path.with_extension("bak-tmp")]{
+            let _=std::fs::remove_file(candidate);
+        }
+    }
 }
 // Updates can interrupt a replacement between writing .tmp and installing
 // the new session file. Recover the freshest complete JSON document, never
@@ -1173,18 +1238,20 @@ fn restored_split_layout(data:&Value,restored:&HashMap<usize,u32>)->(Vec<u32>,bo
         .filter(|v|v.is_finite()).unwrap_or(0.5).clamp(0.2,0.8);
     (ids,left,(ratio("horizontal"),ratio("vertical")))
 }
-fn save_session(app: &tauri::AppHandle) -> Result<(),String> {
-    if is_spawned_browser_window(){return Ok(());}
+fn save_session(app: &tauri::AppHandle) -> Result<(),String> {save_session_inner(app,true)}
+fn save_session_checkpoint(app:&tauri::AppHandle)->Result<(),String>{save_session_inner(app,false)}
+fn save_session_inner(app: &tauri::AppHandle,sample_live:bool) -> Result<(),String> {
+    let _write=SESSION_WRITE.lock().map_err(|e|e.to_string())?;
     // Capture live locations even for background tabs. ChatGPT and other SPAs
     // can change routes without a top-level WebView navigation callback.
     // Never query site DOM or save private / secret URLs.
-    let live_views={
+    let live_views=if sample_live{
         let store=app.state::<Mutex<Browser>>();
         let browser=store.lock().map_err(|e|e.to_string())?;
         browser.tabs.iter().filter(|t|!t.private && !t.tor && t.secret_id.is_none() &&
             !t.loading).filter_map(|t|t.view.as_ref().map(|v|(t.id,v.clone())))
             .collect::<Vec<_>>()
-    };
+    }else{Vec::new()};
     let mut actual_urls=HashMap::new();
     for (id,label) in live_views {
         if let Some(view)=app.get_webview(&label) {
@@ -1223,7 +1290,9 @@ fn save_session(app: &tauri::AppHandle) -> Result<(),String> {
         let layout=session_split_layout(&split,left,ratios,&persistent_ids);
         let layouts=archived.iter().map(|saved|session_split_layout(&saved.ids,saved.split_left,saved.ratios,&persistent_ids))
             .filter(|saved|saved["slots"].as_array().is_some_and(|ids|ids.len()>1)).collect::<Vec<_>>();
-        json!({"version":1,"tabs":tabs,"active":active,"split":layout,"archivedSplits":layouts})
+        json!({"version":1,"tabs":tabs,"active":active,"split":layout,"archivedSplits":layouts,
+            "groupSession":session_persistence::sanitize_groups(&browser.group_session,&eligible_group_tabs(&browser)),
+            "windowPid":std::process::id(),"closed":SESSION_CLOSING.load(Ordering::Acquire)})
     };
     let file=session_file(app)?;
     let bytes=serde_json::to_vec(&data).map_err(|e|e.to_string())?;
@@ -1260,7 +1329,12 @@ fn restore_session(app: &tauri::AppHandle) {
         restore_pinned(app);return;
     }
     let Ok(path)=session_file(app) else {restore_pinned(app);return};
-    let Some(data)=read_session_data(&path) else {restore_pinned(app);return};
+    let smoke=std::env::args().any(|a|a.starts_with("--minternet-")&&(a.ends_with("-smoke")||a.ends_with("-reopen")));
+    let recovered=if !smoke&&!is_spawned_browser_window(){path.parent().map(recoverable_window_sessions).unwrap_or_default()}else{Vec::new()};
+    let primary=read_session_data(&path);
+    if primary.is_none()&&recovered.is_empty(){restore_pinned(app);return;}
+    let mut data=primary.unwrap_or_else(||json!({"version":1,"tabs":[],"active":null}));
+    if !recovered.is_empty(){data=session_persistence::merge(data,recovered.iter().map(|(_,data)|data.clone()).collect());}
     let Some(saved)=data.get("tabs").and_then(Value::as_array) else {restore_pinned(app);return};
     let state=app.state::<Mutex<Browser>>();
     let Ok(mut browser)=state.lock() else {return};
@@ -1304,6 +1378,7 @@ fn restore_session(app: &tauri::AppHandle) {
         .or_else(||browser.tabs.iter().rev().find(|t|t.url!=HOME).map(|t|t.id))
         .or_else(||browser.tabs.last().map(|t|t.id))
         .unwrap_or(0);
+    browser.group_session=session_persistence::sanitize_groups(&data["groupSession"],&eligible_group_tabs(&browser));
     drop(browser);
     let (ids,left,ratios)=restored_split_layout(&data,&restored_ids);
     let mut used:HashSet<u32>=ids.iter().copied().collect();
@@ -1323,6 +1398,9 @@ fn restore_session(app: &tauri::AppHandle) {
     if let Ok(mut side)=app.state::<SplitThreeLeft>().0.lock(){*side=left;}
     if let Ok(mut saved)=app.state::<SplitRatios>().0.lock(){*saved=ratios;};
     if let Some(active)=restored_active{select_split_layout(app,active);}
+    // Only retire recovered checkpoint files AFTER the merged primary session
+    // has been durably written. A failed write leaves every recovery record.
+    if !recovered.is_empty()&&save_session_checkpoint(app).is_ok(){consume_window_checkpoints(&recovered);}
 }
 
 fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
@@ -1342,9 +1420,8 @@ fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
 
 struct SessionSaveQueued(AtomicBool);
 fn schedule_session_save(app:&tauri::AppHandle){
-    // Secondary browser windows must not overwrite the original window's
-    // pinned/restored session file when they close or switch tabs.
-    if is_spawned_browser_window(){return;}
+    // Every window schedules its own checkpoint; secondary files are isolated.
+    if SESSION_CLOSING.load(Ordering::Acquire){return;}
     // Saving session URLs queries native WebView controllers. Doing it inside
     // every tab-state notification/COM callback causes redundant main-thread
     // work and can destabilize WebView2 during rapid navigation.
@@ -1355,7 +1432,7 @@ fn schedule_session_save(app:&tauri::AppHandle){
         std::thread::sleep(Duration::from_millis(650));
         let callback_handle=handle.clone();
         if handle.run_on_main_thread(move||{
-            let _=save_session(&callback_handle);
+            if !SESSION_CLOSING.load(Ordering::Acquire){let _=save_session(&callback_handle);}
             callback_handle.state::<SessionSaveQueued>().0.store(false,Ordering::Release);
         }).is_err(){
             handle.state::<SessionSaveQueued>().0.store(false,Ordering::Release);
@@ -3059,7 +3136,7 @@ fn reconcile_visible_child_bounds(app:&tauri::AppHandle)->bool {
             let (x,y,w,_)=split_rect_on_side(index,count,width,available,top,ratios.0,ratios.1,left);
             if let Some(view)=app.get_webview(&format!("split-badge-{id}")){
                 native_surface::verify(&view,parent_hwnd,[(x*scale).round() as i32,(y*scale).round() as i32,
-                    (w.min(104.0)*scale).round() as i32,(16.0*scale).round() as i32]);
+                    (w.min(148.0).max(1.0)*scale).round() as i32,(20.0*scale).round() as i32]);
             }
         }
         for (axis,x,y,w,h) in split_divider_rects(count,width,available,top,ratios,left){
@@ -4829,7 +4906,11 @@ fn apply_volume_to_site(app:&tauri::AppHandle,id:u32,label:&str,initialize:bool)
             include_str!("../../../../ui/audio-gain.js"));
         let _=view.eval(&script);
     }else{
-        let _=view.eval(&format!("window.__minternetAudioGain?.setLevel({ratio});"));
+        // A toolbar event may race document navigation. Reinstall only if
+        // the new document has not yet received the initialization script.
+        let script=format!("if(!window.__minternetAudioGain?.setLevel){{ {} }}\nwindow.__minternetAudioGain?.setLevel({ratio});",
+            include_str!("../../../../ui/audio-gain.js"));
+        let _=view.eval(&script);
     }
     #[cfg(windows)]
     {
@@ -4971,33 +5052,49 @@ fn unlock_permitted_sections_from_device(app:&tauri::AppHandle){
         }
     }
 }
+fn stop_login_job(app:&tauri::AppHandle,id:u32){
+    let label=app.state::<Mutex<Browser>>().lock().ok().and_then(|b|
+        b.tabs.iter().find(|t|t.id==id).and_then(|t|t.view.clone()));
+    if let Some(view)=label.and_then(|label|app.get_webview(&label)){
+        let _=view.eval("window.__minternetLoginJob?.stop?.();");
+    }
+}
+fn stop_all_login_jobs(app:&tauri::AppHandle){
+    let ids=app.state::<Mutex<Browser>>().lock().map(|b|
+        b.tabs.iter().map(|t|t.id).collect::<Vec<_>>()).unwrap_or_default();
+    for id in ids{stop_login_job(app,id);}
+}
 // Modern login providers replace forms without a top-level navigation event.
 // Recheck the selected real HTTPS page without prompting or submitting; the
 // native vault still enforces an unlocked login section and origin matching.
 fn schedule_wgu_login_autofill(app:&tauri::AppHandle){
     let owner=app.clone();
+    let last_login=std::sync::Arc::new(Mutex::new(None::<u32>));
     std::thread::spawn(move||{
         loop{
             std::thread::sleep(Duration::from_millis(900));
             if owner.get_window("main").is_none(){break;}
-            if !vault_section_allowed(&owner,"logins") &&
-               !vault_section_allowed(&owner,"identities"){continue;}
             let worker=owner.clone();
+            let last_login=last_login.clone();
             let _=owner.run_on_main_thread(move||{
                 let id={
                     let state=worker.state::<Mutex<Browser>>();
                     let Ok(browser)=state.lock()else{return};
-                    let Some(tab)=browser.active()else{return};
-                    if tab.private||tab.tor||tab.secret_id.is_some()||
-                       password_vault::origin(&tab.url).is_err(){return;}
-                    tab.id
+                    browser.active().filter(|tab|!tab.private&&!tab.tor&&tab.secret_id.is_none()&&
+                        password_vault::origin(&tab.url).is_ok()).map(|tab|tab.id)
                 };
-                // A saved eligible credential is mandatory; this is not a
-                // generic form scraper and cannot fill another site's login.
-                if vault_section_allowed(&worker,"logins"){
+                let allowed=vault_section_allowed(&worker,"logins");
+                let current=if allowed{id}else{None};
+                if let Ok(mut last)=last_login.lock(){
+                    if *last!=current{
+                        if let Some(old)=*last{stop_login_job(&worker,old);}
+                        *last=current;
+                    }
+                }
+                if let Some(id)=current{
                     let _=fill_saved_credential(&worker,id,false,None);
                 }
-                if vault_section_allowed(&worker,"identities"){
+                if id.is_some()&&vault_section_allowed(&worker,"identities"){
                     let _=fill_unique_identity_automatically(&worker);
                 }
             });
@@ -5029,6 +5126,7 @@ fn fill_saved_credential_from(app:&tauri::AppHandle,id:u32,manual:bool,
     let (label,address,private)={
         let browser=app.state::<Mutex<Browser>>();
         let b=browser.lock().map_err(|e|e.to_string())?;
+        if b.active_id!=id{return Ok(false);}
         let tab=b.tabs.iter().find(|t|t.id==id).ok_or("Tab not found")?;
         (tab.view.clone(),tab.url.clone(),
             tab.private||tab.tor||tab.secret_id.is_some())
@@ -5039,11 +5137,8 @@ fn fill_saved_credential_from(app:&tauri::AppHandle,id:u32,manual:bool,
     let actual=view.url().map_err(|e|e.to_string())?;
     let actual_origin=password_vault::origin(actual.as_str())?;
     let tab_origin=password_vault::origin(&address)?;
-    if actual_origin!=tab_origin &&
-       !(password_vault::trusted_wgu_origin(&actual_origin)&&
-         password_vault::trusted_wgu_origin(&tab_origin)){
-        return Ok(false);
-    }
+    if actual_origin!=tab_origin{return Ok(false);}
+    if source_origin.is_some_and(|source|source!=actual_origin){return Ok(false);}
     let credential={
         let state=app.state::<Mutex<password_vault::Vault>>();
         let vault=state.lock().map_err(|e|e.to_string())?;
@@ -5055,10 +5150,7 @@ fn fill_saved_credential_from(app:&tauri::AppHandle,id:u32,manual:bool,
     let data=serde_json::json!({
         "origin":actual_origin,
         "username":entry.username,
-        "password":entry.password,
-        // Only verified, encrypted, eligible WGU credentials can trigger
-        // automatic sign-on. All other sites remain fill-only.
-        "autoSubmit":password_vault::trusted_wgu_origin(&actual_origin)
+        "password":entry.password
     });
     // Exact-origin login forms only. A short, bounded observer accommodates
     // React/SPA forms added after the load event; never submit automatically,
@@ -6522,6 +6614,18 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     }
     // All browser context actions are made by the trusted local chrome
     // only. Never accept a tab ID or arbitrary eval script from a webpage.
+    if name=="group-session-checkpoint"{
+        if webview.label()!="chrome"{return Err("Tab groups belong to trusted local browser chrome".into());}
+        {
+            let store=app.state::<Mutex<Browser>>();
+            let mut b=store.lock().map_err(|e|e.to_string())?;
+            let next=session_persistence::sanitize_groups(&value,&eligible_group_tabs(&b));
+            if next.is_null(){return Err("Invalid group checkpoint".into());}
+            b.group_session=next;
+        }
+        schedule_session_save(&app);
+        return Ok(json!({"ok":true}));
+    }
     if matches!(name.as_str(),"window-transfer-strip"|"window-transfer-drop"|"window-transfer-start"|"new-browser-window"){
         if webview.label()!="chrome"{return Err("Window transfer requires trusted browser chrome".into());}
         match name.as_str(){
@@ -7678,7 +7782,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     let required_section=if name.starts_with("vault-card-"){"payments"}
         else if name.starts_with("vault-identity-"){"identities"}
         else if matches!(name.as_str(),"vault-list"|"vault-put"|"vault-edit"|"vault-remove"|
-            "vault-fill"|"vault-fill-status"|"vault-wgu-default"|"vault-associate-login"|"vault-capture-login"){"logins"}
+            "vault-fill"|"vault-fill-status"|"vault-wgu-default"|"vault-prefer-login"|"vault-associate-login"|"vault-capture-login"){"logins"}
         else{""};
     if !required_section.is_empty() && !vault_section_allowed(&app,required_section){
         return Err(format!("Unlock {} to use this section",required_section));
@@ -7959,27 +8063,53 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Ok(json!({"ok":true}));
         }
         "downloads-drag" => {
+            if webview.label()!="chrome"{return Err("Download actions belong to trusted browser chrome".into());}
             let id=value.as_u64().ok_or("Invalid download ID")?;
             let path=checked_download_path(&app,id)?;
             #[cfg(any(windows,target_os="macos"))]
             {
                 let handle=app.clone();
+                let (send,receive)=std::sync::mpsc::channel::<Result<(),String>>();
                 // Browser JS never receives file bytes. Initiate a true OS
-                // CF_HDROP / Finder file drag on the native window thread.
+                // CF_HDROP / Finder copy drag on the native window thread.
+                // Resolve actual native errors rather than reporting success
+                // immediately after merely queuing the drag.
                 app.run_on_main_thread(move||{
-                    if let Some(window)=handle.get_window("main"){
-                        let item=drag::DragItem::Files(vec![path]);
-                        let preview=drag::Image::Raw(include_bytes!("../icons/icon.png").to_vec());
-                        let _=drag::start_drag(&window,item,preview,
-                            |_result,_position|{},drag::Options::default());
+                    let Some(window)=handle.get_window("main") else{
+                        let _=send.send(Err("Browser window unavailable".into()));return;
+                    };
+                    // Reveal the underlying site before entering the OS
+                    // drag loop so browser upload targets can receive files.
+                    if let Ok(mut layout)=handle.state::<Mutex<LayoutCache>>().lock(){
+                        layout.overlay_open=false;layout.size_and_home=None;
+                    }
+                    display_active(&handle);
+                    // Revalidate by ID at the moment of dispatch.
+                    let verified=match checked_download_path(&handle,id){
+                        Ok(file) if file==path=>file,
+                        _=>{let _=send.send(Err("Download changed before drag".into()));return;}
+                    };
+                    let item=drag::DragItem::Files(vec![verified]);
+                    let preview=drag::Image::Raw(include_bytes!("../icons/icon.png").to_vec());
+                    let completed=send.clone();
+                    if let Err(error)=drag::start_drag(&window,item,preview,
+                        move |_result,_position|{let _=completed.send(Ok(()));},
+                        drag::Options{mode:drag::DragMode::Copy,..Default::default()}){
+                        let _=send.send(Err(format!("Native file drag failed: {error:?}")));
                     }
                 }).map_err(|e|e.to_string())?;
+                let result=tauri::async_runtime::spawn_blocking(move||
+                    receive.recv_timeout(std::time::Duration::from_secs(120))
+                        .map_err(|_|"Native file drag did not complete".to_string())
+                ).await.map_err(|e|e.to_string())??;
+                result?;
                 return Ok(json!({"ok":true}));
             }
             #[cfg(not(any(windows,target_os="macos")))]
             {let _=path;return Err("Native file drag is not yet supported on this desktop".into());}
         }
         "downloads-open" | "downloads-reveal" | "downloads-drag-info" => {
+            if webview.label()!="chrome"{return Err("Download actions belong to trusted browser chrome".into());}
             let id=value.as_u64().ok_or("Invalid download ID")?;
             let path=checked_download_path(&app,id)?;
             if name=="downloads-drag-info" {
@@ -8170,6 +8300,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 access.revoke(section);
                 access.any()
             };
+            if matches!(section,"all"|"logins"){stop_all_login_jobs(&app);}
             // Do not destroy the shared key if another intentionally unlocked
             // section is still in use. When all sections lock, clear it.
             if !any_allowed{
@@ -8405,20 +8536,17 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             let id=app.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?.active_id;
             return Ok(json!({"ok":true,"filled":fill_saved_credential(&app,id,false,None)?}));
         }
-        "vault-wgu-default" => {
+        "vault-wgu-default" | "vault-prefer-login" => {
             let address=value.get("origin").and_then(Value::as_str)
-                .ok_or("Select a saved WGU website")?;
+                .ok_or("Select a saved HTTPS website")?;
             let origin=password_vault::origin(address)?;
-            if !password_vault::trusted_wgu_origin(&origin){
-                return Err("Only verified HTTPS *.wgu.edu addresses can share a WGU login".into());
-            }
             let username=value.get("username").and_then(Value::as_str)
-                .ok_or("Select a saved WGU username")?;
+                .ok_or("Select a saved username")?;
             {
                 let state=app.state::<Mutex<password_vault::Vault>>();
                 let mut vault=state.lock().map_err(|e|e.to_string())?;
                 if !vault.prefer_site(&origin,username){
-                    return Err("Choose a saved WGU login with Autofill Automatically enabled".into());
+                    return Err("Choose a saved login with Autofill Automatically enabled".into());
                 }
                 vault.save(&password_vault::file(&app)?)?;
             }
@@ -8452,14 +8580,13 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 let list=vault.list()?;
                 let count=list.as_array().map(|entries|entries.iter().filter(|entry|{
                     let saved=entry.get("origin").and_then(Value::as_str).unwrap_or("");
-                    saved==origin||(password_vault::trusted_wgu_origin(saved)&&
-                        password_vault::trusted_wgu_origin(&origin))
+                    saved==origin
                 }).count()).unwrap_or(0);
                 (matched,count)
             };
             let reason=if available{"Saved login available for this website."}
                 else if candidates==0{"No saved login matches this website."}
-                else{"Autofill selection is ambiguous or disabled for this website. Choose Use For WGU in Logins."};
+                else{"Autofill selection is ambiguous or disabled for this website. Choose Use For This Site in Logins."};
             return Ok(json!({"ready":available,"reason":reason}));
         }
         "vault-fill-status" => {
@@ -10312,10 +10439,9 @@ fn main() {
                         // On title-bar close / Alt-F4, capture the last SPA path
                         // before the WebView2 controllers and their URLs vanish.
                         // Ordinary browser state is retained; private URLs are excluded.
+                        SESSION_CLOSING.store(true,Ordering::Release);
                         refresh_session_urls(&handle);
-                        if !is_spawned_browser_window(){
-                            let _=save_session(&handle);
-                        }
+                        let _=save_session(&handle);
                         if !is_spawned_browser_window(){
                             clear_crash_guard(&handle);
                         }

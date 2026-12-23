@@ -141,6 +141,9 @@ fn receive(app:&tauri::AppHandle,request:Request)->Result<(),String>{
     };
     // Commit model ownership before reloading the selected page, so a renderer
     // failure cannot silently discard a successfully transferred tab.
+    // Destination must retain the transfer in its own checkpoint before ACK.
+    // If storage fails, source remains intact rather than losing transferred tabs.
+    save_session_checkpoint(app)?;
     invalidate_layout(app);
     notify(app);
     if let Some(chrome)=app.get_webview("chrome"){
@@ -209,6 +212,7 @@ fn remove_source(app:&tauri::AppHandle,ids:&[u32],close_window:bool){
     let _=save_pinned(app);
     let _=activated(app);
     notify(app);
+    let _=save_session(app);
     if close_window&&app.state::<Mutex<Browser>>().lock().map(|b|b.tabs.is_empty()).unwrap_or(false){
         if let Some(window)=app.get_window("main"){let _=window.close();}
     }

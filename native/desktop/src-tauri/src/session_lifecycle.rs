@@ -10,7 +10,7 @@ const SUFFIX:&str=".guard";
 fn marker(pid:u32)->String{format!("{PREFIX}{pid}{SUFFIX}")}
 
 #[cfg(windows)]
-fn is_running(pid:u32)->bool{
+pub(super) fn is_running(pid:u32)->bool{
     use std::ffi::c_void;
     #[link(name="kernel32")]
     extern "system"{
@@ -28,11 +28,11 @@ fn is_running(pid:u32)->bool{
     ok==0 || exit_code==259
 }
 #[cfg(target_os="linux")]
-fn is_running(pid:u32)->bool{
+pub(super) fn is_running(pid:u32)->bool{
     Path::new(&format!("/proc/{pid}")).exists()
 }
 #[cfg(not(any(windows,target_os="linux")))]
-fn is_running(_pid:u32)->bool{true}
+pub(super) fn is_running(_pid:u32)->bool{true}
 
 // Deterministic function for unit testing. Each instance owns its marker;
 // closing one window cannot erase another running instance's marker.

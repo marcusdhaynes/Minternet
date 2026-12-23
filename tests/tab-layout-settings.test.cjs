@@ -15,7 +15,7 @@ function harness(backing=new Map()){
   const elements={};
   for(const id of ['groupTabWidth','regularTabWidth','pinnedTabWidth',
     'groupTabPadding','regularTabPadding','pinnedTabPadding',
-    'supertabIconGap','supertabSidePadding',
+    'supertabIconGap','supertabSidePadding','bookmarkItemSpacing',
     'showTabBarAppIcon','resetTabWidths']){
     elements[id]={
       value:'',checked:true,handlers:{},
@@ -64,7 +64,8 @@ test('three independent pixel widths apply immediately and survive a restart',()
     ['--minternet-regular-tab-padding','2px'],
     ['--minternet-pinned-tab-padding','2px'],
     ['--minternet-supertab-gap','0px'],
-    ['--minternet-supertab-padding','1px']
+    ['--minternet-supertab-padding','1px'],
+    ['--minternet-bookmark-item-gap','2px']
   ]);
   const saved=JSON.parse(h.backing.get('minternet.tab-layout.v1'));
   assert.equal(saved.group,92);assert.equal(saved.regular,120);assert.equal(saved.pinned,42);
@@ -122,7 +123,7 @@ test('CSS overrides late icon-only and pinned width rules with independent varia
   assert.match(css.slice(marker),/flex:0 0 var\(--minternet-pinned-tab-width\)!important;/);
   for(const id of ['groupTabWidth','regularTabWidth','pinnedTabWidth',
     'groupTabPadding','regularTabPadding','pinnedTabPadding',
-    'showTabBarAppIcon','resetTabWidths'])assert.match(html,new RegExp('id="'+id+'"'));
+    'showTabBarAppIcon','resetTabWidths','bookmarkItemSpacing'])assert.match(html,new RegExp('id="'+id+'"'));
   assert.match(html,/src="\.\/tab-layout-settings\.js" defer/);
 });
 
@@ -195,3 +196,5 @@ test('supertab gap and side padding persist and reset independently',()=>{
  assert.equal(fresh.values.get('--minternet-supertab-gap'),'0px');
  assert.equal(fresh.values.get('--minternet-supertab-padding'),'1px');
 });
+
+test('bookmark item spacing applies live, persists, clamps, and resets',()=>{const h=harness();assert.equal(h.values.get('--minternet-bookmark-item-gap'),'2px');h.elements.bookmarkItemSpacing.value='12';h.elements.bookmarkItemSpacing.fire('input');assert.equal(h.values.get('--minternet-bookmark-item-gap'),'12px');const fresh=harness(h.backing);assert.equal(fresh.elements.bookmarkItemSpacing.value,'12');fresh.elements.bookmarkItemSpacing.value='100';fresh.elements.bookmarkItemSpacing.fire('change');assert.equal(fresh.values.get('--minternet-bookmark-item-gap'),'32px');fresh.elements.resetTabWidths.fire('click');assert.equal(fresh.values.get('--minternet-bookmark-item-gap'),'2px');assert.match(css,/bookmark-items\s*\{[^}]*gap:var\(--minternet-bookmark-item-gap,2px\)/);});

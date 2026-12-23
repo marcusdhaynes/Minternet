@@ -72,15 +72,16 @@
   const palette={
     red:'#ea5967',orange:'#f39b52',yellow:'#f1ce59',green:'#65c98a',blue:'#6b9ff0',purple:'#ad8df6',pink:'#e889c9',white:'#f2f0f8',black:'#202235',violet:'#ad9cf9',teal:'#69d4c9',amber:'#e8c16d',slate:'#a1adbf'
   };
-  // Save group membership in a single pass. The previous implementation
-  // scanned every native tab again for each ordered tab (quadratic work).
-  function savedTabSlots(tabs) {
-    const normal=tabs.filter(tab=>!tab.private);
-    const positions=new Map(normal.map((tab,index)=>[tab.id,index]));
-    return {
-      slots:normal.map(tab=>state.assignments[String(tab.id)]||null),
-      visualOrder:state.order.map(id=>positions.get(id)).filter(index=>index!==undefined)
-    };
+  let initialRestore=true;
+  function saveGroupSnapshot(tabs){
+    // A transient empty startup snapshot must not overwrite restored membership.
+    if(initialRestore&&tabs.length===0)return;
+    const stored=model.persistentSnapshot(state,tabs);
+    const updated=JSON.stringify(stored);
+    if(updated===lastStoredGroupJson)return;
+    if(!secondary)try{localStorage.setItem(KEY,updated);}catch{}
+    if(window.__TAURI__&&stored.version===3)void Promise.resolve(api.command('group-session-checkpoint',stored)).catch(()=>{});
+    lastStoredGroupJson=updated;
   }
   function persist(skipUndo=false) {
     const current=groupUndoJson();
@@ -89,7 +90,8 @@
       if(colorUndoActive)colorUndoRecorded=true;
     }
     lastGroupUndoJson=current;
-    try {const stored=JSON.parse(model.serialize(state));Object.assign(stored,savedTabSlots(latest.tabs));if(!secondary)localStorage.setItem(KEY,JSON.stringify(stored));}
+    initialRestore=false;
+    try {saveGroupSnapshot(latest.tabs);}
     catch { window.minternetToast?.('Cannot save tab groups locally.');}
     repaint();
     if(!skipUndo)window.dispatchEvent(new CustomEvent('minternet:local-change',{detail:{kind:'group'}}));
@@ -364,10 +366,13 @@
       }
     }
     latest=data;
-    if(state.restoredSlots&&data.tabs.length){
-      // Native session restores in the saved tab order; never reuse old tab IDs.
-      data.tabs.filter(tab=>!tab.private).forEach((tab,index)=>{if(!tab.pinned&&model.get(state,state.restoredSlots[index]))model.assign(state,tab.id,state.restoredSlots[index]);});
-      state.restoredSlots=null;
+    if(initialRestore&&data.tabs.length){
+      // Native session wins where available, including merged closed window
+      // groups; local v2/v3 remains a migration fallback.
+      if(data.groupSession?.version===3)state=model.hydrate(data.groupSession);
+      model.restorePersistent(state,data.tabs);
+      initialRestore=false;
+      lastGroupUndoJson=groupUndoJson();
     }
     // Ctrl-click background pages carry the actual source tab ID. Insert
     // directly next to it in the *visual* order even after user drag-reordering,
@@ -383,11 +388,6 @@
       }
     }
     model.prune(state,data.tabs.map(t=>t.id));
-    if(state.restoredOrder){
-      const native=data.tabs.filter(t=>!t.private);
-      state.order=[...new Set([...state.restoredOrder.map(i=>native[i]?.id).filter(Boolean),...data.tabs.map(t=>t.id)])];
-      state.restoredOrder=null;
-    }
     eligibleFallback();
     const tabById=new Map(data.tabs.map(tab=>[tab.id,tab]));
     const splitsByTab=new Map();
@@ -412,7 +412,7 @@
     if(lastRenderKey===signature)return;
     lastRenderKey=signature;
     // Save the current slot order so group membership survives native restarts.
-    try {const stored=JSON.parse(model.serialize(state));Object.assign(stored,savedTabSlots(data.tabs));const updated=JSON.stringify(stored);if(updated!==lastStoredGroupJson){if(!secondary)localStorage.setItem(KEY,updated);lastStoredGroupJson=updated;}}catch{}
+    try {saveGroupSnapshot(data.tabs);}catch{}
     const items=[];
     const takeSuper=entry=>{
       const splitTabs=entry.tabs;
@@ -932,7 +932,7 @@
   $('tabGroups').addEventListener('contextmenu',event=>{event.preventDefault();window.minternetMenus?.groups({x:event.clientX,y:event.clientY});});
   window.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('groupEditorScreen').hidden){event.preventDefault();closeEditor();}});
   window.minternetGroups={
-    getState:()=>state, getLatest:()=>latest, get:model.get.bind(null,state),
+    getState:()=>state, getLatest:()=>latest, get:id=>model.get(state,id),
     displayName, groupColor, createGroup, updateGroup, toggleVisible, toggleCollapsed,
     assign, ungroup, pin, removeGroup, openEditor, closeEditor, renderTabs, repaint,
     isVisibleTab:id=>model.isVisibleTab(state,id),

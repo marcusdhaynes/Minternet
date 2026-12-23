@@ -45,11 +45,12 @@
       while(dirty){
         dirty=false;
         const state={level,muted};
-        await window.minternet.command('volume-set',state);
+        const result=await window.minternet.command('volume-set',state);
+        if(result?.ok!==true)throw Error(result?.message||'Native volume command was not applied');
       }
     }catch(error){
       window.minternetToast?.('Audio level could not be applied: '+String(error?.message||error));
-    }finally{pending=false;}
+    }finally{pending=false;if(dirty)requestApply();}
   }
   let frame=false;
   function requestApply(){

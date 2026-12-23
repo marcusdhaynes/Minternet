@@ -3,7 +3,7 @@
 // multiplying sample amplitude directly; use a shared compressor and peak guard.
 (() => {
   if(window.__minternetAudioGain?.setLevel)return;
-  const state={level:1,context:null,sources:new WeakMap(),graph:null,watcher:null,queued:false,resuming:false};
+  const state={level:1,context:null,sources:new WeakMap(),fallback:new WeakMap(),graph:null,watcher:null,queued:false,resuming:false};
   // Exact app origin, with guest detection independent of the host's browser.
   const marmaladeGuest=()=>{
     const official=location.protocol==='https:'&&(['marmaladeum.com','www.marmaladeum.com'].includes(location.hostname)||(location.hostname==='marcusdhaynes.github.io'&&/^\/MarmaladePlayer(?:\/|$)/.test(location.pathname)));
@@ -81,23 +81,38 @@
     state.graph=graph;
     return graph;
   }
+  // Native element attenuation works even for media that cannot be routed
+  // through Web Audio (cross-origin without CORS, already-owned or DRM).
+  // Remember site volume, never alter its mute state, and restore it when
+  // the browser slider returns to unity. The direct path cannot amplify.
+  function direct(media,ratio){
+    if(typeof media.volume!=='number')return;
+    let item=state.fallback.get(media);
+    if(!item){if(ratio>=1)return;item={base:media.volume,last:media.volume};state.fallback.set(media,item);}
+    if(Math.abs(media.volume-item.last)>1e-5)item.base=media.volume;
+    const next=Math.max(0,Math.min(1,item.base*Math.min(1,ratio)));
+    item.last=next;
+    if(Math.abs(media.volume-next)>1e-5){try{media.volume=next;}catch{}}
+    if(ratio>=1)state.fallback.delete(media);
+  }
   function connect(media){
-    if(state.level===1||state.sources.has(media)||!allowed(media))return;
+    if(state.sources.has(media))return;
+    if(state.level===1){direct(media,1);return;}
+    if(!allowed(media)){direct(media,state.level);return;}
     const ctx=context();
-    // Preserve the ordinary playback path until audio is actually running.
-    if(ctx?.state!=='running')return;
+    // Preserve ordinary playback, including direct attenuation, until
+    // Web Audio is actually runnable. Do not attach to a suspended graph.
+    if(ctx?.state!=='running'){direct(media,state.level);return;}
     try{
-      // Construct the full graph first so unsupported DSP cannot strand a
-      // media element. All connected media in this document share the ceiling.
       const graph=graphFor(ctx);
+      direct(media,1);
       const source=ctx.createMediaElementSource(media);
       source.connect(graph.input);
       state.sources.set(media,source);
-    }catch{/* Site may already own the media graph. */}
+    }catch{direct(media,state.level);}
   }
   function scan(){
     state.queued=false;
-    if(state.level===1)return;
     for(const media of document.querySelectorAll('audio,video'))connect(media);
   }
   function schedule(){
@@ -105,13 +120,17 @@
     state.queued=true;
     requestAnimationFrame(scan);
   }
-  function activate(){
-    // At normal volume the app owns its WebRTC audio gesture/graph.
+  function activate(event){
     if(marmaladeGuest()&&state.level===1&&!state.context)return;
     const ctx=context();
     if(!ctx)return;
     if(ctx.state==='running'){scan();return;}
-    if(state.resuming||ctx.state==='closed')return;
+    // A pre-gesture resume may stay pending. A genuine in-page gesture
+    // must still be permitted to resume the context; otherwise the
+    // pending promise can permanently strand the browser volume slider.
+    const trusted=event?.isTrusted===true&&
+      (event.type==='pointerdown'||event.type==='keydown');
+    if((state.resuming&&!trusted)||ctx.state==='closed')return;
     state.resuming=true;
     try{
       Promise.resolve(ctx.resume()).then(()=>{
@@ -134,13 +153,17 @@
       if(state.level!==1){activate();connect(event.target);}
     },true);
   }
+  document.addEventListener('volumechange',event=>{
+    const media=event.target;
+    if(state.fallback.has(media)&&!state.sources.has(media))direct(media,state.level);
+  },true);
   document.addEventListener('DOMContentLoaded',()=>{observe();schedule();},{once:true});
   function setLevel(raw){
     const n=Number(raw);
     if(!Number.isFinite(n)||n<0||n>6)return;
     state.level=n;
     if(state.graph)updateGraph(state.graph,n);
-    if(n!==1){observe();activate();scan();schedule();}
+    if(n!==1){observe();activate();scan();schedule();}else scan();
   }
   window.__minternetAudioGain={setLevel};
 })();

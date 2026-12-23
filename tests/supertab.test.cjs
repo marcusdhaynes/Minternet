@@ -109,8 +109,9 @@ test('split pane badge is flush, compact, and supports captured drag back to the
  const native=read('native/desktop/src-tauri/src/main.rs');
  const badge=read('ui/split-badge.js'),css=read('ui/split-badge.css');
  assert.match(native,/let position=LogicalPosition::new\(x,y\);/);
- assert.match(native,/LogicalSize::new\(w.min\(104.0\).max\(1.0\),16.0\)/);
- assert.match(css,/\.split-badge\{[^}]*height:16px;[^}]*opacity:\.38/);
+ assert.match(native,/LogicalSize::new\(w.min\(148.0\).max\(1.0\),20.0\)/);
+ assert.match(native,/\(w.min\(148.0\).max\(1.0\)\*scale\).round\(\) as i32,\(20.0\*scale\).round\(\) as i32/);
+ assert.match(css,/\.split-badge\{[^}]*height:20px;[^}]*opacity:\.82/);
  assert.match(badge,/setPointerCapture\(event.pointerId\)/);
  assert.match(badge,/send\('drop\?x='/);
  assert.match(badge,/else send\('focus'\)/);

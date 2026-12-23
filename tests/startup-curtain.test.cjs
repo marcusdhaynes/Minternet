@@ -106,7 +106,7 @@ test('native startup selects restored tab before creating its hidden main window
  assert.match(source,/b\.active\(\)/);
  assert.match(source,/cache\.overlay_open=true/);
  assert.match(source,/\.visible\(!startup_gate\)/);
- assert.match(main,/\.initialization_script\(if startup_gate/);
+ assert.match(main,/\.initialization_script\(format!\("window\.__minternetStartupArmed=\{startup_gate\};/);
  assert.match(main,/window\.show\(\)/);
  assert.match(main,/raise_chrome_above_site\(app\)/);
  // Chrome's Finished callback verifies the local opaque curtain without

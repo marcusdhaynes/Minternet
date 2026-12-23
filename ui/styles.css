@@ -350,7 +350,7 @@ h1 em { color: #b3bfff; font-family: Georgia, serif; font-weight: 400; letter-sp
   border-top:1px solid #30394e; background:#161e31; overflow:hidden;
 }
 .bookmark-bar[hidden], .bookmark-overlay[hidden], .bookmark-panel[hidden] {display:none!important;}
-.bookmark-items {min-width:0; flex:1; display:flex; align-items:center; gap:2px; overflow-x:auto; overflow-y:hidden; scrollbar-width:none; height:21px;}
+.bookmark-items {min-width:0; flex:1; display:flex; align-items:center; gap:var(--minternet-bookmark-item-gap,2px); overflow-x:auto; overflow-y:hidden; scrollbar-width:none; height:21px;}
 .bookmark-items::-webkit-scrollbar {display:none;}
 .bookmark-item {flex:0 0 auto; max-width:165px; min-width:19px; height:19px; display:flex; align-items:center; gap:4px; padding:0 5px; border:0; border-radius:4px; background:transparent; color:#d4daf0; font-size:10px; white-space:nowrap;}
 .bookmark-item:hover, .bookmark-item:focus-visible, .bookmark-mini:hover {background:#ffffff23;}
@@ -404,7 +404,7 @@ h1 em { color: #b3bfff; font-family: Georgia, serif; font-weight: 400; letter-sp
 .bookmark-editor-buttons button.bookmark-save {background:#a7a9f2;color:#121b31;border-color:#a7a9f2;font-weight:700;}
 .bookmark-editor-buttons button.bookmark-delete {color:#ffc6c6;border-color:#88565b;background:transparent;}
 .bookmark-fill {flex:1;}
-@media(max-width:500px){.bookmark-panel{top:3px;max-height:calc(100% - 6px);}.bookmark-items{gap:0;}}
+@media(max-width:500px){.bookmark-panel{top:3px;max-height:calc(100% - 6px);} .bookmark-items{gap:var(--minternet-bookmark-item-gap,0px);}}
 
 .bookmark-folder-row {display:flex; align-items:center; gap:3px; padding:2px 2px; border-radius:5px;}
 .bookmark-folder-row:hover {background:#ffffff0c;}

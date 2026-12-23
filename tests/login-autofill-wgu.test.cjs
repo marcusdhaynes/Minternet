@@ -12,10 +12,10 @@ function fakePage({origin='https://access.wgu.edu',route='/pingfed/idp/SSO.saml2
   username='',password='',accountName='pf.anon',extra=[],
   rememberLabel='',rememberName='rememberMe',rememberChecked=false,usernameOutsideForm=false,
   passwordStep=true,usernameStepButton='Next',
-  navType='navigate',sessionStore=null}={}){
+  navType='navigate',sessionStore=null,formAction=null}={}){
   class Form {
     constructor(){this.id='signinForm';this.className='';this.submissions=0;this.isConnected=true;}
-    getAttribute(name){return name==='action'?route:null;}
+    getAttribute(name){return name==='action'?(formAction??route):null;}
     querySelectorAll(sel){
       if(sel==='button,input[type="submit"],input[type="button"]')return [signOnButton];
       return [];
@@ -23,7 +23,7 @@ function fakePage({origin='https://access.wgu.edu',route='/pingfed/idp/SSO.saml2
     querySelector(){return null;}
     requestSubmit(){this.submissions++;}
   }
-  const form=new Form(),events=[];
+  const form=new Form(),events=[],frames=[];
   const signOnButton={tagName:'BUTTON',textContent:passwordStep?'Sign On':usernameStepButton,
     disabled:false,click(){form.submissions++;}};
   class Input {
@@ -67,6 +67,7 @@ function fakePage({origin='https://access.wgu.edu',route='/pingfed/idp/SSO.saml2
       return null;
     },
     querySelectorAll(sel){
+      if(sel==='*')return [...inputs,...frames];
       if(sel==='input'||sel==='input,textarea,select')return inputs;
       if(sel==='input[type="checkbox"]')return inputs.filter(input=>input.type==='checkbox');
       if(sel==='button,input[type="submit"],input[type="button"]')return [signOnButton];
@@ -106,6 +107,8 @@ function fakePage({origin='https://access.wgu.edu',route='/pingfed/idp/SSO.saml2
     clearTimeout(id){timers.delete(id);},
     Date:{now(){clock+=120;return clock;}},Set,WeakSet,Math
   };
+  view.location=globals.location;
+  function attachFrame(child){frames.push({tagName:'IFRAME',ownerDocument:doc,contentDocument:child.doc,getClientRects(){return [{}];},addEventListener(){},removeEventListener(){}});}
   function fill(credentialOrigin='https://access.wgu.edu',options={}){
     const payload={origin:credentialOrigin,username:'student-name',
       password:'secret-login',autoSubmit:options.autoSubmit===true};
@@ -132,7 +135,7 @@ function fakePage({origin='https://access.wgu.edu',route='/pingfed/idp/SSO.saml2
     }
   }
   return {user,pw,remember,inputs,events,fill,inspect,doc,form,replaceLoginFields,
-    runSubmitTimers,getStatus:()=>view.__minternetLoginStatus};
+    runSubmitTimers,attachFrame,getStatus:()=>view.__minternetLoginStatus};
 }
 
 test('WGU/PingFederate sign-on fills unique text username and password even without helpful field names',()=>{
@@ -231,9 +234,9 @@ test('WGU SPA-cleared fields refill after a short cooldown without another user 
 test('continuous login retry validates the current HTTPS origin and vault access',()=>{
   const main=fs.readFileSync(path.join(__dirname,'../native/desktop/src-tauri/src/main.rs'),'utf8');
   assert.match(main,/fn schedule_wgu_login_autofill/);
-  assert.match(main,/password_vault::origin\(&tab\.url\)\.is_err\(\)/);
+  assert.match(main,/password_vault::origin\(&tab\.url\)\.is_ok\(\)/);
   assert.match(main,/Duration::from_millis\(900\)/);
-  assert.match(main,/vault_section_allowed\(&owner,"logins"\)/);
+  assert.match(main,/vault_section_allowed\(&worker,"logins"\)/);
   assert.match(main,/schedule_wgu_login_autofill\(app\.handle\(\)\)/);
   assert.match(main,/vault\.matching_site\(&actual_origin,manual,username,source_origin\)/);
 });
@@ -252,8 +255,8 @@ test('WGU family matching is limited to secure WGU DNS suffixes',()=>{
   assert.match(vault,/host=="wgu.edu" \|\| host.ends_with\("\.wgu.edu"\)/);
   assert.match(vault,/url.scheme\(\)!="https"/);
   assert.match(vault,/pub fn matching_site/);
-  assert.match(vault,/choices.len\(\)==1/);
-  assert.match(vault,/e.origin==destination/);
+  assert.match(vault,/source_origin\.is_some_and\(\|source\|source!=destination\)/);
+  assert.match(vault,/e\.origin==destination/);
 });
 test('login saving releases the vault lock before attempting autofill',()=>{
   const main=fs.readFileSync(path.join(__dirname,'../native/desktop/src-tauri/src/main.rs'),'utf8');
@@ -282,27 +285,23 @@ test('no repeated WGU password prompt when optional Windows auto unlock is enabl
   const preferences=fs.readFileSync(path.join(__dirname,'../native/desktop/src-tauri/src/lock_preferences.rs'),'utf8');
   assert.match(preferences,/logins:!policy\.logins/);
   const script=file('login_autofill.js');
-  assert.match(script,/if\(\(password\.value&&!marked\.has\(password\)\)/);
-  assert.match(script,/accountInputs\.length===1/);
+  assert.match(script,/password\.value&&!marked\.has\(password\)/);
+  assert.match(script,/sameScope\(other,el\)&&accountInput\(other\)\)\.length===1/);
   assert.match(script,/token\(el\)\.includes\('email'\)/);
   assert.match(script,/location\.hash/);
 });
 
-test('manual WGU default is native-verified and overrides stale enabled subdomain credentials',()=>{
-  const main=fs.readFileSync(path.join(__dirname,'../native/desktop/src-tauri/src/main.rs'),'utf8');
+test('manual preference remains exact and desktop cannot send credentials to another origin',()=>{
+  const main=file('main.rs'),vault=file('password_vault.rs');
   const ui=fs.readFileSync(path.join(__dirname,'../ui/password-ui.js'),'utf8');
-  const vault=file('password_vault.rs');
-  assert.match(main,/"vault-wgu-default" => \{/);
-  assert.match(main,/password_vault::trusted_wgu_origin\(&origin\)/);
-  assert.match(main,/vault\.prefer_site\(&origin,username\)/);
-  assert.match(main,/if actual_origin!=tab_origin &&/);
-  assert.match(main,/password_vault::trusted_wgu_origin\(&actual_origin\)/);
-  assert.match(ui,/isWguOrigin\(entry\.origin\)/);
-  assert.match(ui,/Use For WGU/);
-  assert.match(vault,/entry\.preferred && entry\.autofill/);
+  assert.match(main,/"vault-prefer-login"/);
+  assert.match(main,/if actual_origin!=tab_origin\{return Ok\(false\);\}/);
+  assert.match(main,/source_origin\.is_some_and\(\|source\|source!=actual_origin\)/);
+  assert.match(ui,/source===destination/);
+  assert.match(ui,/Use For This Site/);
+  assert.match(vault,/self\.prefer\(origin,username\)/);
   assert.match(vault,/e\.origin==destination&&!e\.autofill/);
 });
-
 test('Windows release verifies actual WebView2 login autofill, not only eval submission',()=>{
   const native=fs.readFileSync(path.join(__dirname,'../native/desktop/src-tauri/src/main.rs'),'utf8');
   const workflow=fs.readFileSync(path.join(__dirname,'../.github/workflows/native-windows.yml'),'utf8');
@@ -314,7 +313,7 @@ test('Windows release verifies actual WebView2 login autofill, not only eval sub
   assert.match(workflow,/minternet-autofill-\$\(\$p.Id\)\.ok/);
 });
 
-test('WGU PingFederate sign-on automatically submits once after filling both fields',()=>{
+test('WGU PingFederate sign-on fills both fields without submitting',()=>{
   const page=fakePage({route:'/pingfed/as/authorization.oauth2'});
   page.fill('https://access.wgu.edu',{autoSubmit:true});
   assert.equal(page.user.value,'student-name');
@@ -323,10 +322,10 @@ test('WGU PingFederate sign-on automatically submits once after filling both fie
   assert.equal(page.getStatus().usernameFilled,true);
   assert.equal(page.getStatus().passwordFilled,true);
   page.runSubmitTimers();
-  assert.equal(page.form.submissions,1);
+  assert.equal(page.form.submissions,0);
   page.fill('https://access.wgu.edu',{autoSubmit:true});
   page.runSubmitTimers();
-  assert.equal(page.form.submissions,1,'native retry must not resubmit');
+  assert.equal(page.form.submissions,0,'native retry must not resubmit');
 });
 test('no automatic submission on non-WGU origins, non-login WGU routes, or without explicit flag',()=>{
   for(const [origin,route,enabled] of [
@@ -353,35 +352,35 @@ test('password reset and incomplete forms never auto-submit stored WGU credentia
 test('manual Fill verifies actual form values rather than trusting successful JavaScript injection',()=>{
   const main=fs.readFileSync(path.join(__dirname,'../native/desktop/src-tauri/src/main.rs'),'utf8');
   const chrome=fs.readFileSync(path.join(__dirname,'../ui/password-ui.js'),'utf8');
-  assert.match(main,/"autoSubmit":password_vault::trusted_wgu_origin\(&actual_origin\)/);
+  assert.doesNotMatch(main,/"autoSubmit":password_vault::trusted_wgu_origin/);
   assert.match(main,/"vault-fill-status" => \{/);
   assert.match(main,/let \(_origin,result\)=browser_page_eval/);
   assert.match(chrome,/await call\('vault-fill-status'\)/);
   assert.match(chrome,/status\?\.usernameFilled&&status\?\.passwordFilled/);
-  assert.match(chrome,/status\.submitted/);
+  assert.doesNotMatch(chrome,/status\.submitted/);
 });
 
-test('explicit WGU refresh can sign in again, but immediate automatic redirect cannot loop',()=>{
+test('explicit WGU refresh refills without submitting, but immediate automatic redirect cannot loop',()=>{
   const store=new Map();
   const first=fakePage({route:'/pingfed/as/authorization.oauth2',sessionStore:store});
   first.fill('https://access.wgu.edu',{autoSubmit:true});first.runSubmitTimers();
-  assert.equal(first.form.submissions,1);
+  assert.equal(first.form.submissions,0);
   const redirect=fakePage({route:'/pingfed/as/authorization.oauth2',sessionStore:store});
   redirect.fill('https://access.wgu.edu',{autoSubmit:true});redirect.runSubmitTimers();
   assert.equal(redirect.form.submissions,0,'unprompted bounce must not loop');
   const refresh=fakePage({route:'/pingfed/as/authorization.oauth2',
     navType:'reload',sessionStore:store});
   refresh.fill('https://access.wgu.edu',{autoSubmit:true});refresh.runSubmitTimers();
-  assert.equal(refresh.form.submissions,1,'manual page refresh signs in again');
+  assert.equal(refresh.form.submissions,0,'manual refresh cannot submit');
 });
 
-test('WGU Sign On button works even if the page uses no HTML form wrapper',()=>{
+test('WGU unwrapped sign-on fields fill without clicking any button',()=>{
   const page=fakePage({route:'/pingfed/as/authorization.oauth2'});
   page.user.form=null;page.pw.form=null;
   page.fill('https://access.wgu.edu',{autoSubmit:true});
   page.runSubmitTimers();
-  assert.equal(page.form.submissions,1);
-  assert.equal(page.getStatus().submitted,true);
+  assert.equal(page.form.submissions,0);
+  assert.equal(page.getStatus().submitted,false);
 });
 test('non-WGU or password reset pages never use the Sign On click fallback',()=>{
   const page=fakePage({origin:'https://example.com',route:'/pingfed/as/authorization.oauth2'});
@@ -391,7 +390,7 @@ test('non-WGU or password reset pages never use the Sign On click fallback',()=>
   assert.equal(page.form.submissions,0);
 });
 
-test('10-cycle WGU PingFederate regression: load, refresh, remount and auto sign-on',()=>{
+test('10-cycle WGU PingFederate regression: load, refresh, remount and no automatic sign-on',()=>{
   for(let pass=0;pass<10;pass++){
     const route=pass%2===0
       ?'/pingfed/as/authorization.oauth2'
@@ -407,12 +406,12 @@ test('10-cycle WGU PingFederate regression: load, refresh, remount and auto sign
     assert.equal(page.getStatus().usernameFilled,true,'username status cycle '+pass);
     assert.equal(page.getStatus().passwordFilled,true,'password status cycle '+pass);
     page.runSubmitTimers();
-    assert.equal(page.form.submissions,1,'single sign-on cycle '+pass);
+    assert.equal(page.form.submissions,0,'no sign-on cycle '+pass);
     for(let retry=0;retry<10;retry++){
       page.fill('https://access.wgu.edu',{autoSubmit:true});
       page.runSubmitTimers();
     }
-    assert.equal(page.form.submissions,1,'no duplicate sign-on cycle '+pass);
+    assert.equal(page.form.submissions,0,'no duplicate sign-on cycle '+pass);
   }
 });
 test('10-cycle WGU security regression: lookalikes and unrelated pages never receive credentials',()=>{
@@ -429,7 +428,7 @@ test('10-cycle WGU security regression: lookalikes and unrelated pages never rec
 test('manual Fill never closes Logins before native field verification completes',()=>{
   const ui=fs.readFileSync(path.join(__dirname,'../ui/password-ui.js'),'utf8');
   const start=ui.indexOf("fill.addEventListener('click',async()=>{");
-  const end=ui.indexOf("if(isWguOrigin(entry.origin))",start);
+  const end=ui.indexOf("const wguDefault=",start);
   const handler=ui.slice(start,end);
   assert.ok(start>=0&&end>start);
   assert.ok(handler.indexOf("await call('vault-fill-status')")<
@@ -450,18 +449,18 @@ test('native scheduler automatically fills a unique unlocked identity without a 
   assert.match(main,/fill_unique_identity_automatically\(&worker\)/);
 });
 
-test('WGU PingFederate remembers the login and submits through Sign On only once',()=>{
+test('WGU PingFederate does not change Remember Me or submit',()=>{
   const page=fakePage({route:'/pingfed/as/authorization.oauth2',
     rememberLabel:'Remember me'});
   page.fill('https://access.wgu.edu',{autoSubmit:true});
-  assert.equal(page.remember.checked,false,'checkbox changes at submission, not before');
+  assert.equal(page.remember.checked,false,'checkbox never changes automatically');
   page.runSubmitTimers();
-  assert.equal(page.remember.checked,true);
-  assert.deepEqual(page.remember.events,['input','change']);
-  assert.equal(page.form.submissions,1);
-  assert.equal(page.getStatus().rememberChecked,true);
+  assert.equal(page.remember.checked,false);
+  assert.deepEqual(page.remember.events,[]);
+  assert.equal(page.form.submissions,0);
+  assert.equal(page.getStatus().rememberChecked,undefined);
   for(let n=0;n<10;n++){page.fill('https://access.wgu.edu',{autoSubmit:true});page.runSubmitTimers();}
-  assert.equal(page.form.submissions,1);
+  assert.equal(page.form.submissions,0);
 });
 
 test('WGU unmarked checkbox and login autofill without submission are untouched',()=>{
@@ -484,11 +483,11 @@ test('WGU SSO matches one username field even when split out of the password for
   assert.equal(page.user.value,'student-name');
   assert.equal(page.pw.value,'secret-login');
   page.runSubmitTimers();
-  assert.equal(page.remember.checked,true);
-  assert.equal(page.form.submissions,1);
+  assert.equal(page.remember.checked,false);
+  assert.equal(page.form.submissions,0);
 });
 
-test('WGU full-portal 10x check: remember, origin, fields and single submit',()=>{
+test('WGU full-portal 10x check: remember untouched, origin, fields and no submit',()=>{
   for(let cycle=0;cycle<10;cycle++){
     const page=fakePage({origin:'https://access.wgu.edu',
       route:cycle%2?'/pingfed/idp/SSO.saml2':'/pingfed/as/authorization.oauth2',
@@ -497,22 +496,22 @@ test('WGU full-portal 10x check: remember, origin, fields and single submit',()=
     assert.equal(page.user.value,'student-name',`username ${cycle}`);
     assert.equal(page.pw.value,'secret-login',`password ${cycle}`);
     page.runSubmitTimers();
-    assert.equal(page.remember.checked,true,`remember ${cycle}`);
-    assert.equal(page.form.submissions,1,`submit ${cycle}`);
+    assert.equal(page.remember.checked,false,`remember ${cycle}`);
+    assert.equal(page.form.submissions,0,`submit ${cycle}`);
   }
 });
 
-test('WGU username-first flow automatically advances once to its password page',()=>{
+test('WGU username-first flow fills only the username without advancing',()=>{
   const page=fakePage({route:'/pingfed/as/authorization.oauth2',passwordStep:false,
     usernameStepButton:'Next'});
   page.fill('https://access.wgu.edu',{autoSubmit:true});
   assert.equal(page.user.value,'student-name');
   page.runSubmitTimers();
-  assert.equal(page.form.submissions,1);
+  assert.equal(page.form.submissions,0);
   for(let round=0;round<10;round++){
     page.fill('https://access.wgu.edu',{autoSubmit:true});page.runSubmitTimers();
   }
-  assert.equal(page.form.submissions,1);
+  assert.equal(page.form.submissions,0);
 });
 test('username-first login never bypasses MFA, reset, another site or user input',()=>{
   const cases=[
@@ -527,4 +526,56 @@ test('username-first login never bypasses MFA, reset, another site or user input
     page.runSubmitTimers();
     assert.equal(page.form.submissions,0,JSON.stringify(options));
   }
+});
+
+test('generic exact HTTPS form fills dynamically and never submits',()=>{
+  const page=fakePage({origin:'https://synthetic.example',route:'/login',accountName:'email'});
+  page.fill('https://synthetic.example',{autoSubmit:true});
+  assert.equal(page.user.value,'student-name');assert.equal(page.pw.value,'secret-login');
+  const next=page.replaceLoginFields();
+  assert.equal(next.pw.value,'secret-login');
+  page.runSubmitTimers();assert.equal(page.form.submissions,0);
+});
+test('hidden incidental password fields do not suppress a genuine login',()=>{
+  const page=fakePage({origin:'https://synthetic.example',route:'/login',accountName:'email',extra:[['password','decoy']]});
+  page.inputs[1].hidden=true;
+  page.fill('https://synthetic.example');
+  assert.equal(page.inputs[1].value,'');
+  assert.equal(page.pw.value,'secret-login');
+});
+test('never populate a form posting credentials to another origin',()=>{
+  const page=fakePage({origin:'https://synthetic.example',route:'/login',formAction:'https://unrelated.example/login'});
+  page.fill('https://synthetic.example');page.runSubmitTimers();
+  assert.equal(page.user.value,'');assert.equal(page.pw.value,'');assert.equal(page.form.submissions,0);
+});
+test('generic newsletter-only email field is not a username-first login',()=>{
+  const page=fakePage({origin:'https://synthetic.example',route:'/newsletter',accountName:'email',passwordStep:false});
+  page.user.type='email';page.form.id='subscribe';
+  page.fill('https://synthetic.example');assert.equal(page.user.value,'');
+});
+test('same-origin frame can fill; cross-origin frame is never traversed',()=>{
+  const origin='https://synthetic.example';
+  const top=fakePage({origin,route:'/login'});top.user.disabled=true;top.pw.disabled=true;
+  const good=fakePage({origin,route:'/login',accountName:'email'});
+  const evil=fakePage({origin:'https://other.example',route:'/login',accountName:'email'});
+  top.attachFrame(good);top.attachFrame(evil);top.fill(origin);
+  assert.equal(good.user.value,'student-name');assert.equal(good.pw.value,'secret-login');
+  assert.equal(evil.user.value,'');assert.equal(evil.pw.value,'');
+  assert.equal(good.form.submissions,0);assert.equal(evil.form.submissions,0);
+});
+test('password and username in unrelated same-origin frames are not paired',()=>{
+  const origin='https://synthetic.example';
+  const top=fakePage({origin,route:'/login'});top.user.disabled=true;top.pw.disabled=true;
+  const first=fakePage({origin,route:'/login',accountName:'email',passwordStep:false});
+  const second=fakePage({origin,route:'/login',accountName:'email'});second.user.disabled=true;
+  top.attachFrame(first);top.attachFrame(second);top.fill(origin);
+  assert.equal(first.user.value,'');assert.equal(second.pw.value,'secret-login');
+});
+test('cannot run login injection inside any independently loaded child frame',()=>{
+  assert.match(fillSource,/window!==window.top\)return/);
+});
+test('native login lock cancels live page jobs',()=>{
+  const main=file('main.rs');
+  assert.match(main,/if matches!\(section,"all"\|"logins"\)\{stop_all_login_jobs\(&app\);\}/);
+  assert.match(main,/stop_login_job\(&worker,old\)/);
 });

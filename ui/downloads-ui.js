@@ -9,9 +9,15 @@
   let entries=[],panel=null,refreshing=false,activeProgress=false,dragPending=false;
   let acknowledging=false,ackPending=false;
   const command=(name,value)=>api.command(name,value);
+  async function fileAction(name,id){
+    try{
+      const result=await command(name,id);
+      if(result?.message)window.minternetToast?.(result.message);
+    }catch(error){window.minternetToast?.(String(error?.message||error));}
+  }
   function close(){
     if(!panel)return;
-    panel.remove();panel=null;
+    panel.remove();panel=null;dragPending=false;
     button.setAttribute('aria-expanded','false');
     document.removeEventListener('pointerdown',outside,true);
     document.removeEventListener('keydown',key,true);
@@ -94,48 +100,76 @@
       openFile.title=(/\.(exe|msi)$/i.test(entry.name)?'Run ':'Open ')+entry.name+' using the operating system';
       openFile.setAttribute('aria-label',openFile.title);
       openFile.disabled=!completed;
-      openFile.addEventListener('click',async()=>{
-        const result=await command('downloads-open',entry.id);
-        if(result?.message)window.minternetToast?.(result.message);
-      });
+      openFile.addEventListener('click',()=>void fileAction('downloads-open',entry.id));
       const reveal=document.createElement('button');reveal.type='button';
       reveal.className='downloads-reveal';
       reveal.innerHTML='<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m14.6 14.6 5.1 5.1"/></svg>';
       reveal.title='Show File Selected in Explorer';
       reveal.setAttribute('aria-label','Show '+entry.name+' in folder');
       reveal.disabled=!completed;
-      reveal.addEventListener('click',async()=>{
-        const result=await command('downloads-reveal',entry.id);
-        if(result?.message)window.minternetToast?.(result.message);
-      });
+      reveal.addEventListener('click',()=>void fileAction('downloads-reveal',entry.id));
       actions.append(openFile,reveal);
       if(completed){
         row.title='Drag this file directly into Explorer, Finder, or your desktop';
-        // A native drag is necessary: HTML5 can only drag URLs, not real
-        // filesystem files, into Windows Explorer. Wait for a short genuine
-        // pointer movement so simple clicks still open the correct controls.
-        let start=null;
+        // Never replace the row between pointerdown and click. Capture the
+        // pointer until a real drag threshold is crossed, then hand it to
+        // the OS without a pointer capture or a covering chrome overlay.
+        let start=null,dragged=false,nativePending=false,releaseTimer=null;
         row.draggable=false;
         row.addEventListener('dragstart',event=>event.preventDefault());
+        name.setAttribute('role','button');
+        name.tabIndex=0;
+        const finish=()=>{
+          if(releaseTimer!==null)clearTimeout(releaseTimer);
+          releaseTimer=setTimeout(()=>{
+            releaseTimer=null;
+            if(nativePending)return;
+            dragPending=false;
+            render();
+          },80);
+        };
         row.addEventListener('pointerdown',event=>{
-          if(event.button!==0||event.target.closest('button'))return;
-          start={id:event.pointerId,x:event.clientX,y:event.clientY,downloadId:entry.id};
+          if(event.button!==0||event.target.closest('button')||nativePending)return;
+          if(releaseTimer!==null)clearTimeout(releaseTimer);
+          releaseTimer=null;
+          dragged=false;
+          start={id:event.pointerId,x:event.clientX,y:event.clientY};
           dragPending=true;
+          try{row.setPointerCapture?.(event.pointerId);}catch{}
         });
         row.addEventListener('pointermove',event=>{
           if(!start||event.pointerId!==start.id||!(event.buttons&1))return;
           if(Math.hypot(event.clientX-start.x,event.clientY-start.y)<6)return;
-          start=null;
-          if(window.__TAURI__)void command('downloads-drag',entry.id).then(result=>{
-            if(result?.message)window.minternetToast?.(result.message);
-          }).catch(error=>window.minternetToast?.(String(error))).finally(()=>{
-            dragPending=false;render();
-          });
-          else {dragPending=false;render();}
+          dragged=true;nativePending=true;start=null;
+          try{row.releasePointerCapture?.(event.pointerId);}catch{}
+          // Native drag needs the current pressed button and the real file.
+          // Do not send a pathname or a synthetic HTML link as drag data.
+          if(window.__TAURI__){
+            // Let the file drop reach the site beneath the chrome popup.
+            // The overlay closes asynchronously only after scheduling drag.
+            const action=fileAction('downloads-drag',entry.id);
+            close();
+            void action.finally(()=>{nativePending=false;dragPending=false;render();});
+          }else{nativePending=false;finish();}
         });
         for(const type of ['pointerup','pointercancel','lostpointercapture'])
-          row.addEventListener(type,()=>{start=null;if(dragPending){dragPending=false;render();}});
-        name.addEventListener('click',()=>{void command('downloads-open',entry.id);});
+          row.addEventListener(type,()=>{
+            start=null;
+            if(!nativePending)finish();
+          });
+        row.addEventListener('click',event=>{
+          if(event.target.closest('button'))return;
+          if(dragged){event.preventDefault();return;}
+          // User deliberately clicked a completed row; the native bridge
+          // resolves only its validated download ID, not an arbitrary path.
+          void fileAction('downloads-open',entry.id);
+          finish();
+        });
+        name.addEventListener('keydown',event=>{
+          if(event.key==='Enter'||event.key===' '){
+            event.preventDefault();void fileAction('downloads-open',entry.id);
+          }
+        });
       }
       row.append(symbol,details,actions);list.append(row);
     }

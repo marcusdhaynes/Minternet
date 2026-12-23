@@ -99,6 +99,7 @@ jobs:
           node --check ../../ui/navigation-history-ui.js
           node --check ../../ui/volume-ui.js
           node --check ../../ui/audio-gain.js
+          node --test ../../tests/downloads-volume-control.test.cjs ../../tests/login-autofill-wgu.test.cjs ../../tests/tab-layout-settings.test.cjs
           node --check ../../ui/credential-import.js
           node --test ../../tests/single-branch-policy.test.cjs ../../tests/all-platform-builds.test.cjs
           node --test ../../tests/passkeys-auth-popup.test.cjs

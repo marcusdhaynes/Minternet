@@ -122,9 +122,11 @@ test('Keyed tab UI refreshes loading and secret status without quadratic slot sc
   const groups=read('ui/tab-group-ui.js');
   assert.match(groups,/tab\.suspended,tab\.loading/);
   assert.match(groups,/t\.secretTab,t\.secretPending,t\.syncId/);
-  assert.match(groups,/const positions=new Map\(normal\.map/);
-  assert.match(groups,/Object\.assign\(stored,savedTabSlots\(data\.tabs\)\)/);
-  assert.doesNotMatch(groups,/state\.order\.map\(id=>data\.tabs\.filter/);
+  assert.match(groups,/model\.persistentSnapshot\(state,tabs\)/);
+  const model=read('ui/tab-group-model.js');
+  assert.match(model,/const map=new Map\(normal\.map/);
+  assert.match(model,/const positions=new Map\(normal\.map/);
+  assert.doesNotMatch(model,/state\.order\.map\(id=>tabs\.filter/);
 });
 
 test('compact Find, toolbar order, and branded new tabs',()=>{
@@ -186,10 +188,10 @@ test('login autofill supports one-time password and delayed sign-in steps safely
   new vm.Script(script.replace('__MINTERNET_LOGIN_PAYLOAD__',
     JSON.stringify({origin:'https://accounts.example.com',username:'person',password:'secret'})));
   assert.match(script,/current-password/);
-  assert.match(script,/put\(username,credential\.username\)/);
+  assert.match(script,/put\(account,credential\.username\)/);
   assert.match(script,/node\.shadowRoot/);
-  assert.match(script,/frame\.defaultView\?\.location\.origin===credential\.origin/);
-  assert.match(script,/register\.test\(location\.pathname/);
+  assert.match(script,/doc\.defaultView\?\.location\?\.origin===credential\.origin/);
+  assert.match(script,/register\.test\(routeText\(doc\)\)/);
   assert.match(script,/location\.hash/);
   assert.match(script,/credential\.password=''/);
   assert.match(native,/minternet-autofill\.invalid\/__retry/);
