@@ -1,0 +1,77 @@
+name: Isolated owner companion atomic suspended launch qualification
+on:
+  push:
+    branches: ['verify/owner-atomic-launch']
+    paths:
+      - 'native/desktop/src-tauri/src/owner_atomic_launch.rs'
+      - 'native/desktop/tests/owner_atomic_fixture.rs'
+      - '.github/workflows/owner-atomic-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: owner-atomic-verification-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows-atomic:
+    if: github.ref == 'refs/heads/verify/owner-atomic-launch'
+    runs-on: windows-latest
+    timeout-minutes: 85
+    defaults:
+      run:
+        working-directory: native/desktop
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+      - name: Verify exact test sources and build standalone synthetic child
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          function Verify-Source($path, $expected) {
+            $content = [IO.File]::ReadAllText((Resolve-Path $path).Path).Replace([string][char]13+[char]10,[string][char]10)
+            $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($content))).ToLowerInvariant()
+            if ($actual -ne $expected) { throw "Unexpected source $path" }
+          }
+          Verify-Source 'src-tauri/src/owner_atomic_launch.rs' '95844eb0afeb17e488c708c532d6a2ed55c5c212c5f98ad004c12fef171147c5'
+          Verify-Source 'tests/owner_atomic_fixture.rs' '495c73410b7eb76be156482a9558847fd512e5e8c743b542e801257003f3adce'
+          if (!(Select-String -Path 'src-tauri/src/main.rs' -Pattern '^mod owner_atomic_launch;$' -Quiet)) { throw 'Transport module missing' }
+          $dir = Join-Path $env:RUNNER_TEMP 'owner-atomic-isolated'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $fixture = Join-Path $dir 'owner-atomic-fixture.exe'
+          rustc --edition 2021 -C opt-level=2 tests/owner_atomic_fixture.rs -o $fixture
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $fixture)) { throw 'Fixture compile failed' }
+          $pin = (Get-FileHash $fixture -Algorithm SHA256).Hash.ToLowerInvariant()
+          # Independently recorded pin from reviewed fixture build, not fixture
+          # manifest/output or user's actual executable. No real secrets.
+          "MINTERNET_ATOMIC_FIXTURE=$fixture" >> $env:GITHUB_ENV
+          "MINTERNET_ATOMIC_FIXTURE_SHA=$pin" >> $env:GITHUB_ENV
+          "MINTERNET_ATOMIC_DECOY=synthetic-only" >> $env:GITHUB_ENV
+          "Verified exact source: $env:GITHUB_SHA. Synthetic fixture digest: $pin." >> $env:GITHUB_STEP_SUMMARY
+      - name: Compile Windows native target and exercise owner companion fixture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --manifest-path src-tauri/Cargo.toml --release owner_atomic_launch:: -- --test-threads=1 --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/owner-atomic-launch.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Rust compilation or transport tests failed' }
+          $report = Get-Content "$env:RUNNER_TEMP/owner-atomic-launch.txt" -Raw
+          foreach ($test in @('atomic_job_handle_allowlist_and_exact_image_before_resume','wrong_digest_or_expired_approval_fails_before_spawn','closing_job_kills_suspended_before_any_execution','expiry_between_creation_and_resume_fails_closed')) {
+            if (!$report.Contains("test owner_atomic_launch::$test ... ok")) { throw "Missing expected successful test $test" }
+          }
+          if (!$report.Contains('test result: ok. 4 passed; 0 failed; 0 ignored')) { throw 'Unexpected test count' }
+          'PASS: Windows native compile and four atomic suspended launch, explicit inherited handles, independent image pin, expiration and job-revocation qualification tests. No user profile, browser launch, external listener, real account, live connector, release or production registration.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Preserve diagnostic log only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owner-atomic-launch-log
+          path: ${{ runner.temp }}/owner-atomic-launch.txt
+          if-no-files-found: ignore
+          retention-days: 3

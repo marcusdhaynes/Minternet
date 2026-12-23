@@ -9,6 +9,8 @@ mod firefox_bookmarks;
 mod secret_bookmarks;
 mod media_devices;
 mod extension_companion;
+#[cfg(all(test,windows))]
+mod owner_atomic_launch;
 mod site_fullscreen;
 mod site_video_resume;
 mod marmalade_watch;
