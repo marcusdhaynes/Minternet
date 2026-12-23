@@ -1,5 +1,33 @@
+param([switch]$HashPreflightOnly)
 $ErrorActionPreference='Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:MINTERNET_TEST_ROOT) { throw 'Disposable hosted runner only' }
+function Measure-ExactFixture([string]$actual) {
+    $expected=[IO.Path]::GetFullPath($env:MINTERNET_TEST_FILE)
+    $actual=[IO.Path]::GetFullPath($actual)
+    if (![StringComparer]::OrdinalIgnoreCase.Equals($expected,$actual)) { throw 'Drop was not exact synthetic file' }
+    # This independent Windows PowerShell process may not load optional
+    # command modules. Hash and measure the same validated byte stream.
+    $stream=[IO.File]::OpenRead($actual)
+    try {
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes=$stream.Length
+            $digest=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant()
+        } finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+    if ($digest -ne $env:MINTERNET_TEST_FILE_SHA) { throw 'Dropped bytes differ' }
+    return [ordered]@{path=$actual;sha256=$digest;bytes=$bytes}
+}
+if ($HashPreflightOnly) {
+    # Exercise the exact hashing function in the actual external receiver
+    # runtime on a DISTINCT harmless file. This never emits a FileDrop proof.
+    $preflight=Join-Path $env:MINTERNET_TEST_ROOT 'association-preflight.mntrverify'
+    $proof=Measure-ExactFixture $preflight
+    $proof['kind']='receiver-hash-preflight'
+    $proof | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $env:MINTERNET_TEST_ROOT 'drop-hash-preflight.json') -Encoding UTF8
+    return
+}
+
 Add-Type @'
 using System.Runtime.InteropServices;
 public static class DropDPI {
@@ -45,12 +73,9 @@ $form.Add_DragDrop({
         $paths=@($event.Data.GetData([Windows.Forms.DataFormats]::FileDrop,$false))
         $proof.paths=$paths
         if ($paths.Count -ne 1) { throw 'Expected exactly one synthetic file' }
-        $expected=[IO.Path]::GetFullPath($env:MINTERNET_TEST_FILE)
-        $actual=[IO.Path]::GetFullPath([string]$paths[0])
-        if (![StringComparer]::OrdinalIgnoreCase.Equals($expected,$actual)) { throw 'Drop was not exact synthetic file' }
-        $proof.sha256=(Get-FileHash -LiteralPath $actual -Algorithm SHA256).Hash.ToLowerInvariant()
-        $proof.bytes=(Get-Item -LiteralPath $actual).Length
-        if ($proof.sha256 -ne $env:MINTERNET_TEST_FILE_SHA) { throw 'Dropped bytes differ' }
+        $measured=Measure-ExactFixture ([string]$paths[0])
+        $proof.sha256=$measured.sha256
+        $proof.bytes=$measured.bytes
     }catch{$proof['error']=$_.Exception.Message}
     $proof | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $env:MINTERNET_TEST_ROOT 'dropped.json') -Encoding UTF8
 })

@@ -79,6 +79,62 @@ test('actual application UI and Windows FileDrop acceptance cannot pass a URL-on
  assert.match(drag,/SetCursorPos/);
  assert.match(target,/GetDataPresent\(\[Windows.Forms.DataFormats\]::FileDrop,\$false\)/);
  assert.match(target,/DragDropEffects\]::Copy/);
- assert.match(handler,/Get-FileHash -LiteralPath \$actual/);
+ assert.match(handler,/\[IO\.File\]::OpenRead\(\$actual\)/);
+ assert.match(handler,/\$sha\.ComputeHash\(\$stream\)/);
  assert.doesNotMatch(handler,/Invoke-Item|Start-Process|Invoke-Expression/);
+});
+
+test('independent Windows association preflight cannot generate actual download proof; shell launch does not rely on process environment',()=>{
+ const run=read('run.ps1'),handler=read('open-proof.ps1'),verify=read('verify.mjs');
+ assert.match(run,/RUNNER_ENVIRONMENT -ne 'github-hosted'/);
+ assert.match(run,/-ProofConfig "'\+\$proofConfig\+'" -Nonce "'\+\$proofNonce\+'" -OpenedPath "%1"/);
+ assert.match(run,/\$startInfo\.FileName=\$preflight/);
+ assert.match(run,/\$startInfo\.UseShellExecute=\$true/);
+ assert.match(run,/\[System\.Diagnostics\.Process\]::Start\(\$startInfo\)/);
+ assert.match(run,/Preflight unexpectedly created native-download proof/);
+ assert(run.indexOf('PASS independent ShellExecute association preflight')<run.indexOf('$app=Start-Process -FilePath $exe'));
+ assert.match(handler,/\$config\.nonce -cne \$Nonce/);
+ assert.match(handler,/association-preflight\.mntrverify/);
+ assert.match(handler,/\$result=Join-Path \$root 'preflight-open\.json'/);
+ assert.match(handler,/\$result=Join-Path \$root 'opened\.jsonl'/);
+ assert.match(handler,/\$hash -ne \$wanted/);
+ assert.doesNotMatch(handler,/\$env:|Start-Process|Invoke-Item|Invoke-Expression/);
+ assert.match(verify,/original\.apply\(this,arguments\)/);
+ assert.match(verify,/commandProof\.value,item\.id/);
+ assert.match(verify,/commandProof\.result\.ok/);
+ assert.match(verify,/OS file association did not receive completed download after successful native command and independent association preflight/);
+ assert.match(verify,/Drag triggered second native open command/);
+ assert.match(run,/Join-Path \$PSHOME 'pwsh\.exe'/);
+ assert.match(run,/\$association='"'\+\$handlerExe/);
+ assert.match(handler,/\$kind=if/);
+ assert.match(handler,/nonce=\$Nonce/);
+ assert.doesNotMatch(handler,/Get-FileHash/);
+ assert.match(run,/\$preflightProof\.nonce -cne \$proofNonce/);
+ assert.match(run,/\$preflightProof\.kind -cne 'preflight'/);
+ assert.match(verify,/assert.equal\(click\.nonce,nonce\)/);
+ assert.match(verify,/assert.equal\(click\.kind,'download'\)/);
+ assert.match(run,/if \(\$AssociationPreflightOnly\) \{[\s\S]*?return\s*\}/);
+ assert(run.indexOf('if ($AssociationPreflightOnly) {')<run.indexOf('$app=Start-Process -FilePath $exe'));
+
+ assert.doesNotMatch(verify,/cmd\('downloads-open'/);
+});
+
+test('real OLE receiver uses direct validated stream hash and length; fast preflight writes a distinct marker',()=>{
+ const run=read('run.ps1'),target=read('drop-target.ps1'),verify=read('verify.mjs');
+ assert.match(target,/\[IO\.File\]::OpenRead\(\$actual\)/);
+ assert.match(target,/\$bytes=\$stream\.Length/);
+ assert.match(target,/\$sha\.ComputeHash\(\$stream\)/);
+ assert.match(target,/\$digest -ne \$env:MINTERNET_TEST_FILE_SHA/);
+ assert.doesNotMatch(target,/Get-FileHash|Get-Item/);
+ assert.match(target,/\$measured=Measure-ExactFixture \(\[string\]\$paths\[0\]\)/);
+ assert.match(target,/\$proof\.sha256=\$measured\.sha256/);
+ assert.match(target,/\$proof\.bytes=\$measured\.bytes/);
+ assert.match(target,/if \(!\$event\.Data\.GetDataPresent\(\[Windows.Forms.DataFormats\]::FileDrop,\$false\)\)/);
+ assert.match(target,/\$paths\.Count -ne 1/);
+ assert.match(target,/drop-hash-preflight\.json/);
+ assert.match(run,/-HashPreflightOnly/);
+ assert.match(run,/Receiver preflight unexpectedly created actual OS drop proof/);
+ assert.match(run,/\$env:MINTERNET_TEST_FILE=\$savedFile;\$env:MINTERNET_TEST_FILE_SHA=\$savedSha/);
+ assert.match(verify,/assert.equal\(proof\.sha256,hash\)/);
+ assert.match(verify,/assert.equal\(proof\.bytes,bytes\.length\)/);
 });

@@ -1,3 +1,4 @@
+param([switch]$AssociationPreflightOnly)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:RUNNER_TEMP) { throw 'Disposable GitHub-hosted Windows runner required' }
@@ -5,12 +6,14 @@ if (Test-Path Env:WEBVIEW2_USER_DATA_FOLDER) { throw 'Unexpected WebView2 profil
 $repo=(Get-Location).Path
 # Only the just-built local portable, never a public release or fallback.
 if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Candidate checkout SHA mismatch' }
-$source=(Resolve-Path -LiteralPath (Join-Path $repo 'native\desktop\src-tauri\target\release\minternet_native.exe')).Path
-$packagingCopy=(Resolve-Path -LiteralPath (Join-Path $repo 'native\desktop\Minternet-Portable-x64.exe')).Path
-$expectedExeHash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
-$expectedExeSize=(Get-Item -LiteralPath $source).Length
-if ($expectedExeSize -lt 100000 -or $expectedExeSize -ge 50000000) { throw 'Candidate portable size outside release bounds' }
-if((Get-FileHash -LiteralPath $packagingCopy -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedExeHash){throw 'Packaging copy differs from built executable'}
+if (!$AssociationPreflightOnly) {
+ $source=(Resolve-Path -LiteralPath (Join-Path $repo 'native\desktop\src-tauri\target\release\minternet_native.exe')).Path
+ $packagingCopy=(Resolve-Path -LiteralPath (Join-Path $repo 'native\desktop\Minternet-Portable-x64.exe')).Path
+ $expectedExeHash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+ $expectedExeSize=(Get-Item -LiteralPath $source).Length
+ if ($expectedExeSize -lt 100000 -or $expectedExeSize -ge 50000000) { throw 'Candidate portable size outside release bounds' }
+ if((Get-FileHash -LiteralPath $packagingCopy -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedExeHash){throw 'Packaging copy differs from built executable'}
+}
 $root=Join-Path $env:RUNNER_TEMP ('minternet-exact-download-'+[guid]::NewGuid().ToString('N'))
 $downloadDir=Join-Path $root 'downloads'
 $profile=Join-Path $root 'webview2'
@@ -23,6 +26,14 @@ $fixtureName='minternet-native-proof.mntrverify'
 $fixtureBytes=[Text.Encoding]::UTF8.GetBytes("Minternet disposable CI native-download proof. No executable data.`n")
 $fixtureSha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($fixtureBytes)).ToLowerInvariant()
 $pwshExe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+# Keep Windows PowerShell for the existing WinForms/UIA fixture. The shell
+# association instead launches the exact full PowerShell 7 runtime path
+# the hosted job is already using, independent of the shell's PATH.
+$handlerExe=(Resolve-Path -LiteralPath (Join-Path $PSHOME 'pwsh.exe')).Path
+if ($PSVersionTable.PSVersion.Major -lt 7 -or !(Test-Path -LiteralPath $handlerExe -PathType Leaf)) {
+  throw 'Shell proof requires the exact PowerShell 7 hosted runner runtime'
+}
+
 $extKey='HKCU:\Software\Classes\.mntrverify'
 $className='Minternet.CI.SyntheticDownload.'+[guid]::NewGuid().ToString('N')
 $classKey='HKCU:\Software\Classes\'+$className
@@ -57,17 +68,19 @@ if (![Windows.Forms.SystemInformation]::UserInteractive) { throw 'No interactive
 try {
  New-Item -ItemType Directory -Path $root,$downloadDir,$profile | Out-Null
  $prepared=$true
- Copy-Item -LiteralPath $source -Destination $exe
- function Assert-CandidateBytes {
-   foreach($path in @($source,$packagingCopy,$exe)){
-     if((Get-Item -LiteralPath $path).Length -ne $expectedExeSize -or
-       (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedExeHash){
-       throw 'Candidate executable bytes changed or differ from packaging copy'
-     }
-   }
+ if (!$AssociationPreflightOnly) {
+  Copy-Item -LiteralPath $source -Destination $exe
+  function Assert-CandidateBytes {
+    foreach($path in @($source,$packagingCopy,$exe)){
+      if((Get-Item -LiteralPath $path).Length -ne $expectedExeSize -or
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedExeHash){
+        throw 'Candidate executable bytes changed or differ from packaging copy'
+      }
+    }
+  }
+  Assert-CandidateBytes
+  Write-Host "Verified exact newly built portable EXE SHA256 $expectedExeHash ($expectedExeSize bytes)"
  }
- Assert-CandidateBytes
- Write-Host "Verified exact newly built portable EXE SHA256 $expectedExeHash ($expectedExeSize bytes)"
  $env:MINTERNET_TEST_ROOT=$root
  $env:MINTERNET_TEST_FILE=Join-Path $downloadDir $fixtureName
  $env:MINTERNET_TEST_FILE_SHA=$fixtureSha
@@ -77,11 +90,75 @@ try {
  Set-Item -LiteralPath $classKey -Value 'Minternet disposable CI proof file'
  foreach($sub in @('shell','shell\open','shell\open\command')){New-Item -Path (Join-Path $classKey $sub) | Out-Null}
  $handler=Join-Path $repo 'tests\native-download-ci\open-proof.ps1'
- $association='"'+$pwshExe+'" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$handler+'" "%1"'
+ # The shell can broker process launch using its own environment. Supply
+ # proof inputs explicitly via a unique config, never via inherited vars.
+ $proofConfig=Join-Path $root 'association-proof.json'
+ $proofNonce=[guid]::NewGuid().ToString('N')
+ $env:MINTERNET_TEST_PROOF_NONCE=$proofNonce
+ $preflight=Join-Path $root 'association-preflight.mntrverify'
+ $preflightBytes=[Text.Encoding]::UTF8.GetBytes("Separate disposable association preflight; not the downloaded fixture.`n")
+ [IO.File]::WriteAllBytes($preflight,$preflightBytes)
+ $preflightSha=(Get-FileHash -LiteralPath $preflight -Algorithm SHA256).Hash.ToLowerInvariant()
+ @{root=$root;nonce=$proofNonce;downloadSha=$fixtureSha;preflightSha=$preflightSha} |
+   ConvertTo-Json -Compress | Set-Content -LiteralPath $proofConfig -Encoding UTF8
+ $association='"'+$handlerExe+'" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$handler+'" -ProofConfig "'+$proofConfig+'" -Nonce "'+$proofNonce+'" -OpenedPath "%1"'
  Set-Item -LiteralPath (Join-Path $classKey 'shell\open\command') -Value $association
  New-Item -Path $extKey | Out-Null;$createdExt=$true
  Set-Item -LiteralPath $extKey -Value $className
  [DownloadFixtureWindows]::SHChangeNotify(0x08000000,0,[IntPtr]::Zero,[IntPtr]::Zero)
+ # Qualify the real OS association with a DIFFERENT harmless file before
+ # starting Minternet. Neither this shell open nor its marker can satisfy
+ # the later proof of a native click on the actual downloaded file.
+ if ((Get-Item -LiteralPath $extKey).GetValue('') -ne $className -or
+     (Get-Item -LiteralPath (Join-Path $classKey 'shell\open\command')).GetValue('') -ne $association) {
+   throw 'Synthetic file association registration readback mismatch'
+ }
+ $startInfo=New-Object System.Diagnostics.ProcessStartInfo
+ $startInfo.FileName=$preflight
+ $startInfo.Verb='open'
+ $startInfo.UseShellExecute=$true
+ $null=[System.Diagnostics.Process]::Start($startInfo)
+ $preflightMarker=Join-Path $root 'preflight-open.json'
+ $errorMarker=Join-Path $root 'association-error.log'
+ $preflightProof=$null
+ for($i=0;$i -lt 60;$i++){
+   if(Test-Path -LiteralPath $errorMarker){throw ('Shell association preflight handler error: '+(Get-Content -LiteralPath $errorMarker -Raw))}
+   if(Test-Path -LiteralPath $preflightMarker){
+     try {$preflightProof=Get-Content -LiteralPath $preflightMarker -Raw | ConvertFrom-Json;break} catch {}
+   }
+   Start-Sleep -Milliseconds 500
+ }
+ if(!$preflightProof -or ![StringComparer]::OrdinalIgnoreCase.Equals($preflightProof.path,$preflight) -or
+    $preflightProof.kind -cne 'preflight' -or $preflightProof.nonce -cne $proofNonce -or
+    $preflightProof.sha256 -ne $preflightSha -or $preflightProof.bytes -ne $preflightBytes.Length){
+   throw 'Synthetic OS association preflight did not open the correct distinct file'
+ }
+ if(Test-Path -LiteralPath (Join-Path $root 'opened.jsonl')){throw 'Preflight unexpectedly created native-download proof'}
+ Write-Host "PASS independent ShellExecute association preflight; distinct file SHA256 $preflightSha"
+ # Run the exact external drop receiver hash function on the DISTINCT
+ # preflight file using the same legacy Windows PowerShell runtime as
+ # the actual UIA/WinForms drop. This cannot produce dropped.json.
+ $savedFile=$env:MINTERNET_TEST_FILE;$savedSha=$env:MINTERNET_TEST_FILE_SHA
+ try {
+   $env:MINTERNET_TEST_FILE=$preflight;$env:MINTERNET_TEST_FILE_SHA=$preflightSha
+   & $pwshExe -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File (Join-Path $repo 'tests\native-download-ci\drop-target.ps1') -HashPreflightOnly
+   if($LASTEXITCODE -ne 0){throw 'External drop receiver hash preflight failed'}
+ } finally {
+   $env:MINTERNET_TEST_FILE=$savedFile;$env:MINTERNET_TEST_FILE_SHA=$savedSha
+ }
+ $receiverProof=Get-Content -LiteralPath (Join-Path $root 'drop-hash-preflight.json') -Raw | ConvertFrom-Json
+ if($receiverProof.kind -cne 'receiver-hash-preflight' -or
+    ![StringComparer]::OrdinalIgnoreCase.Equals($receiverProof.path,$preflight) -or
+    $receiverProof.sha256 -ne $preflightSha -or $receiverProof.bytes -ne $preflightBytes.Length){
+   throw 'External drop receiver preflight hash or byte length mismatch'
+ }
+ if(Test-Path -LiteralPath (Join-Path $root 'dropped.json')){throw 'Receiver preflight unexpectedly created actual OS drop proof'}
+ Write-Host "PASS external receiver hash preflight; distinct synthetic SHA256 $preflightSha, bytes $($receiverProof.bytes)"
+ if ($AssociationPreflightOnly) {
+   # Actual preflight-only proof, no application launch or release metadata.
+   # Finally still removes the synthetic association, config and directory.
+   return
+ }
  # Fresh UDF is valid here: no extensions are installed or seeded in the
  # fresh hosted runner, so trusted chrome/site use the same native options.
  $env:WEBVIEW2_USER_DATA_FOLDER=$profile
@@ -166,14 +243,14 @@ try {
 } finally {
  try {
     if($prepared){
-      foreach($log in @('target-stdout.txt','target-stderr.txt')){
+      foreach($log in @('target-stdout.txt','target-stderr.txt','association-error.log')){
         $p=Join-Path $root $log
         if(Test-Path -LiteralPath $p){Write-Host "Target $log :"; Get-Content -LiteralPath $p -Tail 40 | Write-Host}
       }
     }
     if($null -ne $app){Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue}
     if($null -ne $target){Stop-Process -Id $target.Id -Force -ErrorAction SilentlyContinue}
-    if($prepared){
+    if($prepared -and !$AssociationPreflightOnly){
       $profilePattern=[regex]::Escape($profile)+'(?:[\\/"\s]|$)'
       Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object {$_.CommandLine -and $_.CommandLine -match $profilePattern} | ForEach-Object {Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue}
       Start-Sleep -Seconds 1
@@ -187,12 +264,12 @@ try {
           if((Get-Item -LiteralPath $policyPath).GetValueNames() -contains $policyName){throw 'CI debug policy cleanup failed'}
         }
       }
-      if(!$keyExisted -and (Test-Path -LiteralPath $policyPath) -and (Get-Item -LiteralPath $policyPath).ValueCount -eq 0 -and (Get-Item -LiteralPath $policyPath).SubKeyCount -eq 0){Remove-Item -LiteralPath $policyPath}
+      if(!$AssociationPreflightOnly -and !$keyExisted -and (Test-Path -LiteralPath $policyPath) -and (Get-Item -LiteralPath $policyPath).ValueCount -eq 0 -and (Get-Item -LiteralPath $policyPath).SubKeyCount -eq 0){Remove-Item -LiteralPath $policyPath}
     } finally {
       if($createdExt){Remove-Item -LiteralPath $extKey -Recurse -Force}
       if($createdClass){Remove-Item -LiteralPath $classKey -Recurse -Force}
       [DownloadFixtureWindows]::SHChangeNotify(0x08000000,0,[IntPtr]::Zero,[IntPtr]::Zero)
-      foreach($key in @('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','WEBVIEW2_USER_DATA_FOLDER','MINTERNET_TEST_ROOT','MINTERNET_TEST_FILE','MINTERNET_TEST_FILE_SHA','MINTERNET_TEST_CDP','MINTERNET_TEST_BROWSER_PID','MINTERNET_FIXTURE_KEY','MINTERNET_FIXTURE_CERT')){Remove-Item "Env:$key" -ErrorAction SilentlyContinue}
+      foreach($key in @('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','WEBVIEW2_USER_DATA_FOLDER','MINTERNET_TEST_ROOT','MINTERNET_TEST_FILE','MINTERNET_TEST_FILE_SHA','MINTERNET_TEST_PROOF_NONCE','MINTERNET_TEST_CDP','MINTERNET_TEST_BROWSER_PID','MINTERNET_FIXTURE_KEY','MINTERNET_FIXTURE_CERT')){Remove-Item "Env:$key" -ErrorAction SilentlyContinue}
       # These exact app-specific data roots were confirmed absent at start.
       if($prepared){foreach($dir in @($root,$local,$roaming)){if(Test-Path -LiteralPath $dir){Remove-Item -LiteralPath $dir -Recurse -Force}}}
       if(($createdExt -and (Test-Path -LiteralPath $extKey)) -or ($createdClass -and (Test-Path -LiteralPath $classKey))){throw 'CI synthetic association cleanup failed'}
