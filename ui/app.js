@@ -299,7 +299,14 @@ function buildTab(tab, active) {
   const choose = document.createElement('button');
   choose.className = 'tab-choose';
   choose.title = (tab.pinned ? 'Pinned · ' : '') + tabTooltip(tab);
-  choose.addEventListener('click', () => command('activate', tab.id));
+  choose.addEventListener('click', event => {
+    if(event.detail>1)return;
+    void command('activate', tab.id);
+  });
+  choose.addEventListener('dblclick', event => {
+    event.preventDefault();event.stopPropagation();
+    void command('unload-tab', tab.id);
+  });
   const symbol = document.createElement('span');
   symbol.className = 'tab-symbol';
   renderSiteIcon(tab,symbol);
