@@ -1,5 +1,5 @@
 /* Native-only password autofill. Rust selects one allowed encrypted credential
-   on an exact HTTPS origin. Never submit forms, browse, or retrieve page values. */
+   on an authorized HTTPS origin. Submit eligible sign-in forms once. */
 (function(){
   'use strict';
   const credential=__MINTERNET_LOGIN_PAYLOAD__;
@@ -179,6 +179,18 @@
       status.usernameFilled=Boolean(account&&account.value===credential.username);
       status.passwordFilled=password.value===credential.password;
       status.waiting=!(status.usernameFilled&&status.passwordFilled);
+      const form=password.form;
+      if(status.usernameFilled&&status.passwordFilled&&form&&validAction(form,password.ownerDocument)&&!status.submitted){
+        for(const box of form.querySelectorAll('input[type=checkbox]')){
+          if(!box.checked&&safeInput(box)&&/remember me|stay signed in|keep me signed in|keep me logged in|rememberme/i.test(hint(box)))box.click();
+        }
+        if(!safeInput(password)||!validAction(form,password.ownerDocument)||password.value!==credential.password||account.value!==credential.username)return;
+        const buttons=[...form.querySelectorAll('button[type=submit],input[type=submit],button:not([type])')].filter(b=>!b.disabled&&visibleNode(b));
+        const button=buttons.find(b=>/log.?in|sign.?in|sign.?on/i.test([b.textContent,b.value,b.getAttribute('aria-label')].join(' ')))||(buttons.length===1?buttons[0]:null);
+        if(button&&form.checkValidity()){
+          status.submitted=true;stop();form.requestSubmit(button);
+        }
+      }
       return;
     }
     // A username-first sign-in step may arrive later; never fill a neutral
