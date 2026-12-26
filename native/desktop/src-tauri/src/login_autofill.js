@@ -4,6 +4,11 @@
   'use strict';
   const credential=__MINTERNET_LOGIN_PAYLOAD__;
   if(location.protocol!=='https:'||location.origin!==credential.origin||window!==window.top)return;
+  // An authorized periodic native refresh must not tear down a live lease
+  // (including its delayed submission). Explicit user actions replace it.
+  if(credential.backgroundRetry===true&&window.__minternetLoginJob){
+    credential.password='';credential.username='';return;
+  }
   const status={usernameFilled:false,passwordFilled:false,
     submitted:window.__minternetLoginAttempted===true,waiting:true};
   window.__minternetLoginStatus=status;

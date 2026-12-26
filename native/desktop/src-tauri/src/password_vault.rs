@@ -168,10 +168,13 @@ impl Vault {
     /// Explicit trusted chrome action. Only the selected exact-origin
     /// record changes; its other saved preferences remain untouched.
     pub fn enable_site_login(&mut self,origin:&str,username:&str)->bool{
+        self.set_site_autologin(origin,username,true)
+    }
+    pub fn set_site_autologin(&mut self,origin:&str,username:&str,enabled:bool)->bool{
         if !self.unlocked(){return false;}
         let Some(entry)=self.entries.iter_mut().find(|e|e.origin==origin&&e.username==username)else{return false};
-        entry.autofill=true;
-        self.prefer(origin,username)
+        entry.autofill=enabled;
+        if enabled{self.prefer(origin,username)}else{entry.preferred=false;true}
     }
     pub fn prefer_site(&mut self,origin:&str,username:&str)->bool{
         self.prefer(origin,username)
@@ -682,6 +685,13 @@ mod tests {
         vault.save(&path).unwrap();vault.lock();
         vault.unlock(&path,"correct horse battery staple",false).unwrap();
         assert_eq!(vault.matching_site("https://example.com",false,None,None).unwrap().username,"bob");
+        assert!(vault.matching_site("https://other.example",false,None,None).is_none());
+        assert!(vault.set_site_autologin("https://example.com","bob",false));
+        assert_eq!(vault.matching_site("https://example.com",false,None,None).unwrap().username,"alice");
+        assert_eq!(vault.matching_site("https://example.com",true,Some("bob"),None).unwrap().password,"bob-pass");
+        vault.save(&path).unwrap();vault.lock();
+        vault.unlock(&path,"correct horse battery staple",false).unwrap();
+        assert!(!vault.matching("https://example.com",true,Some("bob")).unwrap().autofill);
         assert!(vault.matching_site("https://other.example",false,None,None).is_none());
         vault.lock();let _=fs::remove_file(path);
     }

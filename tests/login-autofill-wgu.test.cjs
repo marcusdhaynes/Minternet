@@ -115,7 +115,7 @@ function fakePage({origin='https://access.wgu.edu',route='/pingfed/idp/SSO.saml2
   function attachFrame(child){frames.push({tagName:'IFRAME',ownerDocument:doc,contentDocument:child.doc,getClientRects(){return [{}];},addEventListener(){},removeEventListener(){}});}
   function fill(credentialOrigin='https://access.wgu.edu',options={}){
     const payload={origin:credentialOrigin,username:'student-name',
-      password:'secret-login',autoSubmit:options.autoSubmit===true};
+      password:'secret-login',autoSubmit:options.autoSubmit===true,backgroundRetry:options.backgroundRetry===true};
     vm.runInNewContext(fillSource.replace('__MINTERNET_LOGIN_PAYLOAD__',JSON.stringify(payload)),
       globals,{filename:'login_autofill.js'});
     return {user,pw,inputs,events};
@@ -672,13 +672,13 @@ test('unfocused non-login field never triggers identity or payment suggestions',
 });
 test('enable auto-login requires unlocked vault, normal active tab, and exact current WebView origin',()=>{
   const main=file('main.rs'),vault=file('password_vault.rs');
-  const enable=main.slice(main.indexOf('"vault-enable-login" => {'),main.indexOf('"vault-associate-login" => {'));
-  assert.match(main,/"vault-enable-login"\|"vault-capture-login"\)\{"logins"\}/);
+  const enable=main.slice(main.indexOf('"vault-enable-login" | "vault-set-autologin" | "vault-login-now" => {'),main.indexOf('"vault-associate-login" => {'));
+  assert.match(main,/"vault-enable-login"\|"vault-set-autologin"\|"vault-login-now"\|"vault-capture-login"\)\{"logins"\}/);
   assert.match(enable,/tab\.private\|\|tab\.tor\|\|tab\.secret_id\.is_some\(\)/);
   assert.match(enable,/password_vault::origin\(view\.url\(\)/);
-  assert.match(enable,/vault\.enable_site_login\(&destination,username\)/);
+  assert.match(enable,/vault\.set_site_autologin\(&destination,username,enabled\)/);
   assert.match(enable,/fill_saved_credential\(&app,id,false,None\)/);
-  assert.match(vault,/entry\.autofill=true/);
+  assert.match(vault,/entry\.autofill=enabled/);
 });
 
 test('status probes cannot replace an already unlocked vault',()=>{
@@ -695,4 +695,33 @@ test('native smoke uses its own persisted encrypted vault and boolean safety che
   assert.match(main,/challengeFieldsFilled:state\.challengeFieldsFilled===true/);
   assert.match(main,/clickedOnce:state\.submissions===1/);
   assert.match(main,/ok:Object\.values\(checks\)\.every\(Boolean\)/);
+});
+
+test('native background retries preserve the existing delayed submit lease rather than cancelling it',()=>{
+  const page=fakePage();
+  page.fill('https://access.wgu.edu',{autoSubmit:true});
+  const pending=page.getStatus();
+  for(let retry=0;retry<20;retry++){
+    page.fill('https://access.wgu.edu',{autoSubmit:true,backgroundRetry:true});
+    assert.equal(page.getStatus(),pending,'background retry replaced pending lease');
+  }
+  page.runSubmitTimers();
+  assert.equal(page.form.submissions,1);
+});
+test('manual Login Now uses exact-origin explicit submit without enabling or selecting an account',()=>{
+  const main=file('main.rs');
+  const start=main.indexOf('if name=="vault-login-now"{');
+  const explicit=main.slice(start,main.indexOf('let enabled=if name',start));
+  assert.ok(start>0);
+  assert.match(explicit,/fill_saved_credential_with_options\(&app,id,true,Some\(username\),\s*Some\(&destination\),true,false\)/);
+  assert.doesNotMatch(explicit,/vault\.save|prefer_site|set_site_autologin/);
+  assert.match(main,/"autoSubmit":explicit_submit \|\| \(!manual && entry.autofill\)/);
+  assert.match(main,/fill_saved_credential_with_options\(&worker,id,false,None,None,false,true\)/);
+});
+test('explicit toggle stops stale jobs before persisting disabled state',()=>{
+  const main=file('main.rs');
+  const start=main.indexOf('let enabled=if name=="vault-enable-login"');
+  const toggle=main.slice(start,main.indexOf('"vault-associate-login" =>',start));
+  assert.ok(toggle.indexOf('stop_login_job(&app,id)')<toggle.indexOf('vault.set_site_autologin'));
+  assert.match(toggle,/let filled=if enabled\{fill_saved_credential\(&app,id,false,None\)\?\}else\{false\}/);
 });

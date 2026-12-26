@@ -139,8 +139,21 @@
   const entered=Boolean(field.value);
   const loginReady=kind==='login'&&hasPassword.length===1&&
     Boolean(hasPassword[0].value)&&(!loginUser||Boolean(loginUser.value));
+  // Anchor the two native controls to the username row, with the right edge
+  // spanning the corresponding password row. Focus moving between boxes must
+  // not make the controls jump between rows.
+  let loginRect=null;
+  if(kind==='login'){
+    const anchor=loginUser||field;
+    const box=anchor.getBoundingClientRect();
+    const pass=hasPassword.find(e=>e.form===anchor.form);
+    const passBox=pass?.getBoundingClientRect();
+    let x=box.left,y=box.top;
+    try{const frame=anchor.ownerDocument.defaultView.frameElement;if(frame){const b=frame.getBoundingClientRect();x+=b.left;y+=b.top;}}catch{}
+    loginRect={x:Math.round(x),y:Math.round(y),width:Math.round(Math.max(box.width,passBox?passBox.right-box.left:0)),height:Math.round(box.height)};
+  }
   const fieldIndex=[...root.querySelectorAll('input,textarea,select')].indexOf(field);
   return {kind,key,fieldIndex,hasValue:entered,saveReady:loginReady,
     x:Math.round(r.left),y:Math.round(r.bottom),width:Math.round(r.width),
-    height:Math.round(r.height)};
+    height:Math.round(r.height),loginRect};
 })()

@@ -176,7 +176,7 @@
     }
     if(!visible)host.textContent='No matching logins';
   }
-  async function open(){
+  async function open(requested=null){
     if(!window.__TAURI__){
       window.minternetToast?.('Encrypted passwords require the native desktop version.');
       return;
@@ -194,8 +194,14 @@
       const diagnostic=await invoke('vault-autofill-check');
       if(diagnostic&&!diagnostic.ready)report(diagnostic.reason);
     }
+    if(unlocked&&requested?.origin){
+      const found=entries.find(entry=>entry.origin===requested.origin&&entry.username===requested.username);
+      if(found){editLogin(found);$('vaultUsername').focus();return;}
+      $('vaultOrigin').value=requested.origin;
+    }
     (unlocked?$('vaultUsername'):$('vaultMaster')).focus();
   }
+  window.minternetLogins={openFor:request=>open(request)};
   function close(){
     if(screen.hidden)return;
     screen.hidden=true;

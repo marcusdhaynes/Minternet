@@ -355,24 +355,63 @@ jobs:
           $ok = Join-Path $env:TEMP "minternet-autofill-$($p.Id).ok"
           $failed = Join-Path $env:TEMP "minternet-autofill-$($p.Id).failed"
           $scratch = Join-Path $env:TEMP "minternet-autofill-vault-$($p.Id).enc"
+          $stage = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-stage"
+          $ready = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-ready"
+          $manual = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-manual"
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class MinternetInlinePointer {
+            [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+            [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+            [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h,uint f);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
+            public static bool Click(IntPtr hwnd,int x,int y) {
+              SetForegroundWindow(hwnd);
+              if (!SetCursorPos(x,y)) return false;
+              System.Threading.Thread.Sleep(100);
+              if(GetAncestor(WindowFromPoint(new POINT{X=x,Y=y}),2)!=hwnd) return false;
+              mouse_event(2,0,0,0,UIntPtr.Zero);System.Threading.Thread.Sleep(70);mouse_event(4,0,0,0,UIntPtr.Zero);return true;
+            }
+          }
+          '@
           try {
             $found = $false
-            for ($i = 0; $i -lt 40; $i++) {
+            $loginClicked = $false
+            $editClicked = $false
+            for ($i = 0; $i -lt 45; $i++) {
               Start-Sleep -Seconds 2
               $p.Refresh()
               if ($p.HasExited) { throw "Minternet exited during real WebView2 login autofill smoke" }
               if (Test-Path $failed) { throw "Native autofill failed: $(Get-Content $failed -Raw)" }
+              if ((Test-Path $ready) -and !$loginClicked) {
+                # The opted-out record must not have submitted even after a
+                # complete native retry interval. Then click the real icon.
+                Start-Sleep -Seconds 2
+                if (Test-Path $manual) { throw "Disabled login submitted without the Login icon click" }
+                $geometry = Get-Content $ready -Raw | ConvertFrom-Json
+                if ($geometry.width -gt 160 -or $geometry.height -gt 80) { throw "Login surface is not compact" }
+                if (![MinternetInlinePointer]::Click([IntPtr][long]$geometry.hwnd,[int]$geometry.loginX,[int]$geometry.y)) { throw "Login icon is not in the foreground Minternet window" }
+                $loginClicked = $true
+              } elseif ((Test-Path $manual) -and $loginClicked -and !$editClicked) {
+                Start-Sleep -Seconds 2
+                $geometry = Get-Content $ready -Raw | ConvertFrom-Json
+                if (![MinternetInlinePointer]::Click([IntPtr][long]$geometry.hwnd,[int]$geometry.editX,[int]$geometry.y)) { throw "Edit icon is not in the foreground Minternet window" }
+                $editClicked = $true
+              }
               if (Test-Path $ok) { $found = $true; break }
             }
-            if (!$found) { throw "WebView2 did not confirm delayed autofill and safe one-time submission" }
+            if (!$found -or !$loginClicked -or !$editClicked) { throw "WebView2 did not confirm automatic sign-in and both real inline controls" }
             $proof = Get-Content $ok -Raw
-            if ($proof -notmatch 'real WebView2 discovered delayed SSO form, filled exact encrypted-vault login, auto-clicked once, blocked cross-origin and MFA, left Remember Me unchanged') {
+            if ($proof -notmatch 'real WebView2 discovered delayed SSO form, filled exact encrypted-vault login, auto-clicked once, blocked cross-origin and MFA, left Remember Me unchanged' -or $proof -notmatch 'Windows pointer clicked both compact controls, manual submit preserved opt-out and Edit selected exact entry with disabled auto-login') {
               throw "Autofill proof was invalid: $proof"
             }
-            "PASS: Native WebView2 filled a delayed synthetic sign-on form, auto-clicked once, blocked cross-origin and MFA, and left Remember Me unchanged (no real accounts)." >> $env:GITHUB_STEP_SUMMARY
+            "PASS: Native WebView2 auto-submitted a delayed synthetic sign-on form once; actual Windows pointer clicked both compact buttons; manual submit preserved opt-out and Edit opened exact account (no real accounts)." >> $env:GITHUB_STEP_SUMMARY
           } finally {
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
-            Remove-Item $ok,$failed,$scratch -Force -ErrorAction SilentlyContinue
+            Remove-Item $ok,$failed,$scratch,$stage,$ready,$manual -Force -ErrorAction SilentlyContinue
           }
       - name: Reopen actual last selected website from saved session after fresh launch
         shell: pwsh

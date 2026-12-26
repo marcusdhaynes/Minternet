@@ -16,7 +16,8 @@
   panel.setAttribute('role','dialog');
   panel.setAttribute('aria-label','Minternet Autofill');
   document.body.append(backdrop,panel);
-  let active=null,ignored=null,busy=false;
+  let active=null,ignored=null,busy=false,inline=null,tokenCounter=0;
+  const closeInline=()=>{if(inline){inline=null;void cmd('login-inline-controls',null);}};
   const fingerprint=ctx=>ctx?.kind==='login'?ctx.origin+'|login':ctx?.origin+'|'+ctx?.key+'|'+ctx?.x+'|'+ctx?.y;
   const isOpen=()=>!panel.hidden;
   function otherDialogs(){
@@ -51,10 +52,11 @@
     if(response?.filled||response?.ok){hide();return true;}
     return false;
   }
-  async function openManager(kind){
+  async function openManager(kind,request=null){
     hide();
     if(kind==='identity')await window.minternetIdentities?.open();
     else if(kind==='payment')await window.minternetPayment?.open();
+    else if(window.minternetLogins?.openFor)await window.minternetLogins.openFor(request);
     else document.getElementById('passwordManagerOpen')?.click();
   }
   // The trusted chrome WebView is only 52-96px tall when its overlay is
@@ -76,7 +78,7 @@
       Math.min(ideal,height-panel.offsetHeight-8))+'px';
     return true;
   }
-  async function render(ctx){
+  async function render(ctx,requestedChoice=false){
     // Do not open a toolbar-obscuring dialog merely because a site has a
     // login or email field. Show it only when there is something useful.
     const status=await cmd('vault-status',
@@ -85,7 +87,7 @@
     // An update/restart intentionally locks the encrypted vault. Never imply
     // saved logins disappeared: offer to unlock them at the login form.
     const needsUnlock=!status?.unlocked;
-    if(needsUnlock && (ctx.kind!=='login'||!status?.exists))return;
+    if(needsUnlock && (ctx.kind!=='login'||!status?.exists)){closeInline();return;}
     let logins=[],portalLogins=[],cards=[],identities=[];
     if(ctx.kind==='login'){
       if(!needsUnlock){
@@ -103,8 +105,7 @@
         // default) is filled by native code without any popup or click.
         // Only ambiguous multi-account sites need an account-choice menu.
         const enabled=logins.filter(item=>item.autofill!==false);
-        if(enabled.length===1 || enabled.filter(x=>x.preferred===true).length===1)return;
-        if(!logins.length&&!portalLogins.length&&!ctx.saveReady&&ctx.origin!=='https://access.wgu.edu')return;
+        if(!logins.length&&!portalLogins.length&&!ctx.saveReady&&ctx.origin!=='https://access.wgu.edu'){closeInline();return;}
       }
     }else if(ctx.kind==='payment'){
       const all=await cmd('vault-card-list');
@@ -117,6 +118,15 @@
         Array.isArray(item.fields)&&item.fields.includes(ctx.key)))return;
     }
     if(otherDialogs()||document.visibilityState==='hidden')return;
+    if(ctx.kind==='login'&&!requestedChoice){
+      const rect=ctx.loginRect||{x:ctx.x,y:ctx.y-ctx.height,width:ctx.width,height:ctx.height};
+      const key=ctx.tabId+'|'+ctx.origin;
+      const token=inline?.key===key?inline.token:String(++tokenCounter);
+      inline={key,token,ctx};
+      await cmd('login-inline-controls',{tabId:ctx.tabId,origin:ctx.origin,rect,token});
+      return;
+    }
+    closeInline();
     active=ctx;
     panel.replaceChildren();
     const head=create('div','form-suggestion-head');
@@ -133,10 +143,10 @@
         if(!logins.length&&!portalLogins.length&&ctx.origin==='https://access.wgu.edu')
           panel.append(create('p','form-suggestion-note','No saved Minternet login for WGU. Add or import it in Logins.'));
         for(const item of logins.slice(0,7)){
-          panel.append(action((item.autofill===false?'Enable Auto-login · ':'Use for Auto-login · ')+item.username,async()=>{
-            const answer=await cmd('vault-enable-login',{origin:item.origin,username:item.username});
-            if(answer?.ok){hide(true);window.minternetToast?.('Auto-login enabled for this exact website.');}
-            else window.minternetToast?.(answer?.message||'Could not enable this saved login.');
+          panel.append(action('Log in · '+item.username,async()=>{
+            hide(true);
+            const answer=await cmd('vault-login-now',{origin:item.origin,username:item.username});
+            if(!answer?.filled)window.minternetToast?.(answer?.message||'Login unavailable');
           },'form-suggestion-option'));
         }
         for(const item of portalLogins.slice(0,7)){
@@ -204,17 +214,44 @@
   window.addEventListener('resize',()=>{
     if(active&&isOpen()&&!positionPanel(active))hide();
   });
+  function pickLogin(records){
+    const enabled=records.filter(item=>item.autofill!==false);
+    const preferred=enabled.filter(item=>item.preferred===true);
+    return preferred.length===1?preferred[0]:enabled.length===1?enabled[0]:records.length===1?records[0]:null;
+  }
+  async function inlineAction(actionName,token){
+    if(!inline||inline.token!==token||!['login','edit'].includes(actionName)||otherDialogs())return;
+    const previous=inline.ctx;closeInline();
+    try{
+      const ctx=await cmd('browser-form-context');
+      if(ctx?.kind!=='login'||ctx.tabId!==previous.tabId||ctx.origin!==previous.origin)return;
+      const status=await cmd('vault-status','logins');
+      if(!status?.unlocked){await openManager('login',{origin:ctx.origin});return;}
+      const all=await cmd('vault-list');
+      const records=(Array.isArray(all)?all:[]).filter(item=>item.origin===ctx.origin);
+      const selected=pickLogin(records);
+      if(actionName==='edit'){
+        await openManager('login',selected||{origin:ctx.origin});return;
+      }
+      if(selected){
+        const answer=await cmd('vault-login-now',{origin:selected.origin,username:selected.username});
+        if(!answer?.filled)window.minternetToast?.(answer?.message||'Login unavailable');
+      }else await render(ctx,true);
+    }catch(err){window.minternetToast?.(err?.message||'Login unavailable');}
+  }
   async function probe(){
-    if(busy||isOpen()||otherDialogs()||document.visibilityState==='hidden')return;
+    if(busy||isOpen())return;
+    if(otherDialogs()||document.visibilityState==='hidden'){closeInline();return;}
     busy=true;
     try{
       const ctx=await cmd('browser-form-context');
       if(!ctx||!['login','payment','identity'].includes(ctx.kind)){
-        ignored=null;return;
+        ignored=null;closeInline();return;
       }
-      if(ignored===fingerprint(ctx))return;
+      if(ctx.kind!=='login')closeInline();
+      if(ctx.kind!=='login'&&ignored===fingerprint(ctx))return;
       await render(ctx);
-    }catch{/* HTTPS, private pages and unready tabs have no autofill context. */}
+    }catch{closeInline();/* HTTPS, private pages and unready tabs have no autofill context. */}
     finally{busy=false;}
   }
   // Low-priority field detection. No remote password/identity values are read
@@ -223,5 +260,5 @@
   window.addEventListener('keydown',event=>{
     if(event.key==='Escape'&&isOpen()){event.preventDefault();hide(true);}
   });
-  window.minternetFormSuggestions={close:hide};
+  window.minternetFormSuggestions={close:(ignore)=>{closeInline();hide(ignore);},inlineAction};
 })();

@@ -84,7 +84,7 @@ test('CSV login imports are local, validated and batched into encrypted vault',a
   assert.equal(batch?.entries?.length,1);
   assert.equal(batch.entries[0].origin,'https://example.com');
   assert.equal(batch.entries[0].password,'p,one');
-  assert.equal(batch.entries[0].autofill,false);
+  assert.equal(batch.entries[0].autofill,true);
   assert.match(elements.credentialImportSummary.textContent,/Imported 1 passwords; skipped 1/);
 });
 test('Bitwarden JSON credit-card exports import only complete card numbers',async()=>{

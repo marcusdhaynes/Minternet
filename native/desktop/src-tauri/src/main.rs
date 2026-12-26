@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod window_transfer;
 mod password_vault;
+mod login_inline;
 mod device_secrets;
 mod lock_preferences;
 mod browsing_history;
@@ -2707,6 +2708,7 @@ fn refresh_layout(app: &tauri::AppHandle) {
     // Avoid creating auxiliary WebView2 controllers while the actual
     // restored site controllers are still being constructed.
     let all_panes_created=visible_labels.iter().all(|label|app.get_webview(label).is_some());
+    login_inline::hide(app); // Reposition on the next form probe after layout changes.
     let split_controls=if split_count>1&&!overlay_open&&all_panes_created{positions.as_slice()}else{&[]};
     update_split_badges(app,&window,split_controls,width,available,top);
     update_split_dividers(app,&window,split_controls,width,available,top);
@@ -3495,6 +3497,7 @@ fn start_geometry_smoke(app:&tauri::AppHandle,id:u32){
 }
 
 fn display_active(app: &tauri::AppHandle) {
+    login_inline::invalidate_if_stale(app);
     #[cfg(windows)]
     align_restored_chrome_with_active_tab(app);
     site_fullscreen::cancel_if_tab_changed(app);
@@ -5223,7 +5226,7 @@ fn schedule_wgu_login_autofill(app:&tauri::AppHandle){
                     }
                 }
                 if let Some(id)=current{
-                    let _=fill_saved_credential(&worker,id,false,None);
+                    let _=fill_saved_credential_with_options(&worker,id,false,None,None,false,true);
                 }
                 if id.is_some()&&vault_section_allowed(&worker,"identities"){
                     let _=fill_unique_identity_automatically(&worker);
@@ -5254,6 +5257,11 @@ fn fill_saved_credential(app:&tauri::AppHandle,id:u32,manual:bool,username:Optio
 }
 fn fill_saved_credential_from(app:&tauri::AppHandle,id:u32,manual:bool,
     username:Option<&str>,source_origin:Option<&str>)->Result<bool,String>{
+    fill_saved_credential_with_options(app,id,manual,username,source_origin,false,false)
+}
+fn fill_saved_credential_with_options(app:&tauri::AppHandle,id:u32,manual:bool,
+    username:Option<&str>,source_origin:Option<&str>,explicit_submit:bool,
+    background_retry:bool)->Result<bool,String>{
     let (label,address,private)={
         let browser=app.state::<Mutex<Browser>>();
         let b=browser.lock().map_err(|e|e.to_string())?;
@@ -5282,7 +5290,8 @@ fn fill_saved_credential_from(app:&tauri::AppHandle,id:u32,manual:bool,
         "origin":actual_origin,
         "username":entry.username,
         "password":entry.password,
-        "autoSubmit":!manual && entry.autofill
+        "autoSubmit":explicit_submit || (!manual && entry.autofill),
+        "backgroundRetry":background_retry
     });
     // Exact-origin login forms only. A short, bounded observer accommodates
     // React/SPA forms added after the load event. Automatic submissions require an
@@ -5383,6 +5392,7 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
                         let _=std::fs::write(marker.with_extension("failed"),"Smoke WebView2 disappeared");
                         return;
                     };
+                    let smoke_app=app.clone();
                     let result=webview.eval_with_callback(r#"(() => {
                       const state=window.__minternetSyntheticLogin||{};
                       const checks={
@@ -5400,8 +5410,8 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
                     })()"#,move|result|{
                         let report=serde_json::from_str::<Value>(result.trim()).unwrap_or(Value::Null);
                         if report.get("ok").and_then(Value::as_bool)==Some(true){
-                            let _=std::fs::write(marker.with_extension("ok"),
-                                "PASS: real WebView2 discovered delayed SSO form, filled exact encrypted-vault login, auto-clicked once, blocked cross-origin and MFA, left Remember Me unchanged");
+                            let next=smoke_app.clone();
+                            let _=smoke_app.run_on_main_thread(move||start_inline_login_smoke(&next,id,marker));
                         }else{
                             let _=std::fs::write(marker.with_extension("failed"),
                                 format!("Native autofill/auto-submit safety check failed: {}",report));
@@ -5414,6 +5424,64 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
                 });
             });
         });
+    });
+}
+
+// The second stage uses a real native control WebView and actual Windows
+// pointer clicks in CI, with a persisted opt-out and no real credentials.
+#[cfg(windows)]
+fn start_inline_login_smoke(app:&tauri::AppHandle,id:u32,marker:std::path::PathBuf){
+    stop_login_job(app,id);
+    let changed=(||->Result<(),String>{
+        let state=app.state::<Mutex<password_vault::Vault>>();
+        let mut vault=state.lock().map_err(|e|e.to_string())?;
+        if !vault.set_site_autologin("https://example.com","smoke-wgu-student",false){return Err("Could not disable isolated fixture login".into());}
+        // The automatic phase verified an enabled+disabled mixed vault; the
+        // explicit button phase intentionally has one disabled exact match.
+        vault.remove("https://example.com","disabled-smoke-account")?;
+        vault.save(&password_vault::file(app)?)
+    })();
+    if let Err(err)=changed{let _=std::fs::write(marker.with_extension("failed"),err);return;}
+    let Some(site)=app.get_webview(&format!("tab-{id}"))else{return};
+    let fixture=r#"(() => {
+      window.__minternetLoginJob?.stop?.();window.__minternetLoginAttempted=false;
+      sessionStorage.removeItem('minternet-login-attempt-v1');
+      window.__minternetInlineSmoke={clicks:0,matched:false};
+      const form=document.createElement('form');form.id='signinForm';form.method='POST';form.action=location.origin+'/sign-on';form.style.cssText='margin:40px 0 0 48px;width:280px';
+      const user=document.createElement('input');user.id='login-username';user.name='pf.username';user.type='text';user.required=true;
+      const pass=document.createElement('input');pass.id='login-password';pass.name='pf.pass';pass.type='password';pass.required=true;
+      for(const e of [user,pass])e.style.cssText='display:block;width:240px;height:34px;margin:4px 0 12px';
+      const button=document.createElement('button');button.textContent='Sign On';
+      button.addEventListener('click',e=>{e.preventDefault();window.__minternetInlineSmoke.clicks++;window.__minternetInlineSmoke.matched=user.value==='smoke-wgu-student'&&pass.value==='smoke-wgu-password';});
+      form.addEventListener('submit',e=>e.preventDefault());form.append(user,pass,button);document.body.replaceChildren(form);
+    })()"#;
+    if let Err(err)=site.eval(fixture){let _=std::fs::write(marker.with_extension("failed"),err.to_string());return;}
+    let _=std::fs::write(marker.with_extension("inline-stage"),"Automatic synthetic login passed; manual opt-out fixture is ready.");
+    let owner=app.clone();
+    std::thread::spawn(move||{
+        for _ in 0..70{
+            std::thread::sleep(Duration::from_millis(500));
+            if marker.with_extension("ok").exists()||marker.with_extension("failed").exists(){return;}
+            if !marker.with_extension("inline-ready").exists(){continue;}
+            let handle=owner.clone();let path=marker.clone();
+            let _=owner.run_on_main_thread(move||{
+                if !path.with_extension("inline-manual").exists(){
+                    if let Some(site)=handle.get_webview(&format!("tab-{id}")){
+                        let _=site.eval_with_callback("window.__minternetInlineSmoke?.clicks===1&&window.__minternetInlineSmoke?.matched===true",move|answer|{
+                            if answer.trim()=="true"{let _=std::fs::write(path.with_extension("inline-manual"),"Real Login control submitted selected disabled credential once.");}
+                        });
+                    }
+                }else if let Some(chrome)=handle.get_webview("chrome"){
+                    let state=handle.state::<Mutex<password_vault::Vault>>();
+                    let disabled=state.lock().ok().and_then(|v|v.matching("https://example.com",true,Some("smoke-wgu-student"))).is_some_and(|e|!e.autofill);
+                    if !disabled{return;}
+                    let _=chrome.eval_with_callback(r#"(() => !document.getElementById('passwordVaultScreen')?.hidden&&document.getElementById('vaultEntryTitle')?.textContent==='Edit Login'&&document.getElementById('vaultUsername')?.value==='smoke-wgu-student'&&document.getElementById('vaultOrigin')?.value==='https://example.com'&&document.getElementById('vaultAutofill')?.checked===false)()"#,move|answer|{
+                        if answer.trim()=="true"{let _=std::fs::write(path.with_extension("ok"),"PASS: real WebView2 discovered delayed SSO form, filled exact encrypted-vault login, auto-clicked once, blocked cross-origin and MFA, left Remember Me unchanged; Windows pointer clicked both compact controls, manual submit preserved opt-out and Edit selected exact entry with disabled auto-login.");}
+                    });
+                }
+            });
+        }
+        if !marker.with_extension("ok").exists(){let _=std::fs::write(marker.with_extension("failed"),format!("Inline login safety proof incomplete: geometry={}, manual={}",marker.with_extension("inline-ready").exists(),marker.with_extension("inline-manual").exists()));}
     });
 }
 
@@ -7245,11 +7313,23 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Ok(json!({"ok":true,"passwordRequired":policy}));
         }
     }
+    if name=="login-inline-controls" {
+        if webview.label()!="chrome"{return Err("Login controls belong to trusted browser chrome".into());}
+        let handle=app.clone();
+        app.run_on_main_thread(move||{
+            if value.is_null(){login_inline::hide(&handle);}else{login_inline::show(&handle,&value);}
+        }).map_err(|e|e.to_string())?;
+        return Ok(json!({"ok":true}));
+    }
     if name=="browser-form-context" {
         let handle=app.clone();
         return tauri::async_runtime::spawn_blocking(move || {
+            let before=handle.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?.active_id;
             let (origin,mut field)=browser_page_eval(&handle,FORM_FIELD_CONTEXT_JS)?;
+            let after=handle.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?.active_id;
+            if before!=after{return Ok(Value::Null);}
             if let Some(data)=field.as_object_mut(){
+                data.insert("tabId".into(),json!(after));
                 data.insert("origin".into(),Value::String(origin));
                 data.insert("top".into(),json!(chrome_top(&handle)));
                 return Ok(Value::Object(data.clone()));
@@ -7959,7 +8039,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     let required_section=if name.starts_with("vault-card-"){"payments"}
         else if name.starts_with("vault-identity-"){"identities"}
         else if matches!(name.as_str(),"vault-list"|"vault-put"|"vault-edit"|"vault-remove"|
-            "vault-fill"|"vault-fill-status"|"vault-wgu-default"|"vault-prefer-login"|"vault-associate-login"|"vault-enable-login"|"vault-capture-login"){"logins"}
+            "vault-fill"|"vault-fill-status"|"vault-wgu-default"|"vault-prefer-login"|"vault-associate-login"|"vault-enable-login"|"vault-set-autologin"|"vault-login-now"|"vault-capture-login"){"logins"}
         else{""};
     if !required_section.is_empty() && !vault_section_allowed(&app,required_section){
         return Err(format!("Unlock {} to use this section",required_section));
@@ -8364,7 +8444,8 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                     }
                     let key=format!("{origin}\u{0}{username}");
                     if !existing.insert(key){skipped+=1;continue;}
-                    if vault.put(origin,username.to_owned(),password.to_owned(),false).is_ok(){
+                    let autofill=record.get("autofill").and_then(Value::as_bool).unwrap_or(true);
+                    if vault.put(origin,username.to_owned(),password.to_owned(),autofill).is_ok(){
                         imported+=1;
                     }else{skipped+=1;}
                 }
@@ -8499,7 +8580,12 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 value=Value::Null;
                 let state=handle.state::<Mutex<password_vault::Vault>>();
                 let mut vault=state.lock().map_err(|e|e.to_string())?;
-                let result=vault.put(origin,username,password.clone(),true)
+                // Capturing a revised password must not silently undo an
+                // existing explicit opt-out for the same account.
+                let autofill=vault.matching(&origin,true,Some(&username))
+                    .map(|mut existing|{let enabled=existing.autofill;existing.password.zeroize();enabled})
+                    .unwrap_or(true);
+                let result=vault.put(origin,username,password.clone(),autofill)
                     .and_then(|_|vault.save(&password_vault::file(&handle)?));
                 password.zeroize();
                 result?;
@@ -8625,6 +8711,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return state.lock().map_err(|e|e.to_string())?.list();
         }
         "vault-put" => {
+            stop_all_login_jobs(&app);
             let url=value.get("origin").and_then(Value::as_str).ok_or("Missing site origin")?;
             let origin=password_vault::origin(url)?;
             let username=value.get("username").and_then(Value::as_str).ok_or("Missing username")?;
@@ -8643,6 +8730,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Ok(json!({"ok":true}));
         }
         "vault-edit" => {
+            stop_all_login_jobs(&app);
             let old_url=value.get("oldOrigin").and_then(Value::as_str).ok_or("Missing original website")?;
             let old_origin=password_vault::origin(old_url)?;
             let old_username=value.get("oldUsername").and_then(Value::as_str).ok_or("Missing original username")?;
@@ -8664,6 +8752,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Ok(json!({"ok":true}));
         }
         "vault-remove" => {
+            stop_all_login_jobs(&app);
             let url=value.get("origin").and_then(Value::as_str).ok_or("Missing origin")?;
             let origin=password_vault::origin(url)?;
             let username=value.get("username").and_then(Value::as_str).ok_or("Missing username")?;
@@ -8674,7 +8763,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             let _=app.emit_to("chrome","minternet:vault-changed",());
             return Ok(json!({"ok":true}));
         }
-        "vault-enable-login" => {
+        "vault-enable-login" | "vault-set-autologin" | "vault-login-now" => {
             let destination=password_vault::origin(value.get("origin").and_then(Value::as_str)
                 .ok_or("Exact website required")?)?;
             let username=value.get("username").and_then(Value::as_str).ok_or("Choose saved login")?;
@@ -8690,14 +8779,26 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 password_vault::origin(view.url().map_err(|e|e.to_string())?.as_str())?!=destination{
                 return Err("Website changed. Choose its saved login again.".into());
             }
+            if name=="vault-login-now"{
+                let filled=fill_saved_credential_with_options(&app,id,true,Some(username),
+                    Some(&destination),true,false)?;
+                return Ok(json!({"ok":filled,"filled":filled}));
+            }
+            let enabled=if name=="vault-enable-login"{true}else{
+                value.get("enabled").and_then(Value::as_bool).ok_or("Choose whether auto-login is enabled")?
+            };
+            // End any outstanding fill/submit lease before changing selection;
+            // an opted-out record may not submit using a stale page job.
+            stop_login_job(&app,id);
             {
                 let state=app.state::<Mutex<password_vault::Vault>>();
                 let mut vault=state.lock().map_err(|e|e.to_string())?;
-                if !vault.enable_site_login(&destination,username){return Err("Saved login not available".into());}
+                if !vault.set_site_autologin(&destination,username,enabled){return Err("Saved login not available".into());}
                 vault.save(&password_vault::file(&app)?)?;
             }
             let _=app.emit_to("chrome","minternet:vault-changed",());
-            return Ok(json!({"ok":true,"filled":fill_saved_credential(&app,id,false,None)?}));
+            let filled=if enabled{fill_saved_credential(&app,id,false,None)?}else{false};
+            return Ok(json!({"ok":true,"filled":filled,"enabled":enabled}));
         }
         "vault-associate-login" => {
             // One-time, user-selected association for WGU's known separate
@@ -8744,6 +8845,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Ok(json!({"ok":true,"filled":fill_saved_credential(&app,id,false,None)?}));
         }
         "vault-wgu-default" | "vault-prefer-login" => {
+            stop_all_login_jobs(&app);
             let address=value.get("origin").and_then(Value::as_str)
                 .ok_or("Select a saved HTTPS website")?;
             let origin=password_vault::origin(address)?;
@@ -9984,6 +10086,7 @@ fn main() {
         .manage(AuthorizedSecrets::default())
         .manage(Mutex::new(google_account::restore()))
         .manage(Mutex::new(LayoutCache::default()))
+        .manage(login_inline::State::default())
         .manage(SessionSaveQueued(AtomicBool::new(false)))
         .manage(SurfaceRestoreQueued(AtomicBool::new(false)))
         .manage(WindowGeometryQueue::default())

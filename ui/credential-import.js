@@ -83,7 +83,7 @@
     try{
       const url=new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(address)?address:'https://'+address);
       if(url.protocol!=='https:'||!url.hostname||url.username||url.password)return null;
-      return {origin:url.origin,username,password,autofill:false};
+      return {origin:url.origin,username,password,autofill:true};
     }catch{return null;}
   }
   function asCard(raw){
