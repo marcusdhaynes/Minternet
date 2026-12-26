@@ -680,3 +680,19 @@ test('enable auto-login requires unlocked vault, normal active tab, and exact cu
   assert.match(enable,/fill_saved_credential\(&app,id,false,None\)/);
   assert.match(vault,/entry\.autofill=true/);
 });
+
+test('status probes cannot replace an already unlocked vault',()=>{
+  const main=file('main.rs');
+  const create=main.slice(main.indexOf('fn create_passwordless_vault_if_missing'),main.indexOf('fn unlock_permitted_sections_from_device'));
+  assert.match(create,/if path\.exists\(\)\|\|vault\.unlocked\(\)\{return Ok\(\(\)\);\}/);
+  assert.ok(create.indexOf('vault.unlocked()')<create.indexOf('device_secrets::write'));
+});
+test('native smoke uses its own persisted encrypted vault and boolean safety checks',()=>{
+  const main=file('main.rs'),vault=file('password_vault.rs');
+  assert.match(vault,/if std::env::args\(\)\.any\(\|arg\|arg=="--minternet-autofill-smoke"\)\{\s*return Ok\(std::env::temp_dir\(\)\.join\(format!\(/);
+  assert.match(main,/let scratch=password_vault::file\(app.handle\(\)\)/);
+  assert.match(main,/temp\.save\(&scratch\)[^;]+;\s*temp\.lock\(\);\s*temp\.unlock\(&scratch,[^,]+,false\)/);
+  assert.match(main,/challengeFieldsFilled:state\.challengeFieldsFilled===true/);
+  assert.match(main,/clickedOnce:state\.submissions===1/);
+  assert.match(main,/ok:Object\.values\(checks\)\.every\(Boolean\)/);
+});

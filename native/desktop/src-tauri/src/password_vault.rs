@@ -536,6 +536,12 @@ impl Vault {
     }
 }
 pub fn file(app:&tauri::AppHandle)->Result<PathBuf,String>{
+    // The native CI fixture must use the same file for creation, unlock,
+    // status and writes. Never read or replace the normal profile vault.
+    if std::env::args().any(|arg|arg=="--minternet-autofill-smoke"){
+        return Ok(std::env::temp_dir().join(format!(
+            "minternet-autofill-vault-{}.enc",std::process::id())));
+    }
     Ok(app.path().app_data_dir().map_err(|e|e.to_string())?.join("password-vault.v1.enc"))
 }
 pub fn origin(address:&str)->Result<String,String>{

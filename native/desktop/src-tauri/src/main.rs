@@ -5139,7 +5139,13 @@ fn create_passwordless_vault_if_missing(app:&tauri::AppHandle)->Result<(),String
     let path=password_vault::file(app)?;
     let state=app.state::<Mutex<password_vault::Vault>>();
     let mut vault=state.lock().map_err(|e|e.to_string())?;
-    if path.exists(){return Ok(());}
+    // A status probe must never replace an already unlocked vault.
+    // If the backing file unexpectedly disappears, keep the current
+    // authenticated state rather than creating an empty replacement.
+    if path.exists()||vault.unlocked(){return Ok(());}
+    if std::env::args().any(|arg|arg=="--minternet-autofill-smoke"){
+        return Err("Autofill smoke fixture vault was not initialized".into());
+    }
     let master=zeroize::Zeroizing::new(fresh_device_password(false));
     device_secrets::write("vault",&master)?;
     vault.unlock(&path,&master,true)?;
@@ -5150,6 +5156,9 @@ fn create_passwordless_vault_if_missing(app:&tauri::AppHandle)->Result<(),String
     Ok(())
 }
 fn unlock_permitted_sections_from_device(app:&tauri::AppHandle){
+    // This fixture explicitly unlocks its own encrypted synthetic vault.
+    // It must not read the regular user's native device-held credential.
+    if std::env::args().any(|arg|arg=="--minternet-autofill-smoke"){return;}
     let policy=lock_preferences::load(app);
     if !policy.any_unlocked_vault(){return;}
     let Ok(Some(mut master))=device_secrets::read("vault")else{return};
@@ -5311,7 +5320,7 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
             let fixture=r#"(() => {
               if(location.origin!=='https://example.com')return false;
               const state=window.__minternetSyntheticLogin={submissions:0,challengeBlocked:false,
-                crossOriginBlocked:false,fieldsMatched:false,rememberUnchanged:false};
+                challengeFieldsFilled:false,crossOriginBlocked:false,fieldsMatched:false,rememberUnchanged:false};
               function form(action,challenge){
                 const form=document.createElement('form');form.id='signinForm';
                 form.action=action;form.method='POST';form.autocomplete='off';
@@ -5346,9 +5355,11 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
                 const bad=form('https://example.net/sign-on',false);
                 setTimeout(()=>{
                   state.crossOriginBlocked=!bad.username.value&&!bad.password.value&&state.submissions===0;
-                  form(location.origin+'/sign-on',true);
+                  const challenged=form(location.origin+'/sign-on',true);
                   setTimeout(()=>{
                     state.challengeBlocked=state.submissions===0;
+                    state.challengeFieldsFilled=challenged.username.value==='smoke-wgu-student'&&
+                      challenged.password.value==='smoke-wgu-password';
                     form(location.origin+'/sign-on',false);
                   },1700);
                 },1500);
@@ -5373,16 +5384,27 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
                         return;
                     };
                     let result=webview.eval_with_callback(r#"(() => {
-                      const state=window.__minternetSyntheticLogin;
-                      return !!state&&state.crossOriginBlocked&&state.challengeBlocked&&
-                        state.submissions===1&&state.fieldsMatched&&state.rememberUnchanged;
+                      const state=window.__minternetSyntheticLogin||{};
+                      const checks={
+                        fixturePresent:!!window.__minternetSyntheticLogin,
+                        crossOriginBlocked:state.crossOriginBlocked===true,
+                        challengeBlocked:state.challengeBlocked===true,
+                        challengeFieldsFilled:state.challengeFieldsFilled===true,
+                        clickedOnce:state.submissions===1,
+                        fieldsMatched:state.fieldsMatched===true,
+                        rememberUnchanged:state.rememberUnchanged===true,
+                        finalUserFilled:document.getElementById('login-username')?.value==='smoke-wgu-student',
+                        finalPasswordFilled:document.getElementById('login-password')?.value==='smoke-wgu-password'
+                      };
+                      return {...checks,ok:Object.values(checks).every(Boolean)};
                     })()"#,move|result|{
-                        if result.trim()=="true"{
+                        let report=serde_json::from_str::<Value>(result.trim()).unwrap_or(Value::Null);
+                        if report.get("ok").and_then(Value::as_bool)==Some(true){
                             let _=std::fs::write(marker.with_extension("ok"),
                                 "PASS: real WebView2 discovered delayed SSO form, filled exact encrypted-vault login, auto-clicked once, blocked cross-origin and MFA, left Remember Me unchanged");
                         }else{
                             let _=std::fs::write(marker.with_extension("failed"),
-                                format!("Native autofill/auto-submit safety check failed: {}",result.chars().take(120).collect::<String>()));
+                                format!("Native autofill/auto-submit safety check failed: {}",report));
                         }
                     });
                     if let Err(error)=result{
@@ -10080,8 +10102,8 @@ fn main() {
             if autofill_smoke {
                 // A throwaway encrypted vault with fictional credentials
                 // verifies the same native selection/injection path as Logins.
-                let scratch=std::env::temp_dir().join(format!(
-                    "minternet-autofill-vault-{}.enc",std::process::id()));
+                let scratch=password_vault::file(app.handle())
+                    .map_err(std::io::Error::other)?;
                 let mut temp=password_vault::Vault::default();
                 temp.unlock(&scratch,"Smoke-only Master Password 2026!",true)
                     .map_err(std::io::Error::other)?;
@@ -10090,6 +10112,10 @@ fn main() {
                     .map_err(std::io::Error::other)?;
                 temp.put("https://example.com".into(),
                          "disabled-smoke-account".into(),"disabled-smoke-password".into(),false)
+                    .map_err(std::io::Error::other)?;
+                temp.save(&scratch).map_err(std::io::Error::other)?;
+                temp.lock();
+                temp.unlock(&scratch,"Smoke-only Master Password 2026!",false)
                     .map_err(std::io::Error::other)?;
                 *app.state::<Mutex<password_vault::Vault>>().lock()
                     .map_err(|e|std::io::Error::other(e.to_string()))?=temp;
