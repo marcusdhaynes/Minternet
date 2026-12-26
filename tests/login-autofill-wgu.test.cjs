@@ -260,7 +260,7 @@ test('WGU family matching is limited to secure WGU DNS suffixes',()=>{
   assert.match(vault,/url.scheme\(\)!="https"/);
   assert.match(vault,/pub fn matching_site/);
   assert.match(vault,/source_origin\.is_some_and\(\|source\|source!=destination\)/);
-  assert.match(vault,/e\.origin==destination/);
+  assert.match(vault,/self\.matching\(destination,manual,username\)/);
 });
 test('login saving releases the vault lock before attempting autofill',()=>{
   const main=fs.readFileSync(path.join(__dirname,'../native/desktop/src-tauri/src/main.rs'),'utf8');
@@ -304,7 +304,8 @@ test('manual preference remains exact and desktop cannot send credentials to ano
   assert.match(ui,/source===destination/);
   assert.match(ui,/Use For This Site/);
   assert.match(vault,/self\.prefer\(origin,username\)/);
-  assert.match(vault,/e\.origin==destination&&!e\.autofill/);
+  assert.match(vault,/e\.origin==origin&&e\.autofill/);
+  assert.doesNotMatch(vault,/e\.origin==destination&&!e\.autofill/);
 });
 test('Windows release verifies actual WebView2 login autofill, not only eval submission',()=>{
   const native=fs.readFileSync(path.join(__dirname,'../native/desktop/src-tauri/src/main.rs'),'utf8');
@@ -651,4 +652,31 @@ test('a native submit method changed to GET before delayed click cannot leak pas
     change(page);page.runSubmitTimers();
     assert.equal(page.form.submissions,0);
   }
+});
+
+test('fresh unfocused WGU or exact generic login form exposes only safe login context',()=>{
+  for(const origin of ['https://access.wgu.edu','https://synthetic.example']){
+    const page=fakePage({origin,accountName:'pf.username'});
+    page.doc.hasFocus=()=>false;
+    const context=page.inspect({tagName:'BODY'});
+    assert.equal(context.kind,'login');
+    assert.equal(context.hasValue,false);
+    assert.equal(context.saveReady,false);
+    assert.ok(!JSON.stringify(context).includes('secret'));
+  }
+});
+test('unfocused non-login field never triggers identity or payment suggestions',()=>{
+  const page=fakePage({origin:'https://synthetic.example',passwordStep:false,route:'/profile'});
+  page.doc.hasFocus=()=>false;
+  assert.equal(page.inspect({tagName:'BODY'}),null);
+});
+test('enable auto-login requires unlocked vault, normal active tab, and exact current WebView origin',()=>{
+  const main=file('main.rs'),vault=file('password_vault.rs');
+  const enable=main.slice(main.indexOf('"vault-enable-login" => {'),main.indexOf('"vault-associate-login" => {'));
+  assert.match(main,/"vault-enable-login"\|"vault-capture-login"\)\{"logins"\}/);
+  assert.match(enable,/tab\.private\|\|tab\.tor\|\|tab\.secret_id\.is_some\(\)/);
+  assert.match(enable,/password_vault::origin\(view\.url\(\)/);
+  assert.match(enable,/vault\.enable_site_login\(&destination,username\)/);
+  assert.match(enable,/fill_saved_credential\(&app,id,false,None\)/);
+  assert.match(vault,/entry\.autofill=true/);
 });

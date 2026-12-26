@@ -163,10 +163,15 @@ impl Vault {
                          source_origin:Option<&str>)->Option<Entry>{
         if !self.unlocked(){return None;}
         if source_origin.is_some_and(|source|source!=destination){return None;}
-        if !manual && self.entries.iter().any(|e|e.origin==destination&&!e.autofill){
-            return None;
-        }
         self.matching(destination,manual,username)
+    }
+    /// Explicit trusted chrome action. Only the selected exact-origin
+    /// record changes; its other saved preferences remain untouched.
+    pub fn enable_site_login(&mut self,origin:&str,username:&str)->bool{
+        if !self.unlocked(){return false;}
+        let Some(entry)=self.entries.iter_mut().find(|e|e.origin==origin&&e.username==username)else{return false};
+        entry.autofill=true;
+        self.prefer(origin,username)
     }
     pub fn prefer_site(&mut self,origin:&str,username:&str)->bool{
         self.prefer(origin,username)
@@ -654,6 +659,25 @@ mod tests {
         vault.lock();
         assert!(vault.matching_site("https://access.wgu.edu",false,None,None).is_none());
         let _=fs::remove_file(path);
+    }
+    #[test]
+    fn disabled_login_does_not_veto_an_enabled_exact_origin_and_explicit_enable_persists(){
+        let path=std::env::temp_dir().join(format!("minternet-mixed-site-test-{}.enc",rand::random::<u64>()));
+        let mut vault=Vault::default();
+        vault.unlock(&path,"correct horse battery staple",true).unwrap();
+        vault.put("https://example.com".into(),"alice".into(),"alice-pass".into(),true).unwrap();
+        vault.put("https://example.com".into(),"bob".into(),"bob-pass".into(),false).unwrap();
+        vault.put("https://other.example".into(),"bob".into(),"other-pass".into(),false).unwrap();
+        assert_eq!(vault.matching_site("https://example.com",false,None,None).unwrap().username,"alice");
+        assert!(!vault.matching("https://example.com",true,Some("bob")).unwrap().autofill);
+        assert!(vault.enable_site_login("https://example.com","bob"));
+        assert_eq!(vault.matching_site("https://example.com",false,None,None).unwrap().username,"bob");
+        assert!(vault.matching_site("https://other.example",false,None,None).is_none());
+        vault.save(&path).unwrap();vault.lock();
+        vault.unlock(&path,"correct horse battery staple",false).unwrap();
+        assert_eq!(vault.matching_site("https://example.com",false,None,None).unwrap().username,"bob");
+        assert!(vault.matching_site("https://other.example",false,None,None).is_none());
+        vault.lock();let _=fs::remove_file(path);
     }
     #[test]
     fn editing_saved_login_retains_old_password_unless_replaced(){

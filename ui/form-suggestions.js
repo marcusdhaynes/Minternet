@@ -17,7 +17,7 @@
   panel.setAttribute('aria-label','Minternet Autofill');
   document.body.append(backdrop,panel);
   let active=null,ignored=null,busy=false;
-  const fingerprint=ctx=>ctx?.origin+'|'+ctx?.key+'|'+ctx?.x+'|'+ctx?.y;
+  const fingerprint=ctx=>ctx?.kind==='login'?ctx.origin+'|login':ctx?.origin+'|'+ctx?.key+'|'+ctx?.x+'|'+ctx?.y;
   const isOpen=()=>!panel.hidden;
   function otherDialogs(){
     const names=['passwordVaultScreen','secretScreen','bookmarkManager',
@@ -91,19 +91,20 @@
       if(!needsUnlock){
         const all=await cmd('vault-list');
         logins=(Array.isArray(all)?all:[]).filter(item=>
-          item.origin===ctx.origin&&item.autofill!==false);
+          item.origin===ctx.origin);
         // WGU's MyWGU portal and its SSO provider use different HTTPS
         // origins. Offer an explicit, one-time association only on the
         // verified WGU authentication origin. Never silently share the
         // password across subdomains or arbitrary redirects.
         if(!logins.length&&ctx.origin==='https://access.wgu.edu')
           portalLogins=(Array.isArray(all)?all:[]).filter(item=>
-            item.origin==='https://my.wgu.edu'&&item.autofill!==false);
+            item.origin==='https://my.wgu.edu');
         // A single eligible saved account (or an explicitly selected
         // default) is filled by native code without any popup or click.
         // Only ambiguous multi-account sites need an account-choice menu.
-        if(logins.length===1 || logins.filter(x=>x.preferred===true).length===1)return;
-        if(!logins.length&&!portalLogins.length&&!ctx.saveReady)return;
+        const enabled=logins.filter(item=>item.autofill!==false);
+        if(enabled.length===1 || enabled.filter(x=>x.preferred===true).length===1)return;
+        if(!logins.length&&!portalLogins.length&&!ctx.saveReady&&ctx.origin!=='https://access.wgu.edu')return;
       }
     }else if(ctx.kind==='payment'){
       const all=await cmd('vault-card-list');
@@ -129,15 +130,17 @@
           'Your saved logins are locked after restart. Unlock the vault to detect and fill them.'));
         panel.append(action('Unlock Saved Logins',()=>openManager('login'),'form-suggestion-option'));
       }else{
+        if(!logins.length&&!portalLogins.length&&ctx.origin==='https://access.wgu.edu')
+          panel.append(create('p','form-suggestion-note','No saved Minternet login for WGU. Add or import it in Logins.'));
         for(const item of logins.slice(0,7)){
-          panel.append(action('Fill · '+item.username,async()=>{
-            const answer=await cmd('vault-fill',item.username);
-            if(answer?.filled)hide();
-            else window.minternetToast?.('No matching login form found.');
+          panel.append(action((item.autofill===false?'Enable Auto-login · ':'Use for Auto-login · ')+item.username,async()=>{
+            const answer=await cmd('vault-enable-login',{origin:item.origin,username:item.username});
+            if(answer?.ok){hide(true);window.minternetToast?.('Auto-login enabled for this exact website.');}
+            else window.minternetToast?.(answer?.message||'Could not enable this saved login.');
           },'form-suggestion-option'));
         }
         for(const item of portalLogins.slice(0,7)){
-          panel.append(action('Use WGU portal login · '+item.username,async()=>{
+          panel.append(action((item.autofill===false?'Link & enable WGU portal login · ':'Use WGU portal login · ')+item.username,async()=>{
             const answer=await cmd('vault-associate-login',{
               origin:item.origin,username:item.username
             });

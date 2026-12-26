@@ -5314,15 +5314,15 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
                 crossOriginBlocked:false,fieldsMatched:false,rememberUnchanged:false};
               function form(action,challenge){
                 const form=document.createElement('form');form.id='signinForm';
-                form.action=action;
+                form.action=action;form.method='POST';form.autocomplete='off';
                 const username=document.createElement('input');
                 username.type='text';username.name='pf.username';
-                username.autocomplete='username';username.id='minternet-smoke-user';
+                username.id='login-username';username.required=true;
                 const password=document.createElement('input');
                 password.type='password';password.name='pf.pass';
-                password.autocomplete='current-password';password.id='minternet-smoke-password';
+                password.id='login-password';password.required=true;
                 const remember=document.createElement('input');remember.type='checkbox';remember.name='rememberMe';
-                const button=document.createElement('button');button.type='button';button.textContent='Sign On';
+                const button=document.createElement('button');button.id='signOnButton';button.textContent='Sign On';
                 button.addEventListener('click',event=>{
                   event.preventDefault();
                   state.submissions++;
@@ -5519,7 +5519,7 @@ fn browser_page_eval(app:&tauri::AppHandle,script:&str)->Result<(String,Value),S
         let browser=app.state::<Mutex<Browser>>();
         let b=browser.lock().map_err(|e|e.to_string())?;
         let tab=b.active().ok_or("No active tab")?;
-        (tab.view.clone().ok_or("No active webpage")?,tab.url.clone(),tab.private)
+        (tab.view.clone().ok_or("No active webpage")?,tab.url.clone(),tab.private||tab.tor||tab.secret_id.is_some())
     };
     if private{return Err("Form assistance is disabled in private and Secret Tabs".into());}
     let origin=password_vault::origin(&tab_url)?;
@@ -7937,7 +7937,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     let required_section=if name.starts_with("vault-card-"){"payments"}
         else if name.starts_with("vault-identity-"){"identities"}
         else if matches!(name.as_str(),"vault-list"|"vault-put"|"vault-edit"|"vault-remove"|
-            "vault-fill"|"vault-fill-status"|"vault-wgu-default"|"vault-prefer-login"|"vault-associate-login"|"vault-capture-login"){"logins"}
+            "vault-fill"|"vault-fill-status"|"vault-wgu-default"|"vault-prefer-login"|"vault-associate-login"|"vault-enable-login"|"vault-capture-login"){"logins"}
         else{""};
     if !required_section.is_empty() && !vault_section_allowed(&app,required_section){
         return Err(format!("Unlock {} to use this section",required_section));
@@ -8652,6 +8652,31 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             let _=app.emit_to("chrome","minternet:vault-changed",());
             return Ok(json!({"ok":true}));
         }
+        "vault-enable-login" => {
+            let destination=password_vault::origin(value.get("origin").and_then(Value::as_str)
+                .ok_or("Exact website required")?)?;
+            let username=value.get("username").and_then(Value::as_str).ok_or("Choose saved login")?;
+            let (id,label,address)={
+                let state=app.state::<Mutex<Browser>>();
+                let browser=state.lock().map_err(|e|e.to_string())?;
+                let tab=browser.active().ok_or("No active website")?;
+                if tab.private||tab.tor||tab.secret_id.is_some(){return Err("Autofill is unavailable in this tab".into());}
+                (tab.id,tab.view.clone().ok_or("No active website")?,tab.url.clone())
+            };
+            let view=app.get_webview(&label).ok_or("No active website")?;
+            if password_vault::origin(&address)?!=destination ||
+                password_vault::origin(view.url().map_err(|e|e.to_string())?.as_str())?!=destination{
+                return Err("Website changed. Choose its saved login again.".into());
+            }
+            {
+                let state=app.state::<Mutex<password_vault::Vault>>();
+                let mut vault=state.lock().map_err(|e|e.to_string())?;
+                if !vault.enable_site_login(&destination,username){return Err("Saved login not available".into());}
+                vault.save(&password_vault::file(&app)?)?;
+            }
+            let _=app.emit_to("chrome","minternet:vault-changed",());
+            return Ok(json!({"ok":true,"filled":fill_saved_credential(&app,id,false,None)?}));
+        }
         "vault-associate-login" => {
             // One-time, user-selected association for WGU's known separate
             // sign-on origin. The website can never call this chrome action.
@@ -8678,10 +8703,15 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             {
                 let state=app.state::<Mutex<password_vault::Vault>>();
                 let mut vault=state.lock().map_err(|e|e.to_string())?;
+                if vault.matching(&target,true,Some(username)).is_some(){
+                    return Err("A login is already saved for this exact site. Choose that login instead.".into());
+                }
                 let mut entry=vault.matching(source,true,Some(username))
                     .ok_or("Unlock the vault and select an existing WGU portal login")?;
-                if !entry.autofill{return Err("Autofill is disabled for that saved login".into());}
-                vault.put(target,entry.username.clone(),entry.password.clone(),true)?;
+                // Explicit linking enables only the destination. The source
+                // record's own disabled setting remains exactly as before.
+                vault.put(target.clone(),entry.username.clone(),entry.password.clone(),true)?;
+                vault.prefer_site(&target,&entry.username);
                 vault.save(&password_vault::file(&app)?)?;
                 entry.password.zeroize();
             }
@@ -8728,7 +8758,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                     "reason":"Logins is locked. Unlock it to allow autofill."}));
             }
             let origin=password_vault::origin(&url)?;
-            let (available,candidates)={
+            let (available,candidates,enabled)={
                 let store=app.state::<Mutex<password_vault::Vault>>();
                 let vault=store.lock().map_err(|e|e.to_string())?;
                 let matched=vault.matching_site(&origin,false,None,None).is_some();
@@ -8737,11 +8767,15 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                     let saved=entry.get("origin").and_then(Value::as_str).unwrap_or("");
                     saved==origin
                 }).count()).unwrap_or(0);
-                (matched,count)
+                let enabled=list.as_array().map(|entries|entries.iter().filter(|entry|
+                    entry.get("origin").and_then(Value::as_str)==Some(origin.as_str())&&
+                    entry.get("autofill").and_then(Value::as_bool)==Some(true)).count()).unwrap_or(0);
+                (matched,count,enabled)
             };
             let reason=if available{"Saved login available for this website."}
-                else if candidates==0{"No saved login matches this website."}
-                else{"Autofill selection is ambiguous or disabled for this website. Choose Use For This Site in Logins."};
+                else if candidates==0{"No saved login matches this exact website."}
+                else if enabled==0{"Auto-login is disabled for the saved login(s). Enable the desired login on this website."}
+                else{"Multiple saved logins require selecting a default for this exact website."};
             return Ok(json!({"ready":available,"reason":reason}));
         }
         "vault-fill-status" => {
@@ -10053,6 +10087,9 @@ fn main() {
                     .map_err(std::io::Error::other)?;
                 temp.put("https://example.com".into(),
                          "smoke-wgu-student".into(),"smoke-wgu-password".into(),true)
+                    .map_err(std::io::Error::other)?;
+                temp.put("https://example.com".into(),
+                         "disabled-smoke-account".into(),"disabled-smoke-password".into(),false)
                     .map_err(std::io::Error::other)?;
                 *app.state::<Mutex<password_vault::Vault>>().lock()
                     .map_err(|e|std::io::Error::other(e.to_string()))?=temp;

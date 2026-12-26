@@ -25,7 +25,7 @@ async function simulate({unlocked=true,logins=[{origin:'https://site.example',us
     };
     if(name==='vault-status')return {exists:true,unlocked};
     if(name==='vault-list')return logins;
-    if(name==='vault-associate-login')return {ok:true,filled:true};
+    if(name==='vault-associate-login'||name==='vault-enable-login')return {ok:true,filled:true};
     if(name==='chrome-overlay'){
       viewport.innerHeight=value?760:52;
       return {ok:true};
@@ -138,4 +138,36 @@ test('other origins never receive WGU portal credential suggestions',async()=>{
     logins:[{origin:'https://my.wgu.edu',username:'wgu-student',autofill:true}]
   });
   assert.equal(panel.hidden,true);
+});
+
+test('disabled exact login is visible and can be explicitly enabled from its real origin',async()=>{
+  const {panel,calls}=await simulate({logins:[{origin:'https://site.example',username:'alice',autofill:false}]});
+  assert.equal(panel.hidden,false);
+  assert.ok(!calls.some(c=>c.name==='vault-enable-login'));
+  const enable=panel.children.find(item=>item.textContent==='Enable Auto-login · alice');
+  assert.ok(enable);
+  await enable.listeners.click({preventDefault(){}});
+  assert.ok(calls.some(c=>c.name==='vault-enable-login'&&c.value.origin==='https://site.example'&&c.value.username==='alice'));
+  assert.equal(panel.hidden,true);
+});
+test('one eligible exact login remains automatic even with disabled same-origin account',async()=>{
+  const {panel,calls}=await simulate({logins:[
+    {origin:'https://site.example',username:'alice',autofill:true},
+    {origin:'https://site.example',username:'bob',autofill:false}]});
+  assert.equal(panel.hidden,true);
+  assert.ok(!calls.some(c=>c.name==='vault-enable-login'));
+});
+test('disabled portal-only entry offers explicit WGU association, not a silent enable',async()=>{
+  const {panel,calls}=await simulate({origin:'https://access.wgu.edu',logins:[
+    {origin:'https://my.wgu.edu',username:'student',autofill:false}]});
+  const link=panel.children.find(item=>item.textContent==='Link & enable WGU portal login · student');
+  assert.ok(link);
+  assert.ok(!calls.some(c=>c.name==='vault-associate-login'));
+  await link.listeners.click({preventDefault(){}});
+  assert.ok(calls.some(c=>c.name==='vault-associate-login'&&c.value.origin==='https://my.wgu.edu'));
+});
+test('WGU with no saved credential has a visible actionable diagnosis',async()=>{
+  const {panel}=await simulate({origin:'https://access.wgu.edu',logins:[]});
+  assert.equal(panel.hidden,false);
+  assert.ok(panel.children.some(item=>item.textContent?.startsWith('No saved Minternet login for WGU')));
 });

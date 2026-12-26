@@ -2,7 +2,8 @@
    payment values to browser chrome. All origin checks remain in Rust. */
 (function(){
   'use strict';
-  if(window!==window.top||!document.hasFocus())return null;
+  if(window!==window.top||document.visibilityState==='hidden')return null;
+  const hasFocus=document.hasFocus();
   // Site frameworks may put their focused input inside open shadow roots
   // or same-origin frames. Follow only the focused path (not the entire DOM).
   let field=document.activeElement;
@@ -18,21 +19,21 @@
     if(!child)break;
     field=child;
   }
-  // A freshly loaded WGU sign-on form often has no focused input.
-  // Offer the one-time explicit origin association before the user types.
-  // Never probe an unrelated page or infer identity/payment values here.
-  if(location.origin==='https://access.wgu.edu'&&
-      (!field||!['INPUT','TEXTAREA','SELECT'].includes(field.tagName))){
+  // Freshly loaded login pages often leave focus on the chrome or body.
+  // Discover only a single username/password pair without requiring click.
+  // Never infer identity/payment suggestions from unfocused controls.
+  if(!hasFocus||!field||!['INPUT','TEXTAREA','SELECT'].includes(field.tagName)){
     const visible=el=>!el.disabled&&!el.readOnly&&!el.hidden&&
-      el.getBoundingClientRect().width>=16&&el.getBoundingClientRect().height>=10;
+      el.getBoundingClientRect().width>=16&&el.getBoundingClientRect().height>=10&&
+      !(el.getAttribute('autocomplete')||'').includes('new-password');
     const list=[...document.querySelectorAll('input')].filter(visible);
     const passwords=list.filter(el=>el.type==='password');
     if(passwords.length===1){
       const pass=passwords[0];
       const users=list.filter(el=>['text','email'].includes(el.type)&&
         el.form===pass.form&&!/otp|verification|captcha|security.?code/i.test([el.name,el.id].join(' ')));
-      if(users.length===1)field=users[0];
-    }
+      if(users.length===1)field=users[0];else return null;
+    }else return null;
   }
   if(!field||!['INPUT','TEXTAREA','SELECT'].includes(field.tagName)||
       field.disabled||field.readOnly||['hidden','file'].includes(field.type))return null;
@@ -84,6 +85,7 @@
     (hasPassword.length===1&&(field.type==='password'||usernameField))||
     (hasPassword.length===0&&usernameField&&loginRoute)
   );
+  if(!hasFocus&&!login)return null;
   let kind='',key='';
   if(login){kind='login';key='login';}
   else if(auto.some(x=>x.startsWith('cc-'))||/credit.?card|card.?number|cc.?number|expir/i.test(desc)){
