@@ -450,7 +450,7 @@ test('native scheduler automatically fills a unique unlocked identity without a 
   assert.ok(start>0);
   assert.match(code,/vault_section_allowed\(app,"identities"\)/);
   assert.match(code,/items\.len\(\)!=1/);
-  assert.match(code,/fill_identity\(app,&id\)/);
+  assert.match(code,/fill_identity_with_mode\(app,&id,true\)/);
   assert.match(main,/fill_unique_identity_automatically\(&worker\)/);
 });
 
@@ -724,4 +724,48 @@ test('explicit toggle stops stale jobs before persisting disabled state',()=>{
   const toggle=main.slice(start,main.indexOf('"vault-associate-login" =>',start));
   assert.ok(toggle.indexOf('stop_login_job(&app,id)')<toggle.indexOf('vault.set_site_autologin'));
   assert.match(toggle,/let filled=if enabled\{fill_saved_credential\(&app,id,false,None\)\?\}else\{false\}/);
+});
+
+
+test('focused rich-text composer does not scan the document or trigger login autofill',()=>{
+  const page=fakePage({origin:'https://chatgpt.com',route:'/'});
+  const composer={tagName:'DIV',id:'prompt-textarea',isContentEditable:true};
+  page.doc.activeElement=composer;
+  const original=page.doc.querySelectorAll;
+  let scans=0;
+  page.doc.querySelectorAll=(...args)=>{scans++;return original(...args)};
+  assert.equal(page.inspect(composer),null);
+  assert.equal(scans,0);
+  page.fill('https://chatgpt.com',{backgroundRetry:true,autoSubmit:true});
+  assert.equal(scans,0);
+  assert.equal(page.user.value,'');
+  assert.equal(page.pw.value,'');
+  assert.equal(page.form.submissions,0);
+  // Once a real login field takes focus, normal login still works.
+  page.doc.activeElement=page.user;
+  page.fill('https://chatgpt.com',{backgroundRetry:true,autoSubmit:true});
+  assert.equal(page.user.value,'student-name');
+  assert.equal(page.pw.value,'secret-login');
+});
+
+
+test('ChatGPT textarea prompt is not an identity/login field and active rich editing suspends automatic identity scans',()=>{
+  const main=fs.readFileSync(path.join(__dirname,'../native/desktop/src-tauri/src/main.rs'),'utf8');
+  const identity=main.match(/const IDENTITY_FILL_JS:&str=r#"([\s\S]*?)"#;/)[1];
+  const page=fakePage({origin:'https://chatgpt.com',route:'/',passwordStep:false});
+  const textarea={tagName:'TEXTAREA',id:'prompt-textarea',placeholder:'Your name',value:'',closest:()=>null};
+  assert.equal(page.inspect(textarea),null);
+  const active={isContentEditable:true,tagName:'DIV'};
+  let scans=0;
+  const document={activeElement:active,querySelectorAll(){scans++;return [textarea]}};
+  const window={};window.top=window;
+  const location={origin:'https://chatgpt.com',hostname:'chatgpt.com'};
+  const run=automatic=>vm.runInNewContext(identity.replace('__MINTERNET_IDENTITY_PAYLOAD__',
+    JSON.stringify({origin:location.origin,fields:{'full-name':'Synthetic Name'},automatic})),{document,window,location});
+  run(true);
+  assert.equal(scans,0);
+  document.activeElement=null;
+  run(false);
+  assert.equal(scans,1);
+  assert.equal(textarea.value,'');
 });

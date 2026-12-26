@@ -5249,7 +5249,7 @@ fn fill_unique_identity_automatically(app:&tauri::AppHandle)->Result<bool,String
         items[0].get("id").and_then(Value::as_str).map(str::to_owned)
     };
     let Some(id)=selected else{return Ok(false)};
-    fill_identity(app,&id)
+    fill_identity_with_mode(app,&id,true)
 }
 
 fn fill_saved_credential(app:&tauri::AppHandle,id:u32,manual:bool,username:Option<&str>)->Result<bool,String>{
@@ -5412,7 +5412,7 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
                         if report.get("ok").and_then(Value::as_bool)==Some(true){
                             let next=smoke_app.clone();
                             let next_marker=marker.clone();
-                            let _=smoke_app.run_on_main_thread(move||start_inline_login_smoke(&next,id,next_marker));
+                            let _=smoke_app.run_on_main_thread(move||start_editor_caret_smoke(&next,id,next_marker));
                         }else{
                             let _=std::fs::write(marker.with_extension("failed"),
                                 format!("Native autofill/auto-submit safety check failed: {}",report));
@@ -5425,6 +5425,79 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
                 });
             });
         });
+    });
+}
+
+// Real WebView2 editor regression: actual Windows keyboard input must keep
+// the caret in the middle of a draft across multiple native retry cycles.
+// The isolated example.com fixture contains a competing sign-in form to
+// prove that background login discovery does not touch it while editing.
+#[cfg(windows)]
+fn start_editor_caret_smoke(app:&tauri::AppHandle,id:u32,marker:std::path::PathBuf){
+    stop_login_job(app,id);
+    login_inline::hide(app);
+    let Some(site)=app.get_webview(&format!("tab-{id}"))else{return};
+    let _=site.set_focus();
+    let fixture=r#"(() => {
+      window.__minternetLoginAttempted=false;
+      sessionStorage.removeItem('minternet-login-attempt-v1');
+      const editor=document.createElement('div');editor.id='prompt-textarea';
+      editor.contentEditable='true';editor.setAttribute('role','textbox');
+      editor.style.cssText='width:400px;min-height:60px;margin:30px;padding:12px;border:1px solid black';
+      editor.textContent='alpha omega';
+      const form=document.createElement('form');form.id='signinForm';form.method='POST';form.action=location.origin+'/sign-on';
+      const user=document.createElement('input');user.id='login-username';user.name='username';user.autocomplete='username';
+      const pass=document.createElement('input');pass.id='login-password';pass.type='password';
+      const submit=document.createElement('button');submit.textContent='Sign On';
+      form.addEventListener('submit',e=>e.preventDefault());submit.addEventListener('click',e=>e.preventDefault());
+      form.append(user,pass,submit);document.body.replaceChildren(editor,form);
+      editor.focus();const range=document.createRange();range.setStart(editor.firstChild,6);range.collapse(true);
+      getSelection().removeAllRanges();getSelection().addRange(range);
+      return document.activeElement===editor&&getSelection().anchorOffset===6;
+    })()"#;
+    let owner=app.clone();
+    let callback_marker=marker.clone();
+    if let Err(error)=site.eval_with_callback(fixture,move|answer|{
+        if answer.trim()!="true"{let _=std::fs::write(callback_marker.with_extension("failed"),"Could not initialize real rich-text caret fixture");return;}
+        let handle=owner.clone();let path=callback_marker.clone();
+        let _=owner.run_on_main_thread(move||{
+            let _=fill_saved_credential_with_options(&handle,id,false,None,None,false,true);
+            let _=std::fs::write(path.with_extension("caret-ready"),"Real rich-text caret placed after alpha.");
+        });
+    }){let _=std::fs::write(marker.with_extension("failed"),error.to_string());return;}
+    let owner=app.clone();
+    std::thread::spawn(move||{
+        for _ in 0..60{
+            std::thread::sleep(Duration::from_millis(500));
+            if marker.with_extension("failed").exists(){return;}
+            if !marker.with_extension("caret-typed").exists(){continue;}
+            let handle=owner.clone();let path=marker.clone();
+            let _=owner.run_on_main_thread(move||{
+                let Some(site)=handle.get_webview(&format!("tab-{id}"))else{return};
+                let callback=handle.clone();
+                let _=site.eval_with_callback(r#"(() => {
+                  const editor=document.getElementById('prompt-textarea'),selection=getSelection();
+                  let offset=-1;
+                  if(editor&&selection?.isCollapsed&&editor.contains(selection.anchorNode)){
+                    const prefix=document.createRange();prefix.selectNodeContents(editor);
+                    prefix.setEnd(selection.anchorNode,selection.anchorOffset);offset=prefix.toString().length;
+                  }
+                  return {text:editor?.textContent==='alpha XYZomega',
+                    caret:offset===9,
+                    focused:document.activeElement===editor,
+                    unfilled:!document.getElementById('login-username')?.value&&!document.getElementById('login-password')?.value};
+                })()"#,move|answer|{
+                    let proof=serde_json::from_str::<Value>(&answer).unwrap_or(Value::Null);
+                    if ["text","caret","focused","unfilled"].iter().all(|key|proof.get(*key).and_then(Value::as_bool)==Some(true)){
+                        let _=std::fs::write(path.with_extension("caret-proof"),"PASS: real middle-of-draft keyboard input and caret survived repeated autofill cycles.");
+                        let next=callback.clone();let next_marker=path.clone();
+                        let _=callback.run_on_main_thread(move||start_inline_login_smoke(&next,id,next_marker));
+                    }else{let _=std::fs::write(path.with_extension("failed"),format!("Native rich-text caret proof failed: {proof}"));}
+                });
+            });
+            return;
+        }
+        let _=std::fs::write(marker.with_extension("failed"),"Timed out waiting for actual Windows caret keystrokes");
     });
 }
 
@@ -5496,8 +5569,22 @@ const IDENTITY_FILL_JS:&str=r#"(function(){
   'use strict';
   const profile=__MINTERNET_IDENTITY_PAYLOAD__;
   if(window!==window.top || location.origin!==profile.origin)return;
+  // Background identity discovery must not disturb active prose editing.
+  // Explicit requests remain available, but the ChatGPT prompt itself is
+  // never a personal-information field, even if it is a textarea.
+  let active=document.activeElement;
+  for(let depth=0;active&&depth<8;depth++){
+    let child=active.shadowRoot?.activeElement;
+    if(!child&&active.tagName==='IFRAME'){
+      try{child=active.contentDocument?.activeElement;}catch{}
+    }
+    if(!child)break;active=child;
+  }
+  if(profile.automatic&&(active?.isContentEditable||active?.tagName==='TEXTAREA'))return;
+  const chatPrompt=el=>location.hostname==='chatgpt.com'&&
+    (el.id==='prompt-textarea'||!!el.closest?.('[data-testid="composer-input"],[data-testid="prompt-textarea"]'));
   const all=[...document.querySelectorAll('input,textarea,select')].filter(el=>{
-    if(el.disabled||el.readOnly||['hidden','password','file'].includes(el.type))return false;
+    if(el.disabled||el.readOnly||chatPrompt(el)||['hidden','password','file'].includes(el.type))return false;
     const r=el.getBoundingClientRect();
     return r.width>0&&r.height>0;
   });
@@ -5638,6 +5725,9 @@ fn browser_page_eval(app:&tauri::AppHandle,script:&str)->Result<(String,Value),S
 }
 
 fn fill_identity(app:&tauri::AppHandle,id:&str)->Result<bool,String>{
+    fill_identity_with_mode(app,id,false)
+}
+fn fill_identity_with_mode(app:&tauri::AppHandle,id:&str,automatic:bool)->Result<bool,String>{
     let (label,url,private)={
         let browser=app.state::<Mutex<Browser>>();
         let browser=browser.lock().map_err(|e|e.to_string())?;
@@ -5656,7 +5746,7 @@ fn fill_identity(app:&tauri::AppHandle,id:&str)->Result<bool,String>{
         let vault=state.lock().map_err(|e|e.to_string())?;
         vault.identity(id).ok_or("Unlock the vault and choose an identity")?
     };
-    let payload=json!({"origin":origin,"fields":identity.fields.clone()}).to_string();
+    let payload=json!({"origin":origin,"fields":identity.fields.clone(),"automatic":automatic}).to_string();
     // A script cannot be evaluated for a different origin, even if the page
     // navigates between the click and the browser's native evaluate call.
     view.eval(&IDENTITY_FILL_JS.replace("__MINTERNET_IDENTITY_PAYLOAD__",&payload))

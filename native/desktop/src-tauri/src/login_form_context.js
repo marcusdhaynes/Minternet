@@ -19,6 +19,11 @@
     if(!child)break;
     field=child;
   }
+  // A focused rich-text editor cannot be a login, identity or payment box.
+  // Avoid the expensive background fallback scan while the user is typing.
+  if(hasFocus&&(field?.isContentEditable||
+      (location.hostname==='chatgpt.com'&&field?.tagName==='TEXTAREA'&&
+       (field.id==='prompt-textarea'||field.closest?.('[data-testid="composer-input"],[data-testid="prompt-textarea"]')))))return null;
   // Freshly loaded login pages often leave focus on the chrome or body.
   // Discover only a single username/password pair without requiring click.
   // Never infer identity/payment suggestions from unfocused controls.

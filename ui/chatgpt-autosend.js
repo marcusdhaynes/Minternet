@@ -112,16 +112,30 @@
     // Exactly one deliberate send action; not a Search hint or search tool.
     submitted=true;
     window.__minternetChatSent='submitted';
+    stop();
     sendButton.click();
     return true;
   }
   let observer;
   let interval;
+  let stopped=false;
+  const editEvents=['keydown','beforeinput','input','compositionstart','paste','cut','pointerdown'];
+  function userTakesOver(event){
+    if(!event.isTrusted)return;
+    const editor=composer();
+    if(!editor||!(editor===event.target||editor.contains?.(event.target)))return;
+    window.__minternetChatSent='user-editing';
+    stop();
+  }
   const stop=()=>{
+    stopped=true;
     observer?.disconnect();
     if(interval)clearInterval(interval);
+    for(const name of editEvents)document.removeEventListener(name,userTakesOver,true);
+    window.removeEventListener('pagehide',stop);
   };
   function check(){
+    if(stopped)return;
     if(submitted||userMessageExists()){
       window.__minternetChatSent='submitted';
       stop();return;
@@ -141,11 +155,18 @@
       fill(editor);
       text=textOf(editor);
     }
-    if(text!==expected)return; // Never overwrite a different user draft.
+    // A nonempty different draft is a permanent handoff, not a reason to
+    // keep polling until the user deletes it and accidentally refill it.
+    if(text&&text!==expected){
+      window.__minternetChatSent='user-editing';stop();return;
+    }
+    if(text!==expected)return;
     if(disableSearchMode(editor))return;
     send(editor);
   }
   // React can mount the composer well after WebView's PageLoad::Finished.
+  for(const name of editEvents)document.addEventListener(name,userTakesOver,true);
+  window.addEventListener('pagehide',stop,{once:true});
   interval=setInterval(check,250);
   observer=new MutationObserver(check);
   observer.observe(document.documentElement,{childList:true,subtree:true,attributes:false});

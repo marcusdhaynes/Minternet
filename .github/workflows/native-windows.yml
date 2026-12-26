@@ -358,6 +358,9 @@ jobs:
           $stage = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-stage"
           $ready = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-ready"
           $manual = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-manual"
+          $caretReady = Join-Path $env:TEMP "minternet-autofill-$($p.Id).caret-ready"
+          $caretTyped = Join-Path $env:TEMP "minternet-autofill-$($p.Id).caret-typed"
+          $caretProof = Join-Path $env:TEMP "minternet-autofill-$($p.Id).caret-proof"
           $trace = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-trace"
           $state = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-state"
           Add-Type @'
@@ -386,12 +389,23 @@ jobs:
             $found = $false
             $loginClicked = $false
             $editClicked = $false
+            $caretSent = $false
+            Add-Type -AssemblyName System.Windows.Forms
             for ($i = 0; $i -lt 45; $i++) {
               Start-Sleep -Seconds 2
               $p.Refresh()
               if ($p.HasExited) { throw "Minternet exited during real WebView2 login autofill smoke" }
               if (Test-Path $failed) { throw "Native autofill failed: $(Get-Content $failed -Raw)" }
-              if ((Test-Path $ready) -and !$loginClicked) {
+              if ((Test-Path $caretReady) -and !$caretSent) {
+                # Actual OS keystrokes, paced across native 700/900ms timers.
+                [void][MinternetInlinePointer]::SetForegroundWindow($p.MainWindowHandle)
+                foreach($letter in @('X','Y','Z')){
+                  [System.Windows.Forms.SendKeys]::SendWait($letter)
+                  Start-Sleep -Milliseconds 1150
+                }
+                Set-Content -Path $caretTyped -Value 'Real keyboard inputs delivered'
+                $caretSent = $true
+              } elseif ((Test-Path $ready) -and !$loginClicked) {
                 # The opted-out record must not have submitted even after a
                 # complete native retry interval. Then click the real icon.
                 Start-Sleep -Seconds 2
@@ -408,17 +422,18 @@ jobs:
               }
               if (Test-Path $ok) { $found = $true; break }
             }
-            if (!$found -or !$loginClicked -or !$editClicked) { throw "WebView2 did not confirm automatic sign-in and both real inline controls" }
+            if (!$found -or !$loginClicked -or !$editClicked -or !$caretSent -or !(Test-Path $caretProof)) { throw "WebView2 did not confirm automatic sign-in and both real inline controls" }
             $proof = Get-Content $ok -Raw
             if ($proof -notmatch 'real WebView2 discovered delayed SSO form, filled exact encrypted-vault login, auto-clicked once, blocked cross-origin and MFA, left Remember Me unchanged' -or $proof -notmatch 'Windows pointer clicked both compact controls, manual submit preserved opt-out and Edit selected exact entry with disabled auto-login') {
               throw "Autofill proof was invalid: $proof"
             }
+            Get-Content $caretProof -Raw >> $env:GITHUB_STEP_SUMMARY
             "PASS: Native WebView2 auto-submitted a delayed synthetic sign-on form once; actual Windows pointer clicked both compact buttons; manual submit preserved opt-out and Edit opened exact account (no real accounts)." >> $env:GITHUB_STEP_SUMMARY
           } finally {
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
             if (Test-Path $trace) { Write-Host "Inline path: $(Get-Content $trace -Raw)" }
             if (Test-Path $state) { Write-Host "Inline state: $(Get-Content $state -Raw)" }
-            Remove-Item $ok,$failed,$scratch,$stage,$ready,$manual,$trace,$state -Force -ErrorAction SilentlyContinue
+            Remove-Item $ok,$failed,$scratch,$stage,$ready,$manual,$trace,$state,$caretReady,$caretTyped,$caretProof -Force -ErrorAction SilentlyContinue
           }
       - name: Reopen actual last selected website from saved session after fresh launch
         shell: pwsh

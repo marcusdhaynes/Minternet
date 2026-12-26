@@ -225,6 +225,13 @@
   function tryFill(){
     if(done)return;
     if(location.origin!==credential.origin||document.visibilityState==='hidden'||!safeRoute(document)){stop();return;}
+    // Rich-text editors (including the ChatGPT composer) are never login
+    // fields. A watch running during typing would otherwise scan the whole
+    // document, including every changed editor node, and force layout reads.
+    // End the lease, not the editor interaction; the native retry can
+    // rediscover an actual login once the user leaves the editor.
+    const active=focused();
+    if(active?.isContentEditable||active?.tagName==='TEXTAREA'){stop();return;}
     const inputs=fields();for(const el of inputs)track(el);
     const passwords=inputs.filter(el=>el.type==='password');
     const candidates=passwords.filter(el=>
