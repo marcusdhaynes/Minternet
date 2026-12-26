@@ -5272,11 +5272,12 @@ fn fill_saved_credential_from(app:&tauri::AppHandle,id:u32,manual:bool,
     let data=serde_json::json!({
         "origin":actual_origin,
         "username":entry.username,
-        "password":entry.password
+        "password":entry.password,
+        "autoSubmit":!manual && entry.autofill
     });
     // Exact-origin login forms only. A short, bounded observer accommodates
-    // React/SPA forms added after the load event; never submit automatically,
-    // change existing input, or select an arbitrary login on multi-account sites.
+    // React/SPA forms added after the load event. Automatic submissions require an
+    // enabled exact-origin login, complete unchanged fields and no challenge.
     const LOGIN_FILL_JS:&str=include_str!("login_autofill.js");
     let mut payload=data.to_string();
     let mut script=LOGIN_FILL_JS.replace("__MINTERNET_LOGIN_PAYLOAD__",&payload);
@@ -5309,16 +5310,49 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
             };
             let fixture=r#"(() => {
               if(location.origin!=='https://example.com')return false;
-              const form=document.createElement('form');
-              form.id='signinForm';
-              const username=document.createElement('input');
-              username.type='text';username.name='student-username';
-              username.autocomplete='username';username.id='minternet-smoke-user';
-              const password=document.createElement('input');
-              password.type='password';password.name='student-password';
-              password.autocomplete='current-password';password.id='minternet-smoke-password';
-              form.append(username,password);
-              document.body.replaceChildren(form);
+              const state=window.__minternetSyntheticLogin={submissions:0,challengeBlocked:false,
+                crossOriginBlocked:false,fieldsMatched:false,rememberUnchanged:false};
+              function form(action,challenge){
+                const form=document.createElement('form');form.id='signinForm';
+                form.action=action;
+                const username=document.createElement('input');
+                username.type='text';username.name='pf.username';
+                username.autocomplete='username';username.id='minternet-smoke-user';
+                const password=document.createElement('input');
+                password.type='password';password.name='pf.pass';
+                password.autocomplete='current-password';password.id='minternet-smoke-password';
+                const remember=document.createElement('input');remember.type='checkbox';remember.name='rememberMe';
+                const button=document.createElement('button');button.type='button';button.textContent='Sign On';
+                button.addEventListener('click',event=>{
+                  event.preventDefault();
+                  state.submissions++;
+                  state.fieldsMatched=username.value==='smoke-wgu-student' &&
+                    password.value==='smoke-wgu-password';
+                  state.rememberUnchanged=!remember.checked;
+                });
+                // Never send any dummy credentials to a network endpoint.
+                form.addEventListener('submit',e=>e.preventDefault());
+                form.append(username,password,remember,button);
+                if(challenge){
+                  const otp=document.createElement('input');otp.name='verification_code';
+                  otp.autocomplete='one-time-code';form.append(otp);
+                }
+                document.body.replaceChildren(form);
+                return {username,password};
+              }
+              document.body.replaceChildren();
+              // Install asynchronously so a native retry must discover the form.
+              setTimeout(()=>{
+                const bad=form('https://example.net/sign-on',false);
+                setTimeout(()=>{
+                  state.crossOriginBlocked=!bad.username.value&&!bad.password.value&&state.submissions===0;
+                  form(location.origin+'/sign-on',true);
+                  setTimeout(()=>{
+                    state.challengeBlocked=state.submissions===0;
+                    form(location.origin+'/sign-on',false);
+                  },1700);
+                },1500);
+              },300);
               return true;
             })()"#;
             if let Err(error)=view.eval(fixture){
@@ -5331,7 +5365,7 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
             }
             let follow=task.clone();
             std::thread::spawn(move||{
-                std::thread::sleep(Duration::from_millis(750));
+                std::thread::sleep(Duration::from_millis(6900));
                 let app=follow.clone();
                 let _=follow.run_on_main_thread(move||{
                     let Some(webview)=app.get_webview(&label)else{
@@ -5339,17 +5373,16 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
                         return;
                     };
                     let result=webview.eval_with_callback(r#"(() => {
-                      const user=document.getElementById('minternet-smoke-user');
-                      const pass=document.getElementById('minternet-smoke-password');
-                      return user?.value==='smoke-wgu-student' &&
-                             pass?.value==='smoke-wgu-password';
+                      const state=window.__minternetSyntheticLogin;
+                      return !!state&&state.crossOriginBlocked&&state.challengeBlocked&&
+                        state.submissions===1&&state.fieldsMatched&&state.rememberUnchanged;
                     })()"#,move|result|{
                         if result.trim()=="true"{
                             let _=std::fs::write(marker.with_extension("ok"),
-                                "PASS: real WebView2 filled both encrypted-vault dummy login fields");
+                                "PASS: real WebView2 discovered delayed SSO form, filled exact encrypted-vault login, auto-clicked once, blocked cross-origin and MFA, left Remember Me unchanged");
                         }else{
                             let _=std::fs::write(marker.with_extension("failed"),
-                                format!("Autofill did not populate both fields: {}",result.chars().take(120).collect::<String>()));
+                                format!("Native autofill/auto-submit safety check failed: {}",result.chars().take(120).collect::<String>()));
                         }
                     });
                     if let Err(error)=result{
@@ -8633,7 +8666,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 let browser=state.lock().map_err(|e|e.to_string())?;
                 let tab=browser.active().ok_or("No active tab")?;
                 (tab.view.clone().ok_or("No active website")?,tab.url.clone(),
-                  tab.private||tab.secret_id.is_some())
+                  tab.private||tab.tor||tab.secret_id.is_some())
             };
             if private{return Err("Cannot associate credentials in private or Secret Tabs".into());}
             let webview=app.get_webview(&view_label).ok_or("Website no longer open")?;

@@ -102,8 +102,7 @@
         // A single eligible saved account (or an explicitly selected
         // default) is filled by native code without any popup or click.
         // Only ambiguous multi-account sites need an account-choice menu.
-        const candidates=logins.length?logins:portalLogins;
-        if(candidates.length===1 || candidates.filter(x=>x.preferred===true).length===1)return;
+        if(logins.length===1 || logins.filter(x=>x.preferred===true).length===1)return;
         if(!logins.length&&!portalLogins.length&&!ctx.saveReady)return;
       }
     }else if(ctx.kind==='payment'){

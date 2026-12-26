@@ -15,17 +15,21 @@ function fakePage({origin='https://access.wgu.edu',route='/pingfed/idp/SSO.saml2
   navType='navigate',sessionStore=null,formAction=null}={}){
   class Form {
     constructor(){this.id='signinForm';this.className='';this.submissions=0;this.isConnected=true;}
-    getAttribute(name){return name==='action'?(formAction??route):null;}
+    getAttribute(name){return name==='action'?(formAction??route):name==='method'?(this.methodAttr??null):null;}
     querySelectorAll(sel){
       if(sel==='button,input[type="submit"],input[type="button"]')return [signOnButton];
+      if(sel==='[formaction]'&&signOnButton.formAction)return [signOnButton];
       return [];
     }
     querySelector(){return null;}
     requestSubmit(){this.submissions++;}
+    checkValidity(){return true;}
   }
   const form=new Form(),events=[],frames=[];
   const signOnButton={tagName:'BUTTON',textContent:passwordStep?'Sign On':usernameStepButton,
-    disabled:false,click(){form.submissions++;}};
+    disabled:false,form,type:'button',formAction:null,formMethod:null,
+    getAttribute(key){return key==='formaction'?this.formAction:key==='formmethod'?this.formMethod:null;},
+    getClientRects(){return [{}];},click(){form.submissions++;}};
   class Input {
     constructor(type,name,value=''){
       this.tagName='INPUT';this.type=type;this.name=name;this.id='';
@@ -68,7 +72,7 @@ function fakePage({origin='https://access.wgu.edu',route='/pingfed/idp/SSO.saml2
     },
     querySelectorAll(sel){
       if(sel==='*')return [...inputs,...frames];
-      if(sel==='input'||sel==='input,textarea,select')return inputs;
+      if(sel==='input'||sel==='input,textarea,select'||sel.startsWith('input,iframe,'))return inputs;
       if(sel==='input[type="checkbox"]')return inputs.filter(input=>input.type==='checkbox');
       if(sel==='button,input[type="submit"],input[type="button"]')return [signOnButton];
       return [];
@@ -134,7 +138,7 @@ function fakePage({origin='https://access.wgu.edu',route='/pingfed/idp/SSO.saml2
       timers.delete(id);entry.fn();
     }
   }
-  return {user,pw,remember,inputs,events,fill,inspect,doc,form,replaceLoginFields,
+  return {user,pw,remember,inputs,events,fill,inspect,doc,form,signOnButton,replaceLoginFields,
     runSubmitTimers,attachFrame,getStatus:()=>view.__minternetLoginStatus};
 }
 
@@ -199,7 +203,7 @@ test('WGU association in native Rust requires exact origins and private-tab excl
   const main=fs.readFileSync(path.join(__dirname,'../native/desktop/src-tauri/src/main.rs'),'utf8');
   assert.match(main,/source=="https:\/\/my\.wgu\.edu" && target=="https:\/\/access\.wgu\.edu"/);
   assert.match(main,/vault-associate-login/);
-  assert.match(main,/tab\.private\|\|tab\.secret_id\.is_some\(\)/);
+  assert.match(main,/tab\.private\|\|tab\.tor\|\|tab\.secret_id\.is_some\(\)/);
   assert.match(main,/permitted_wgu_login_association\(source,&target\)/);
   assert.match(main,/entry\.password\.zeroize\(\)/);
 });
@@ -313,7 +317,7 @@ test('Windows release verifies actual WebView2 login autofill, not only eval sub
   assert.match(workflow,/minternet-autofill-\$\(\$p.Id\)\.ok/);
 });
 
-test('WGU PingFederate sign-on fills both fields without submitting',()=>{
+test('WGU PingFederate sign-on fills both fields and submits once',()=>{
   const page=fakePage({route:'/pingfed/as/authorization.oauth2'});
   page.fill('https://access.wgu.edu',{autoSubmit:true});
   assert.equal(page.user.value,'student-name');
@@ -322,17 +326,17 @@ test('WGU PingFederate sign-on fills both fields without submitting',()=>{
   assert.equal(page.getStatus().usernameFilled,true);
   assert.equal(page.getStatus().passwordFilled,true);
   page.runSubmitTimers();
-  assert.equal(page.form.submissions,0);
+  assert.equal(page.form.submissions,1);
   page.fill('https://access.wgu.edu',{autoSubmit:true});
   page.runSubmitTimers();
-  assert.equal(page.form.submissions,0,'native retry must not resubmit');
+  assert.equal(page.form.submissions,1,'native retry must not resubmit');
 });
-test('no automatic submission on non-WGU origins, non-login WGU routes, or without explicit flag',()=>{
+test('automatic submission on an exact saved origin honors the explicit flag',()=>{
   for(const [origin,route,enabled] of [
-    ['https://example.com','/pingfed/as/authorization.oauth2',true],
-    ['https://access.wgu.edu','/student/profile',true],
+    ['https://example.com','/pingfed/as/authorization.oauth2',false],
+    ['https://access.wgu.edu','/student/profile',false],
     ['https://access.wgu.edu','/pingfed/as/authorization.oauth2',false],
-    ['https://access.wgu.edu.evil.example','/pingfed/as/authorization.oauth2',true]
+    ['https://access.wgu.edu.evil.example','/pingfed/as/authorization.oauth2',false]
   ]){
     const page=fakePage({origin,route});
     page.fill(origin,{autoSubmit:enabled});page.runSubmitTimers();
@@ -364,7 +368,7 @@ test('explicit WGU refresh refills without submitting, but immediate automatic r
   const store=new Map();
   const first=fakePage({route:'/pingfed/as/authorization.oauth2',sessionStore:store});
   first.fill('https://access.wgu.edu',{autoSubmit:true});first.runSubmitTimers();
-  assert.equal(first.form.submissions,0);
+  assert.equal(first.form.submissions,1);
   const redirect=fakePage({route:'/pingfed/as/authorization.oauth2',sessionStore:store});
   redirect.fill('https://access.wgu.edu',{autoSubmit:true});redirect.runSubmitTimers();
   assert.equal(redirect.form.submissions,0,'unprompted bounce must not loop');
@@ -390,7 +394,7 @@ test('non-WGU or password reset pages never use the Sign On click fallback',()=>
   assert.equal(page.form.submissions,0);
 });
 
-test('10-cycle WGU PingFederate regression: load, refresh, remount and no automatic sign-on',()=>{
+test('10-cycle WGU PingFederate regression: load, refresh, remount and one automatic sign-on',()=>{
   for(let pass=0;pass<10;pass++){
     const route=pass%2===0
       ?'/pingfed/as/authorization.oauth2'
@@ -406,12 +410,12 @@ test('10-cycle WGU PingFederate regression: load, refresh, remount and no automa
     assert.equal(page.getStatus().usernameFilled,true,'username status cycle '+pass);
     assert.equal(page.getStatus().passwordFilled,true,'password status cycle '+pass);
     page.runSubmitTimers();
-    assert.equal(page.form.submissions,0,'no sign-on cycle '+pass);
+    assert.equal(page.form.submissions,1,'one sign-on cycle '+pass);
     for(let retry=0;retry<10;retry++){
       page.fill('https://access.wgu.edu',{autoSubmit:true});
       page.runSubmitTimers();
     }
-    assert.equal(page.form.submissions,0,'no duplicate sign-on cycle '+pass);
+    assert.equal(page.form.submissions,1,'no duplicate sign-on cycle '+pass);
   }
 });
 test('10-cycle WGU security regression: lookalikes and unrelated pages never receive credentials',()=>{
@@ -449,7 +453,7 @@ test('native scheduler automatically fills a unique unlocked identity without a 
   assert.match(main,/fill_unique_identity_automatically\(&worker\)/);
 });
 
-test('WGU PingFederate does not change Remember Me or submit',()=>{
+test('WGU PingFederate does not change Remember Me and submits only once',()=>{
   const page=fakePage({route:'/pingfed/as/authorization.oauth2',
     rememberLabel:'Remember me'});
   page.fill('https://access.wgu.edu',{autoSubmit:true});
@@ -457,10 +461,10 @@ test('WGU PingFederate does not change Remember Me or submit',()=>{
   page.runSubmitTimers();
   assert.equal(page.remember.checked,false);
   assert.deepEqual(page.remember.events,[]);
-  assert.equal(page.form.submissions,0);
+  assert.equal(page.form.submissions,1);
   assert.equal(page.getStatus().rememberChecked,undefined);
   for(let n=0;n<10;n++){page.fill('https://access.wgu.edu',{autoSubmit:true});page.runSubmitTimers();}
-  assert.equal(page.form.submissions,0);
+  assert.equal(page.form.submissions,1);
 });
 
 test('WGU unmarked checkbox and login autofill without submission are untouched',()=>{
@@ -497,7 +501,7 @@ test('WGU full-portal 10x check: remember untouched, origin, fields and no submi
     assert.equal(page.pw.value,'secret-login',`password ${cycle}`);
     page.runSubmitTimers();
     assert.equal(page.remember.checked,false,`remember ${cycle}`);
-    assert.equal(page.form.submissions,0,`submit ${cycle}`);
+    assert.equal(page.form.submissions,cycle%3===0?0:1,`submit ${cycle}`);
   }
 });
 
@@ -528,13 +532,13 @@ test('username-first login never bypasses MFA, reset, another site or user input
   }
 });
 
-test('generic exact HTTPS form fills dynamically and never submits',()=>{
+test('generic exact HTTPS form fills dynamically and submits only once',()=>{
   const page=fakePage({origin:'https://synthetic.example',route:'/login',accountName:'email'});
   page.fill('https://synthetic.example',{autoSubmit:true});
   assert.equal(page.user.value,'student-name');assert.equal(page.pw.value,'secret-login');
   const next=page.replaceLoginFields();
   assert.equal(next.pw.value,'secret-login');
-  page.runSubmitTimers();assert.equal(page.form.submissions,0);
+  page.runSubmitTimers();page.fill('https://synthetic.example',{autoSubmit:true});page.runSubmitTimers();assert.equal(page.form.submissions,1);
 });
 test('hidden incidental password fields do not suppress a genuine login',()=>{
   const page=fakePage({origin:'https://synthetic.example',route:'/login',accountName:'email',extra:[['password','decoy']]});
@@ -578,4 +582,73 @@ test('native login lock cancels live page jobs',()=>{
   const main=file('main.rs');
   assert.match(main,/if matches!\(section,"all"\|"logins"\)\{stop_all_login_jobs\(&app\);\}/);
   assert.match(main,/stop_login_job\(&worker,old\)/);
+});
+
+test('MFA, OTP, CAPTCHA and other challenge forms NEVER auto-submit',()=>{
+  for(const name of ['verification_code','captcha','otp','mfa','security_code']){
+    const page=fakePage({extra:[['text',name]]});
+    page.fill('https://access.wgu.edu',{autoSubmit:true});page.runSubmitTimers();
+    assert.equal(page.form.submissions,0,name);
+  }
+});
+
+test('auto-submit never uses a descendant button associated with an unrelated form',()=>{
+  const page=fakePage();
+  page.signOnButton.form={id:'unrelated'};
+  page.fill('https://access.wgu.edu',{autoSubmit:true});page.runSubmitTimers();
+  assert.equal(page.form.submissions,0);
+});
+test('pending auto-submit stops if the active page becomes hidden',()=>{
+  const page=fakePage();
+  page.fill('https://access.wgu.edu',{autoSubmit:true});
+  page.doc.visibilityState='hidden';
+  page.runSubmitTimers();
+  assert.equal(page.form.submissions,0);
+});
+test('formaction override to a different origin or a registration route blocks autofill and auto-submit',()=>{
+  for(const dest of ['https://unrelated.example/sign-on','https://access.wgu.edu/change-password']){
+    const page=fakePage();
+    page.signOnButton.formAction=dest;
+    page.fill('https://access.wgu.edu',{autoSubmit:true});page.runSubmitTimers();
+    assert.equal(page.user.value,'');assert.equal(page.pw.value,'');
+    assert.equal(page.form.submissions,0);
+  }
+});
+test('a form override changed after scheduling the click blocks pending submit',()=>{
+  const page=fakePage();
+  page.fill('https://access.wgu.edu',{autoSubmit:true});
+  page.signOnButton.formAction='https://unrelated.example/sign-on';
+  page.runSubmitTimers();
+  assert.equal(page.form.submissions,0);
+});
+
+test('native submit controls auto-submit only when their effective HTTP method is POST',()=>{
+  const samples=[
+    {method:'POST',expect:1},
+    {method:'post',expect:1},
+    {method:null,expect:0},
+    {method:'GET',expect:0},
+    {method:'dialog',expect:0},
+    {method:' POST ',expect:0},
+    {method:'post',override:'GET',expect:0},
+    {method:'post',override:'',expect:0},
+    {method:'get',override:'POST',expect:1},
+    {method:null,override:'post',expect:1}
+  ];
+  for(const {method,override,expect} of samples){
+    const page=fakePage();
+    page.signOnButton.type='submit';
+    page.form.methodAttr=method;page.signOnButton.formMethod=override??null;
+    page.fill('https://access.wgu.edu',{autoSubmit:true});page.runSubmitTimers();
+    assert.equal(page.form.submissions,expect,JSON.stringify({method,override}));
+  }
+});
+test('a native submit method changed to GET before delayed click cannot leak passwords into URL',()=>{
+  for(const change of [page=>{page.form.methodAttr='GET';},page=>{page.signOnButton.formMethod='GET';}]){
+    const page=fakePage();
+    page.signOnButton.type='submit';page.form.methodAttr='post';
+    page.fill('https://access.wgu.edu',{autoSubmit:true});
+    change(page);page.runSubmitTimers();
+    assert.equal(page.form.submissions,0);
+  }
 });

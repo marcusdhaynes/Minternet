@@ -92,14 +92,17 @@ test('CSS supplies a safe initial top even before Javascript positions the popup
   assert.match(styles,/\.form-suggestion-popup\{[^}]*max-width:calc\(100vw - 16px\)/);
 });
 
-test('WGU unique saved login fills without a pop-up or pairing request',async()=>{
+test('WGU unique portal-only login offers explicit exact-origin association',async()=>{
   const {panel,calls}=await simulate({
     origin:'https://access.wgu.edu',
     logins:[{origin:'https://my.wgu.edu',username:'wgu-student',autofill:true}]
   });
-  assert.equal(panel.hidden,true);
+  assert.equal(panel.hidden,false);
   assert.ok(!calls.some(c=>c.name==='vault-associate-login'));
-  assert.ok(!calls.some(c=>c.name==='chrome-overlay'));
+  const button=panel.children.find(item=>item.textContent==='Use WGU portal login · wgu-student');
+  assert.ok(button);
+  await button.listeners.click({preventDefault(){}});
+  assert.ok(calls.some(c=>c.name==='vault-associate-login'&&c.value.username==='wgu-student'));
 });
 
 test('multi-account WGU allows explicit one-time account selection if ambiguous',async()=>{

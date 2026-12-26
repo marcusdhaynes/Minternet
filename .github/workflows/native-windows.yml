@@ -364,12 +364,12 @@ jobs:
               if (Test-Path $failed) { throw "Native autofill failed: $(Get-Content $failed -Raw)" }
               if (Test-Path $ok) { $found = $true; break }
             }
-            if (!$found) { throw "WebView2 did not confirm filling both dummy login fields" }
+            if (!$found) { throw "WebView2 did not confirm delayed autofill and safe one-time submission" }
             $proof = Get-Content $ok -Raw
-            if ($proof -notmatch 'real WebView2 filled both encrypted-vault dummy login fields') {
+            if ($proof -notmatch 'real WebView2 discovered delayed SSO form, filled exact encrypted-vault login, auto-clicked once, blocked cross-origin and MFA, left Remember Me unchanged') {
               throw "Autofill proof was invalid: $proof"
             }
-            "PASS: Native WebView2 decrypted and populated synthetic login form (no real accounts)." >> $env:GITHUB_STEP_SUMMARY
+            "PASS: Native WebView2 filled a delayed synthetic sign-on form, auto-clicked once, blocked cross-origin and MFA, and left Remember Me unchanged (no real accounts)." >> $env:GITHUB_STEP_SUMMARY
           } finally {
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
             Remove-Item $ok,$failed,$scratch -Force -ErrorAction SilentlyContinue

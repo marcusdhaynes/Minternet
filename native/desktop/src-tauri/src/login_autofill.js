@@ -4,7 +4,8 @@
   'use strict';
   const credential=__MINTERNET_LOGIN_PAYLOAD__;
   if(location.protocol!=='https:'||location.origin!==credential.origin||window!==window.top)return;
-  const status={usernameFilled:false,passwordFilled:false,submitted:false,waiting:true};
+  const status={usernameFilled:false,passwordFilled:false,
+    submitted:window.__minternetLoginAttempted===true,waiting:true};
   window.__minternetLoginStatus=status;
   const marked=window.__minternetFilledLoginInputs||new WeakSet();
   const touched=window.__minternetUserChangedLoginInputs||new WeakSet();
@@ -58,7 +59,7 @@
       // even though autofill itself never clicks or submits anything.
       for(const button of form.querySelectorAll?.('[formaction]')||[]){
         const dest=new URL(button.getAttribute('formaction')||ownerUrl(doc),doc.baseURI||ownerUrl(doc));
-        if(dest.protocol!=='https:'||dest.origin!==credential.origin)return false;
+        if(dest.protocol!=='https:'||dest.origin!==credential.origin||register.test(dest.pathname+' '+dest.hash))return false;
       }
       return true;
     }catch{return false;}
@@ -69,7 +70,7 @@
   const userCandidate=el=>token(el).includes('username')||token(el).includes('email')||
     el.type==='email'||(el.type==='text'&&/user|email|e.?mail|login|account|identifier|net.?id|student.?id|sign.?on/i.test(hint(el)));
   const accountInput=el=>['text','email','tel'].includes(el.type)&&!invalidAccount(el);
-  let done=false,observer=null,delayed=0,expiry=0,last=0;
+  let done=false,observer=null,delayed=0,expiry=0,last=0,submitTimer=0;
   const frameNodes=new Set(),watchedRoots=new Set();
   const watchOptions={childList:true,subtree:true,attributes:true,
     attributeFilter:['type','autocomplete','style','class','disabled','readonly','name','placeholder','aria-label','hidden','action','formaction']};
@@ -154,6 +155,68 @@
     const scope=candidates.filter(el=>sameScope(el,f));
     return scope.length===1?scope[0]:null;
   }
+  const challengePattern=/(?:captcha|recaptcha|hcaptcha|turnstile|one.?time|verification.?code|security.?code|authenticator|two.?factor|multi.?factor|\bmfa\b|\botp\b)/i;
+  function challengePresent(doc){
+    if(challengePattern.test(routeText(doc)))return true;
+    for(const root of roots()){
+      for(const node of root.querySelectorAll('input,iframe,[data-sitekey],[id*="captcha" i],[class*="captcha" i]')){
+        if(!visibleNode(node))continue;
+        if(node.tagName==='INPUT'&&(token(node).includes('one-time-code')||challengePattern.test(hint(node))))return true;
+        if(node.hasAttribute?.('data-sitekey')||challengePattern.test([
+          node.id,node.className,node.getAttribute?.('src'),node.getAttribute?.('title')].join(' ')))return true;
+      }
+    }
+    return false;
+  }
+  const signOnLabel=button=>[button.textContent,button.value,button.getAttribute?.('aria-label'),button.id,button.name].join(' ');
+  function safeSubmitMethod(form,button){
+    // A native submit control can disclose credentials in the URL if the
+    // HTML form's effective method defaults to GET or is overridden to GET.
+    // A true type=button has no native form submission behavior; its own
+    // vetted exact-origin sign-in handler is the intended entry point.
+    if(button.type==='button')return true;
+    if(button.type!=='submit')return false;
+    const override=button.getAttribute?.('formmethod');
+    const method=override===null||override===undefined?form.getAttribute('method'):override;
+    return typeof method==='string'&&method.toLowerCase()==='post';
+  }
+  function submitButton(form){
+    const controls=[...form.querySelectorAll('button,input[type="submit"],input[type="button"]')]
+      .filter(b=>b.form===form&&!b.disabled&&visibleNode(b)&&!['reset','checkbox'].includes(b.type));
+    // Only an unambiguous, explicit sign-in control. This includes SSO
+    // JavaScript buttons; invoking their click preserves site's own handlers.
+    const positive=controls.filter(b=>/log.?in|sign.?in|sign.?on/i.test(signOnLabel(b))&&
+      !/sign.?up|register|forgot|reset|cancel|other.?account/i.test(signOnLabel(b)));
+    return positive.length===1&&safeSubmitMethod(form,positive[0])?positive[0]:null;
+  }
+  function attemptSubmit(account,password,form){
+    if(!credential.autoSubmit||status.submitted||submitTimer||
+       !form||!account||account.form!==form||password.form!==form||
+       !validAction(form,password.ownerDocument)||!submitButton(form))return;
+    // Native retries can run on every navigation and when an SPA remounts.
+    // A short origin-scoped cooldown avoids repeated authentication attempts.
+    let store;
+    try{store=password.ownerDocument.defaultView?.sessionStorage||window.sessionStorage;
+      if(!store||Date.now()-Number(store.getItem('minternet-login-attempt-v1')||0)<60000&&
+          store.getItem('minternet-login-attempt-v1'))return;
+    }catch{return;} // Fail closed if we cannot keep the redirect guard.
+    submitTimer=setTimeout(()=>{
+      submitTimer=0;
+      if(done||status.submitted||window.__minternetLoginAttempted===true||
+        document.visibilityState==='hidden'||!safeRoute(document)||!safeRoute(password.ownerDocument)||
+        !safeInput(account)||!safeInput(password)||!marked.has(password)||
+        account.form!==form||password.form!==form||touched.has(account)||touched.has(password)||
+        account.value!==credential.username||password.value!==credential.password||
+        !validAction(form,password.ownerDocument)||challengePresent(password.ownerDocument)||
+        typeof form.checkValidity!=='function'||!form.checkValidity())return;
+      const button=submitButton(form);
+      if(!button||typeof button.click!=='function')return;
+      try{store.setItem('minternet-login-attempt-v1',String(Date.now()));}catch{return;}
+      window.__minternetLoginAttempted=true;status.submitted=true;
+      stop();
+      button.click();
+    },180);
+  }
   function tryFill(){
     if(done)return;
     if(location.origin!==credential.origin||document.visibilityState==='hidden'||!safeRoute(document)){stop();return;}
@@ -179,18 +242,7 @@
       status.usernameFilled=Boolean(account&&account.value===credential.username);
       status.passwordFilled=password.value===credential.password;
       status.waiting=!(status.usernameFilled&&status.passwordFilled);
-      const form=password.form;
-      if(status.usernameFilled&&status.passwordFilled&&form&&validAction(form,password.ownerDocument)&&!status.submitted){
-        for(const box of form.querySelectorAll('input[type=checkbox]')){
-          if(!box.checked&&safeInput(box)&&/remember me|stay signed in|keep me signed in|keep me logged in|rememberme/i.test(hint(box)))box.click();
-        }
-        if(!safeInput(password)||!validAction(form,password.ownerDocument)||password.value!==credential.password||account.value!==credential.username)return;
-        const buttons=[...form.querySelectorAll('button[type=submit],input[type=submit],button:not([type])')].filter(b=>!b.disabled&&visibleNode(b));
-        const button=buttons.find(b=>/log.?in|sign.?in|sign.?on/i.test([b.textContent,b.value,b.getAttribute('aria-label')].join(' ')))||(buttons.length===1?buttons[0]:null);
-        if(button&&form.checkValidity()){
-          status.submitted=true;stop();form.requestSubmit(button);
-        }
-      }
+      if(status.usernameFilled&&status.passwordFilled)attemptSubmit(account,password,password.form);
       return;
     }
     // A username-first sign-in step may arrive later; never fill a neutral
@@ -218,7 +270,7 @@
     document.removeEventListener('focusin',attempt,true);
     window.removeEventListener('pageshow',attempt);window.removeEventListener('popstate',attempt);
     window.removeEventListener('hashchange',attempt);window.removeEventListener('pagehide',stop);
-    if(delayed)clearTimeout(delayed);if(expiry)clearTimeout(expiry);
+    if(delayed)clearTimeout(delayed);if(expiry)clearTimeout(expiry);if(submitTimer)clearTimeout(submitTimer);
     credential.password='';credential.username='';
     if(window.__minternetLoginJob?.stop===stop)window.__minternetLoginJob=null;
   }

@@ -18,6 +18,22 @@
     if(!child)break;
     field=child;
   }
+  // A freshly loaded WGU sign-on form often has no focused input.
+  // Offer the one-time explicit origin association before the user types.
+  // Never probe an unrelated page or infer identity/payment values here.
+  if(location.origin==='https://access.wgu.edu'&&
+      (!field||!['INPUT','TEXTAREA','SELECT'].includes(field.tagName))){
+    const visible=el=>!el.disabled&&!el.readOnly&&!el.hidden&&
+      el.getBoundingClientRect().width>=16&&el.getBoundingClientRect().height>=10;
+    const list=[...document.querySelectorAll('input')].filter(visible);
+    const passwords=list.filter(el=>el.type==='password');
+    if(passwords.length===1){
+      const pass=passwords[0];
+      const users=list.filter(el=>['text','email'].includes(el.type)&&
+        el.form===pass.form&&!/otp|verification|captcha|security.?code/i.test([el.name,el.id].join(' ')));
+      if(users.length===1)field=users[0];
+    }
+  }
   if(!field||!['INPUT','TEXTAREA','SELECT'].includes(field.tagName)||
       field.disabled||field.readOnly||['hidden','file'].includes(field.type))return null;
   let r=field.getBoundingClientRect();
