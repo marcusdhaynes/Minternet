@@ -138,3 +138,17 @@ test('real OLE receiver uses direct validated stream hash and length; fast prefl
  assert.match(verify,/assert.equal\(proof\.sha256,hash\)/);
  assert.match(verify,/assert.equal\(proof\.bytes,bytes\.length\)/);
 });
+
+test('exact built native executable must survive real pointer border drags while site and overlay remain intact',()=>{
+ const resize=fs.readFileSync(path.join(__dirname,'resize.ps1'),'utf8');
+ const verify=fs.readFileSync(path.join(__dirname,'verify.mjs'),'utf8');
+ assert.match(resize,/SendMessageTimeout\(\$hwnd,0x0084/);
+ assert.match(resize,/mouse_event\(0x0002/);
+ assert.match(resize,/mouse_event\(0x0004/);
+ assert.match(resize,/after\.Right-\$after\.Left/);
+ assert.match(resize,/proc\.HasExited/);
+ assert.match(verify,/resize\(true\)/);
+ assert.match(verify,/resize\(false\)/);
+ assert.match(verify,/Background tab was lost during native resize/);
+ assert.match(verify,/Restored browser viewport did not settle/);
+});

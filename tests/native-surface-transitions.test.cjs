@@ -30,7 +30,11 @@ test('a failed show cannot replace the working frame or poison the visibility ca
 test('real resize invalidates bounds cache and repaints through the compositor', () => {
   const handler = body('window.on_window_event(move |event|', '.run(tauri::generate_context!())');
   assert.match(handler, /WindowEvent::Resized/);
-  assert.match(handler, /invalidate_layout\(&callback_app\);\s*refresh_layout\(&callback_app\)/);
+  assert.match(handler, /schedule_window_geometry\(&handle\)/);
+  const queue = body('fn schedule_window_geometry(', 'struct SurfaceRestoreQueued');
+  assert.match(queue, /invalidate_layout\(&task\);\s*refresh_layout\(&task\)/);
+  assert.match(queue, /wait\.recv\(\)/);
+  assert.match(queue, /v\.finish\(current\)/);
   assert.match(handler, /WindowEvent::Moved/);
   assert.match(source, /NotifyParentWindowPositionChanged\(\)/);
 });

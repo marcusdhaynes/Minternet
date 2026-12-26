@@ -26,6 +26,21 @@ pub fn parent_client_size(parent:isize)->Option<(u32,u32)>{
     Some((width as u32,height as u32))
 }
 
+// During the Windows pointer-driven modal move/size loop, avoid native
+// HWND and COM recovery nudges; Tauri's normal live bounds updates continue.
+pub fn in_move_size(parent:isize)->bool{
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo,GetWindowThreadProcessId,GUITHREADINFO,GUI_INMOVESIZE,
+    };
+    let hwnd=HWND(parent as _);
+    let thread=unsafe{GetWindowThreadProcessId(hwnd,None)};
+    if thread==0{return false;}
+    let mut info=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()};
+    unsafe{GetGUIThreadInfo(thread,&mut info)}.is_ok()
+        && info.flags.contains(GUI_INMOVESIZE) && info.hwndMoveSize==hwnd
+}
+
 fn actual(hwnd:HWND,parent:HWND)->Option<Bounds>{
     let mut rect=RECT::default();
     if unsafe{GetWindowRect(hwnd,&mut rect)}.is_err(){return None;}

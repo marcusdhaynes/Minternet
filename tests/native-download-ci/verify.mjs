@@ -91,7 +91,7 @@ try{
     res.on('finish',()=>{hits.fileFinished++;console.log('Synthetic attachment response finished '+hits.fileFinished);});
     res.end(bytes);return;
   }
-  if(req.url==='/'&&req.method==='GET'){
+  if((req.url==='/'||req.url==='/?second=1')&&req.method==='GET'){
     hits.page++;console.log('Synthetic GET / visible fixture hit '+hits.page);
     res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
     res.end('<!doctype html><title>Local synthetic download</title><a id="get" href="/file">Download harmless CI fixture</a><script>window.fixtureTrustedClicks=[];document.getElementById("get").addEventListener("click",event=>window.fixtureTrustedClicks.push(event.isTrusted));</script>');return;
@@ -243,6 +243,28 @@ try{
  assert.equal(opened().length,1,'drag triggered unintended open');
  assert.equal((await evaluate(chrome,'window.__nativeDownloadProofCommands||[]')).length,1,'Drag triggered second native open command');
  console.log('PASS external Windows CF_HDROP/FileDrop: exact path and SHA256, copy retained original, no second open',proof.sha256);
+ // The fixture remains served and the exact normal-launch browser stays
+ // open. Exercise actual non-client border drags with a site, a second tab,
+ // and a native toolbar overlay. Neither the source renderer nor navigation
+ // is replaced by a test-only mock.
+ const resize=position=>execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-STA','-ExecutionPolicy','Bypass','-File',join(process.cwd(),'tests','native-download-ci','resize.ps1'),...(position?['-PositionFirst']:[])],{timeout:30000,stdio:'inherit'});
+ if(await box(chrome,row))osClick('button');
+ const sourceMarker=await evaluate(source,'window.__resizeProof=crypto.randomUUID()');
+ resize(true);
+ assert.equal(await evaluate(source,'window.__resizeProof'),sourceMarker,'First site reloaded during actual border drag');
+ await cmd('new-url',fixture+'?second=1');
+ const second=await wait(async()=>(await targets()).find(t=>t.url===fixture+'?second=1'),'Second native tab did not load');
+ const secondMarker=await evaluate(second,'window.__resizeProof=crypto.randomUUID()');
+ const beforeViewport=await evaluate(second,'[innerWidth,innerHeight]');
+ osClick('button');await readyPopup();
+ resize(false);
+ assert.equal(await evaluate(second,'window.__resizeProof'),secondMarker,'Second site reloaded during native border resize');
+ await readyPopup();
+ const afterViewport=await evaluate(second,'[innerWidth,innerHeight]');
+ assert(Math.abs(afterViewport[0]-beforeViewport[0])<20&&Math.abs(afterViewport[1]-beforeViewport[1])<20,'Restored browser viewport did not settle');
+ assert.equal(await evaluate(source,'window.__resizeProof'),sourceMarker,'Background tab was lost during native resize');
+ console.log('PASS eight actual OS pointer border resizes, two retained real site renderers, correct settled viewport and live native download overlay');
+
 }finally{
  if(server)await new Promise(r=>{server.close(r);server.closeAllConnections();});
 }

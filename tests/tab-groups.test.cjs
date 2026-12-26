@@ -96,12 +96,12 @@ test('native resize keeps existing pages alive and coalesces redundant WebView u
  assert.match(native,/if physical\.width < 64 \|\| physical\.height < 64/);
  assert.match(native,/invalidate_layout\(app\);\s*return;/);
  // Rapid resize events are coalesced, not one synchronous WebView2 resize per event.
- assert.match(native,/resize_pending\.swap\(true, Ordering::AcqRel\)/);
+ assert.match(native,/if self\.pending\{return false;\}/);
  assert.match(native,/Duration::from_millis\(16\)/);
- assert.match(native,/run_on_main_thread\(move \|\|/);
+ assert.match(native,/run_on_main_thread\(move\s*\|\|/);
  // Returning to the app forces repaint even if the window size is unchanged.
  assert.match(native,/tauri::WindowEvent::Focused\(true\)/);
- assert.match(native,/invalidate_layout\(&handle\);\s*refresh_layout\(&handle\);/);
+ assert.match(native,/invalidate_layout\(&task\);\s*refresh_layout\(&task\);/);
 });
 
 test('dropping a tab into a collapsed group preserves the user-selected collapse state',()=>{

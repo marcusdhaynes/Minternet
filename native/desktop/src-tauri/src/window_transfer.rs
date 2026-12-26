@@ -51,6 +51,10 @@ fn endpoints(app:&tauri::AppHandle)->Vec<Endpoint>{
 }
 pub(super) fn geometry(app:&tauri::AppHandle,strip:Option<&Value>){
     let Some(window)=app.get_window("main") else{return};
+    // These native APIs may pump window messages. Never hold the endpoint
+    // mutex across them, especially while a real HWND is being resized.
+    let (Ok(pos),Ok(scale))=(window.inner_position(),window.scale_factor()) else{return};
+    let minimized=window.is_minimized().unwrap_or(false);
     let state=app.state::<TransferState>();
     let Ok(mut slot)=state.endpoint.lock() else{return};
     let Some(endpoint)=slot.as_mut() else{return};
@@ -62,9 +66,8 @@ pub(super) fn geometry(app:&tauri::AppHandle,strip:Option<&Value>){
             }
         }
     }
-    let (Ok(pos),Ok(scale))=(window.inner_position(),window.scale_factor()) else{return};
     endpoint.x=pos.x as f64;endpoint.y=pos.y as f64;endpoint.scale=scale;
-    if window.is_minimized().unwrap_or(false){endpoint.bottom=-1.0;}else if endpoint.bottom<0.0{endpoint.bottom=22.0;}
+    if minimized{endpoint.bottom=-1.0;}else if endpoint.bottom<0.0{endpoint.bottom=22.0;}
     let Ok(path)=registry_path(app) else{return};
     if let Ok(bytes)=serde_json::to_vec(endpoint){
         let _=std::fs::write(path,bytes);

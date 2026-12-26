@@ -3015,15 +3015,113 @@ fn schedule_startup_tab_recovery(app:&tauri::AppHandle){
     });
 }
 
+// One outstanding UI callback at a time, including while native WebView2
+// calls dispatch nested Windows messages. The final geometry is never lost.
+#[derive(Default)]
+struct WindowGeometryBatch {
+    generation: u64,
+    pending: bool,
+}
+impl WindowGeometryBatch {
+    fn request(&mut self)->bool {
+        self.generation=self.generation.wrapping_add(1);
+        if self.pending{return false;}
+        self.pending=true;
+        true
+    }
+    fn finish(&mut self, observed:u64)->bool {
+        if self.generation!=observed{return false;}
+        self.pending=false;
+        true
+    }
+}
+#[derive(Default)]
+struct WindowGeometryQueue(Mutex<WindowGeometryBatch>);
+fn geometry_pending(app:&tauri::AppHandle)->bool {
+    app.state::<WindowGeometryQueue>().0.lock().map(|v|v.pending).unwrap_or(false)
+}
+fn schedule_window_geometry(app:&tauri::AppHandle){
+    let start=app.state::<WindowGeometryQueue>().0.lock()
+        .map(|mut v|v.request()).unwrap_or(false);
+    if !start{return;}
+    let handle=app.clone();
+    std::thread::spawn(move||{
+        let mut last=0;
+        let mut stable_since=Instant::now();
+        loop{
+            std::thread::sleep(Duration::from_millis(16));
+            let state=handle.state::<WindowGeometryQueue>();
+            let Ok(current)=state.0.lock().map(|v|v.generation) else{break};
+            if current!=last{stable_since=Instant::now();}
+            let changed=current!=last;
+            let settled=!changed&&stable_since.elapsed()>=Duration::from_millis(120);
+            if !changed&&!settled{continue;}
+            let task=handle.clone();
+            let (done,wait)=std::sync::mpsc::sync_channel(1);
+            if handle.run_on_main_thread(move||{
+                // The native layout can dispatch WM_SIZE again. Keep the
+                // queue pending until ALL native work has returned, then
+                // compare the generation, on the same UI thread.
+                if task.get_window("main").is_none(){let _=done.send(true);return;}
+                if changed{
+                    window_transfer::geometry(&task,None);
+                    refresh_layout(&task);
+                }
+                let mut finished=false;
+                #[cfg(windows)]
+                let dragging=task.get_window("main").and_then(|window|window.hwnd().ok())
+                    .is_some_and(|hwnd|native_surface::in_move_size(hwnd.0 as isize));
+                #[cfg(not(windows))]
+                let dragging=false;
+                if settled && !dragging {
+                    let still_current=task.state::<WindowGeometryQueue>().0.lock()
+                        .map(|v|v.generation==current).unwrap_or(false);
+                    if still_current{
+                        // Only one native HWND/controller reconciliation at the
+                        // end of a resize burst; never during each mouse move.
+                        invalidate_layout(&task);
+                        refresh_layout(&task);
+                        reconcile_visible_child_bounds(&task);
+                        restore_visible_surfaces(&task);
+                        finished=task.state::<WindowGeometryQueue>().0.lock()
+                            .map(|mut v|v.finish(current)).unwrap_or(false);
+                    }
+                }
+                let _=done.send(finished);
+            }).is_err(){
+                if let Ok(mut v)=handle.state::<WindowGeometryQueue>().0.lock(){v.pending=false;}
+                break;
+            }
+            // No second UI callback can be queued while COM pumps events.
+            match wait.recv(){Ok(true)|Err(_)=>break,Ok(false)=>{last=current;}}
+        }
+    });
+}
+#[cfg(test)]
+mod window_geometry_queue_tests {
+    use super::WindowGeometryBatch;
+    #[test]
+    fn nested_events_do_not_start_parallel_pass_and_final_size_is_retained(){
+        let mut b=WindowGeometryBatch::default();
+        assert!(b.request());let first=b.generation;
+        for _ in 0..1000{assert!(!b.request());}
+        assert!(!b.finish(first));assert!(b.pending);
+        assert!(b.finish(b.generation));assert!(!b.pending);
+        assert!(b.request());assert!(!b.finish(first));
+    }
+}
+
 struct SurfaceRestoreQueued(AtomicBool);
 fn schedule_surface_restore(app:&tauri::AppHandle){
+    // The geometry batch performs this exact recovery at settle.
+    if geometry_pending(app){return;}
     if app.state::<SurfaceRestoreQueued>().0.swap(true,Ordering::AcqRel){return;}
     let handle=app.clone();
     std::thread::spawn(move||{
         std::thread::sleep(Duration::from_millis(32));
         let task=handle.clone();
         if handle.run_on_main_thread(move||{
-            restore_visible_surfaces(&task);
+            if !geometry_pending(&task){restore_visible_surfaces(&task);}
             task.state::<SurfaceRestoreQueued>().0.store(false,Ordering::Release);
         }).is_err(){
             handle.state::<SurfaceRestoreQueued>().0.store(false,Ordering::Release);
@@ -3190,7 +3288,7 @@ fn schedule_startup_bounds_reconciliation(app:&tauri::AppHandle){
             let handle=original.clone();
             let _=original.run_on_main_thread(move||{
                 let Some(window)=handle.get_window("main") else{return};
-                if window.is_minimized().unwrap_or(true){return;}
+                if window.is_minimized().unwrap_or(true)||geometry_pending(&handle){return;}
                 if index==0{
                     invalidate_layout(&handle);
                     refresh_layout(&handle);
@@ -3213,7 +3311,7 @@ fn schedule_startup_bounds_reconciliation(app:&tauri::AppHandle){
             let task=original.clone();
             let _=original.run_on_main_thread(move||{
                 let Some(window)=task.get_window("main")else{return};
-                if window.is_minimized().unwrap_or(true){return;}
+                if window.is_minimized().unwrap_or(true)||geometry_pending(&task){return;}
                 reconcile_visible_child_bounds(&task);
                 // A missing controller is distinct from a white document.
                 // Recreate only the missing visible pane; never touch siblings.
@@ -9799,6 +9897,7 @@ fn main() {
         .manage(Mutex::new(LayoutCache::default()))
         .manage(SessionSaveQueued(AtomicBool::new(false)))
         .manage(SurfaceRestoreQueued(AtomicBool::new(false)))
+        .manage(WindowGeometryQueue::default())
         .manage(StartupPresentation(Mutex::new(None)))
         .manage(StartupReloadPhase(std::sync::atomic::AtomicU8::new(0)))
         .manage(FindBarState(Mutex::new(false)))
@@ -10433,37 +10532,12 @@ fn main() {
             if startup_gate{schedule_startup_tab_recovery(app.handle());}
             window_transfer::start(app.handle());
             let handle = app.handle().clone();
-            // Coalesce Windows resize storms to at most one native WebView2
-            // bounds pass per display frame. Do not block the UI event handler
-            // on repeated COM resizing while a border is being dragged.
-            let resize_pending=std::sync::Arc::new(AtomicBool::new(false));
+            // Serialize native resize/move work and defer heavyweight surface
+            // repair until the final geometry; live views retain their state.
             window.on_window_event(move |event| {
                 match event {
-                    tauri::WindowEvent::Resized(_) => {
-                        window_transfer::geometry(&handle,None);
-                        if resize_pending.swap(true, Ordering::AcqRel) { return; }
-                        let app=handle.clone();
-                        let pending=resize_pending.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(16));
-                            let callback_app=app.clone();
-                            let callback_pending=pending.clone();
-                            if app.run_on_main_thread(move || {
-                                callback_pending.store(false,Ordering::Release);
-                                invalidate_layout(&callback_app);
-                                refresh_layout(&callback_app);
-                                reconcile_visible_child_bounds(&callback_app);
-                                schedule_surface_restore(&callback_app);
-                            }).is_err() {
-                                pending.store(false,Ordering::Release);
-                            }
-                        });
-                    },
-                    tauri::WindowEvent::Moved(_) => {
-                        window_transfer::geometry(&handle,None);
-                        // A parent HWND move, including cross-monitor dragging,
-                        // can invalidate WebView2's DirectComposition surfaces.
-                        schedule_surface_restore(&handle);
+                    tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                        schedule_window_geometry(&handle);
                     },
                     tauri::WindowEvent::CloseRequested { .. } => {
                         window_transfer::cleanup(&handle);
@@ -10480,8 +10554,7 @@ fn main() {
                     tauri::WindowEvent::Focused(true) => {
                         // A stale parent cache may hide a misaligned child on
                         // restore. Only resize it if its physical bounds drifted.
-                        reconcile_visible_child_bounds(&handle);
-                        schedule_surface_restore(&handle);
+                        schedule_window_geometry(&handle);
                     },
                     _=>{}
                 }

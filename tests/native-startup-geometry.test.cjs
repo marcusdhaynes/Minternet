@@ -34,7 +34,9 @@ test('05 window size and focus events also repair drift, without page reload',()
  const s=section('window.on_window_event(move |event|', '.run(tauri::generate_context!())');
  assert.match(s,/WindowEvent::Resized/);
  assert.match(s,/WindowEvent::Focused\(true\)/);
- assert.ok((s.match(/reconcile_visible_child_bounds\(/g)||[]).length>=2);
+ assert.ok((s.match(/schedule_window_geometry\(/g)||[]).length>=2);
+ const queue=section('fn schedule_window_geometry(', 'struct SurfaceRestoreQueued');
+ assert.match(queue,/if settled && !dragging[\s\S]*reconcile_visible_child_bounds\(&task\)/);
 });
 test('06 homepage chrome and visible split panes are independently checked',()=>{
  const s=section('fn reconcile_visible_child_bounds(', 'fn schedule_startup_bounds_reconciliation(');
