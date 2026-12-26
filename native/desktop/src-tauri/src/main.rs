@@ -5411,7 +5411,8 @@ fn start_native_autofill_smoke(app:&tauri::AppHandle,id:u32,label:String){
                         let report=serde_json::from_str::<Value>(result.trim()).unwrap_or(Value::Null);
                         if report.get("ok").and_then(Value::as_bool)==Some(true){
                             let next=smoke_app.clone();
-                            let _=smoke_app.run_on_main_thread(move||start_inline_login_smoke(&next,id,marker));
+                            let next_marker=marker.clone();
+                            let _=smoke_app.run_on_main_thread(move||start_inline_login_smoke(&next,id,next_marker));
                         }else{
                             let _=std::fs::write(marker.with_extension("failed"),
                                 format!("Native autofill/auto-submit safety check failed: {}",report));
