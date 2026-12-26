@@ -3,7 +3,7 @@
 use super::*;
 const LABEL:&str="login-inline-controls";
 #[derive(Clone,Debug,PartialEq)]
-struct Lease { id:u32,url:String,token:String,rect:[i32;4] }
+struct Lease { id:u32,url:String,token:String,rect:[i32;4],site_rect:[i32;4] }
 #[derive(Default)]
 pub struct State(Mutex<Option<Lease>>);
 fn active(app:&tauri::AppHandle)->Option<(u32,String,tauri::Webview)> {
@@ -25,8 +25,15 @@ pub fn hide(app:&tauri::AppHandle){
 }
 pub fn invalidate_if_stale(app:&tauri::AppHandle){
     if !app.state::<State>().0.lock().map(|s|s.is_some()).unwrap_or(false){return;}
-    let identity=active(app).map(|(id,url,_)|(id,url));
-    let invalid=app.state::<State>().0.lock().map(|s|s.as_ref().is_some_and(|l|identity.as_ref().is_none_or(|(id,url)|*id!=l.id||*url!=l.url))).unwrap_or(true);
+    let identity=active(app).and_then(|(id,url,site)|{
+        let (pos,size)=(site.position().ok()?,site.size().ok()?);
+        Some((id,url,[pos.x,pos.y,size.width as i32,size.height as i32]))
+    });
+    let invalid=app.state::<State>().0.lock().map(|s|s.as_ref().is_some_and(|l|identity.as_ref().is_none_or(|(id,url,rect)|*id!=l.id||*url!=l.url||*rect!=l.site_rect))).unwrap_or(true);
+    // A no-op chrome/overlay reconciliation can be caused by the focus
+    // change on the first mouse-down of the inline button itself. Do not
+    // hide the child between pointer down and up unless the page actually
+    // changed, moved, or a real chrome overlay opened.
     if invalid||blocked(app){hide(app);}
 }
 // All inputs are finite logical coordinates. Prefer the space immediately
@@ -49,30 +56,35 @@ pub fn show(app:&tauri::AppHandle,v:&Value){
     let n=|key:&str|v.get("rect").and_then(|r|r.get(key)).and_then(Value::as_f64).unwrap_or(f64::NAN)*zoom;
     let Some(mut rect)=bounds(n("x"),n("y"),n("width"),n("height"),size.width as f64/scale,size.height as f64/scale)else{hide(app);return};
     rect[0]+=(pos.x as f64/scale).round() as i32;rect[1]+=(pos.y as f64/scale).round() as i32;
-    let lease=Lease{id,url,token:token.to_owned(),rect};
+    let lease=Lease{id,url,token:token.to_owned(),rect,site_rect:[pos.x,pos.y,size.width as i32,size.height as i32]};
     let state=app.state::<State>();
     let same=state.0.lock().map(|s|s.as_ref()==Some(&lease)).unwrap_or(false);
     let position=LogicalPosition::new(rect[0] as f64,rect[1] as f64);
     let size=LogicalSize::new(rect[2] as f64,rect[3] as f64);
     if let Some(view)=app.get_webview(LABEL){
         if !same{let _=view.set_bounds(tauri::Rect{position:position.into(),size:size.into()});let _=view.show();}
-        #[cfg(windows)] native_surface::raise_split_control(&view);
+        #[cfg(windows)] {
+            if !same{if let Ok(hwnd)=window.hwnd(){native_surface::verify(&view,hwnd.0 as isize,rect.map(|v|(v as f64*scale).round() as i32));}}
+            native_surface::raise_split_control(&view);
+        }
     }else{
         let callback=app.clone();
         let builder=WebviewBuilder::new(LABEL,WebviewUrl::App("login-inline.html".into())).transparent(true)
             .on_navigation(move|url|{
                 if url.scheme()=="https"&&url.host_str()==Some("minternet.invalid"){
                     let action=match url.path(){"/login-inline/login"=>"login","/login-inline/edit"=>"edit",_=>return false};
+                    smoke_trace(if action=="login"{"native-navigation-login"}else{"native-navigation-edit"});
                     let handle=callback.clone();
                     let _=callback.run_on_main_thread(move||{
-                        if blocked(&handle){hide(&handle);return;}
+                        if blocked(&handle){smoke_trace("native-blocked");hide(&handle);return;}
                         let lease=handle.state::<State>().0.lock().ok().and_then(|s|s.clone());
-                        let Some(lease)=lease else{return};
-                        if active(&handle).is_none_or(|(id,url,_)|id!=lease.id||url!=lease.url){hide(&handle);return;}
+                        let Some(lease)=lease else{smoke_trace("native-no-lease");return};
+                        if active(&handle).is_none_or(|(id,url,_)|id!=lease.id||url!=lease.url){smoke_trace("native-stale-lease");hide(&handle);return;}
                         let token=serde_json::to_string(&lease.token).unwrap_or_else(|_|"\"\"".into());
                         if let Some(chrome)=handle.get_webview("chrome"){
                             if action=="edit"{let _=chrome.set_focus();}
-                            let _=chrome.eval(&format!("window.minternetFormSuggestions?.inlineAction('{action}',{token});"));
+                            let result=chrome.eval(&format!("window.minternetFormSuggestions?.inlineAction('{action}',{token});"));
+                            smoke_trace(if result.is_ok(){"native-chrome-dispatched"}else{"native-chrome-eval-error"});
                         }
                     });
                     return false;
@@ -81,7 +93,10 @@ pub fn show(app:&tauri::AppHandle,v:&Value){
                 (url.scheme()=="tauri"||matches!(url.host_str(),Some("tauri.localhost")|Some("localhost")))&&url.path().ends_with("/login-inline.html")
             });
         let Ok(view)=window.add_child(builder,position,size)else{return};
-        #[cfg(windows)] native_surface::raise_split_control(&view);
+        #[cfg(windows)] {
+            if let Ok(hwnd)=window.hwnd(){native_surface::verify(&view,hwnd.0 as isize,rect.map(|v|(v as f64*scale).round() as i32));}
+            native_surface::raise_split_control(&view);
+        }
     }
     if let Ok(mut state)=state.0.lock(){*state=Some(lease);};
     #[cfg(windows)] if (235.0..=260.0).contains(&(n("width")/zoom)){smoke_geometry(app);}
@@ -95,6 +110,13 @@ fn inline_geometry_stays_at_right_edge_and_in_view(){
     assert_eq!(bounds(f64::NAN,50.,355.,38.,430.,400.),None);
 }
 
+// Test-only fixed-stage markers. Never log form values or credentials.
+pub fn smoke_trace(stage:&str){
+    if !std::env::args().any(|a|a=="--minternet-autofill-smoke"){return;}
+    use std::io::Write;
+    let path=std::env::temp_dir().join(format!("minternet-autofill-{}.inline-trace",std::process::id()));
+    if let Ok(mut out)=std::fs::OpenOptions::new().create(true).append(true).open(path){let _=writeln!(out,"{stage}");}
+}
 #[cfg(windows)]
 fn smoke_geometry(app:&tauri::AppHandle){
     if !std::env::args().any(|a|a=="--minternet-autofill-smoke"){return;}
@@ -103,13 +125,24 @@ fn smoke_geometry(app:&tauri::AppHandle){
     let Some(window)=app.get_window("main")else{return};
     let Some(view)=app.get_webview(LABEL)else{return};
     let (Ok(origin),Ok(pos),Ok(size),Ok(hwnd))=(window.inner_position(),view.position(),view.size(),window.hwnd())else{return};
-    let (x,y,w,h)=(origin.x+pos.x,origin.y+pos.y,size.width,size.height);
+    let expected=[origin.x+pos.x,origin.y+pos.y,size.width as i32,size.height as i32];
     let hwnd=hwnd.0 as isize;
-    if !(30..=160).contains(&w)||!(16..=80).contains(&h){return;}
-    let _=view.eval_with_callback(r#"(() => {const buttons=[...document.querySelectorAll('button')];return buttons.length===2&&buttons.every(b=>{const r=b.getBoundingClientRect();return r.width>=16&&r.height>=16&&!!b.getAttribute('aria-label')});})()"#,move|answer|{
-        if answer.trim()=="true"{
-            let target=json!({"loginX":x+w as i32/4,"editX":x+3*w as i32/4,"y":y+h as i32/2,"width":w,"height":h,"hwnd":hwnd});
-            let _=std::fs::write(root.with_extension("inline-ready"),target.to_string());
-        }
+    let actual_view=view.clone();
+    let _=view.with_webview(move|native|{
+        use windows::Win32::{Foundation::{HWND,RECT},UI::WindowsAndMessaging::{GetWindowRect,IsWindowVisible,GetAncestor,GA_ROOT}};
+        let mut badge=HWND::default();
+        if unsafe{native.controller().ParentWindow(&mut badge)}.is_err(){return;}
+        if !unsafe{IsWindowVisible(badge)}.as_bool()||unsafe{GetAncestor(badge,GA_ROOT)}!=HWND(hwnd as _){return;}
+        let mut r=RECT::default();if unsafe{GetWindowRect(badge,&mut r)}.is_err(){return;}
+        let actual=[r.left,r.top,r.right-r.left,r.bottom-r.top];
+        if actual.iter().zip(expected).any(|(a,b)|(*a-b).abs()>4){smoke_trace("native-bounds-mismatch");return;}
+        let [x,y,w,h]=actual;let child=badge.0 as isize;
+        if !(30..=160).contains(&w)||!(16..=80).contains(&h){return;}
+        let _=actual_view.eval_with_callback(r#"(() => {const buttons=[...document.querySelectorAll('button')];return buttons.length===2&&buttons.every(b=>{const r=b.getBoundingClientRect();return r.width>=16&&r.height>=16&&!!b.getAttribute('aria-label')});})()"#,move|answer|{
+            if answer.trim()=="true"{
+                let target=json!({"loginX":x+w/4,"editX":x+3*w/4,"y":y+h/2,"width":w,"height":h,"hwnd":hwnd,"child":child});
+                let _=std::fs::write(root.with_extension("inline-ready"),target.to_string());
+            }
+        });
     });
 }

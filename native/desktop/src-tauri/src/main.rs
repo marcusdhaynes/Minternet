@@ -2708,7 +2708,7 @@ fn refresh_layout(app: &tauri::AppHandle) {
     // Avoid creating auxiliary WebView2 controllers while the actual
     // restored site controllers are still being constructed.
     let all_panes_created=visible_labels.iter().all(|label|app.get_webview(label).is_some());
-    login_inline::hide(app); // Reposition on the next form probe after layout changes.
+    login_inline::invalidate_if_stale(app); // Keep valid controls alive through no-op focus-triggered reconciliations.
     let split_controls=if split_count>1&&!overlay_open&&all_panes_created{positions.as_slice()}else{&[]};
     update_split_badges(app,&window,split_controls,width,available,top);
     update_split_dividers(app,&window,split_controls,width,available,top);
@@ -5445,7 +5445,7 @@ fn start_inline_login_smoke(app:&tauri::AppHandle,id:u32,marker:std::path::PathB
     if let Err(err)=changed{let _=std::fs::write(marker.with_extension("failed"),err);return;}
     let Some(site)=app.get_webview(&format!("tab-{id}"))else{return};
     let fixture=r#"(() => {
-      window.__minternetLoginJob?.stop?.();window.__minternetLoginAttempted=false;
+      window.__minternetLoginJob?.stop?.();window.__minternetLoginAttempted=false;window.__minternetLoginStatus=null;
       sessionStorage.removeItem('minternet-login-attempt-v1');
       window.__minternetInlineSmoke={clicks:0,matched:false};
       const form=document.createElement('form');form.id='signinForm';form.method='POST';form.action=location.origin+'/sign-on';form.style.cssText='margin:40px 0 0 48px;width:280px';
@@ -5468,8 +5468,10 @@ fn start_inline_login_smoke(app:&tauri::AppHandle,id:u32,marker:std::path::PathB
             let _=owner.run_on_main_thread(move||{
                 if !path.with_extension("inline-manual").exists(){
                     if let Some(site)=handle.get_webview(&format!("tab-{id}")){
-                        let _=site.eval_with_callback("window.__minternetInlineSmoke?.clicks===1&&window.__minternetInlineSmoke?.matched===true",move|answer|{
-                            if answer.trim()=="true"{let _=std::fs::write(path.with_extension("inline-manual"),"Real Login control submitted selected disabled credential once.");}
+                        let _=site.eval_with_callback(r#"(() => {const s=window.__minternetLoginStatus;return {visible:document.visibilityState==='visible',statusPresent:!!s,userFilled:s?.usernameFilled===true,passwordFilled:s?.passwordFilled===true,submitted:s?.submitted===true,attempted:window.__minternetLoginAttempted===true,active:!!window.__minternetLoginJob,clickedOnce:window.__minternetInlineSmoke?.clicks===1,matched:window.__minternetInlineSmoke?.matched===true}})()"#,move|answer|{
+                            let _=std::fs::write(path.with_extension("inline-state"),&answer);
+                            let proof=serde_json::from_str::<Value>(&answer).unwrap_or(Value::Null);
+                            if proof.get("clickedOnce").and_then(Value::as_bool)==Some(true)&&proof.get("matched").and_then(Value::as_bool)==Some(true){let _=std::fs::write(path.with_extension("inline-manual"),"Real Login control submitted selected disabled credential once.");}
                         });
                     }
                 }else if let Some(chrome)=handle.get_webview("chrome"){
@@ -5482,7 +5484,7 @@ fn start_inline_login_smoke(app:&tauri::AppHandle,id:u32,marker:std::path::PathB
                 }
             });
         }
-        if !marker.with_extension("ok").exists(){let _=std::fs::write(marker.with_extension("failed"),format!("Inline login safety proof incomplete: geometry={}, manual={}",marker.with_extension("inline-ready").exists(),marker.with_extension("inline-manual").exists()));}
+        if !marker.with_extension("ok").exists(){let _=std::fs::write(marker.with_extension("failed"),format!("Inline login safety proof incomplete: geometry={}, manual={}; trace={}; state={}",marker.with_extension("inline-ready").exists(),marker.with_extension("inline-manual").exists(),std::fs::read_to_string(marker.with_extension("inline-trace")).unwrap_or_default(),std::fs::read_to_string(marker.with_extension("inline-state")).unwrap_or_default()));}
     });
 }
 
@@ -7314,6 +7316,11 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Ok(json!({"ok":true,"passwordRequired":policy}));
         }
     }
+    if name=="login-inline-smoke-trace" {
+        if webview.label()!="chrome"||!std::env::args().any(|a|a=="--minternet-autofill-smoke"){return Err("Synthetic login test only".into());}
+        if let Some(stage)=value.as_str().filter(|s|s.len()<=64&&s.chars().all(|c|c.is_ascii_alphanumeric()||c=='-')){login_inline::smoke_trace(stage);}
+        return Ok(json!({"ok":true}));
+    }
     if name=="login-inline-controls" {
         if webview.label()!="chrome"{return Err("Login controls belong to trusted browser chrome".into());}
         let handle=app.clone();
@@ -7331,6 +7338,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             if before!=after{return Ok(Value::Null);}
             if let Some(data)=field.as_object_mut(){
                 data.insert("tabId".into(),json!(after));
+                if std::env::args().any(|a|a=="--minternet-autofill-smoke"){data.insert("smoke".into(),json!(true));}
                 data.insert("origin".into(),Value::String(origin));
                 data.insert("top".into(),json!(chrome_top(&handle)));
                 return Ok(Value::Object(data.clone()));
@@ -8781,8 +8789,10 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 return Err("Website changed. Choose its saved login again.".into());
             }
             if name=="vault-login-now"{
+                login_inline::smoke_trace("native-login-authorized");
                 let filled=fill_saved_credential_with_options(&app,id,true,Some(username),
                     Some(&destination),true,false)?;
+                login_inline::smoke_trace(if filled{"native-login-injected"}else{"native-login-not-injected"});
                 return Ok(json!({"ok":filled,"filled":filled}));
             }
             let enabled=if name=="vault-enable-login"{true}else{

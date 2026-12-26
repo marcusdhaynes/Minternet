@@ -358,6 +358,8 @@ jobs:
           $stage = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-stage"
           $ready = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-ready"
           $manual = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-manual"
+          $trace = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-trace"
+          $state = Join-Path $env:TEMP "minternet-autofill-$($p.Id).inline-state"
           Add-Type @'
           using System;
           using System.Runtime.InteropServices;
@@ -367,12 +369,15 @@ jobs:
             [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
             [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
             [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h,uint f);
+            [DllImport("user32.dll")] public static extern bool IsChild(IntPtr parent,IntPtr child);
             [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
-            public static bool Click(IntPtr hwnd,int x,int y) {
+            public static bool Click(IntPtr hwnd,IntPtr child,int x,int y) {
               SetForegroundWindow(hwnd);
               if (!SetCursorPos(x,y)) return false;
               System.Threading.Thread.Sleep(100);
-              if(GetAncestor(WindowFromPoint(new POINT{X=x,Y=y}),2)!=hwnd) return false;
+              IntPtr hit=WindowFromPoint(new POINT{X=x,Y=y});
+              Console.WriteLine("Inline pointer target: hit="+hit+", badge="+child+", root="+GetAncestor(hit,2));
+              if(GetAncestor(hit,2)!=hwnd || (hit!=child&&!IsChild(child,hit))) return false;
               mouse_event(2,0,0,0,UIntPtr.Zero);System.Threading.Thread.Sleep(70);mouse_event(4,0,0,0,UIntPtr.Zero);return true;
             }
           }
@@ -393,12 +398,12 @@ jobs:
                 if (Test-Path $manual) { throw "Disabled login submitted without the Login icon click" }
                 $geometry = Get-Content $ready -Raw | ConvertFrom-Json
                 if ($geometry.width -gt 160 -or $geometry.height -gt 80) { throw "Login surface is not compact" }
-                if (![MinternetInlinePointer]::Click([IntPtr][long]$geometry.hwnd,[int]$geometry.loginX,[int]$geometry.y)) { throw "Login icon is not in the foreground Minternet window" }
+                if (![MinternetInlinePointer]::Click([IntPtr][long]$geometry.hwnd,[IntPtr][long]$geometry.child,[int]$geometry.loginX,[int]$geometry.y)) { throw "Login pointer did not hit the actual compact control WebView" }
                 $loginClicked = $true
               } elseif ((Test-Path $manual) -and $loginClicked -and !$editClicked) {
                 Start-Sleep -Seconds 2
                 $geometry = Get-Content $ready -Raw | ConvertFrom-Json
-                if (![MinternetInlinePointer]::Click([IntPtr][long]$geometry.hwnd,[int]$geometry.editX,[int]$geometry.y)) { throw "Edit icon is not in the foreground Minternet window" }
+                if (![MinternetInlinePointer]::Click([IntPtr][long]$geometry.hwnd,[IntPtr][long]$geometry.child,[int]$geometry.editX,[int]$geometry.y)) { throw "Edit pointer did not hit the actual compact control WebView" }
                 $editClicked = $true
               }
               if (Test-Path $ok) { $found = $true; break }
@@ -411,7 +416,9 @@ jobs:
             "PASS: Native WebView2 auto-submitted a delayed synthetic sign-on form once; actual Windows pointer clicked both compact buttons; manual submit preserved opt-out and Edit opened exact account (no real accounts)." >> $env:GITHUB_STEP_SUMMARY
           } finally {
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
-            Remove-Item $ok,$failed,$scratch,$stage,$ready,$manual -Force -ErrorAction SilentlyContinue
+            if (Test-Path $trace) { Write-Host "Inline path: $(Get-Content $trace -Raw)" }
+            if (Test-Path $state) { Write-Host "Inline state: $(Get-Content $state -Raw)" }
+            Remove-Item $ok,$failed,$scratch,$stage,$ready,$manual,$trace,$state -Force -ErrorAction SilentlyContinue
           }
       - name: Reopen actual last selected website from saved session after fresh launch
         shell: pwsh

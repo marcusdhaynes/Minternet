@@ -16,7 +16,7 @@
   panel.setAttribute('role','dialog');
   panel.setAttribute('aria-label','Minternet Autofill');
   document.body.append(backdrop,panel);
-  let active=null,ignored=null,busy=false,inline=null,tokenCounter=0;
+  let active=null,ignored=null,busy=false,acting=false,inline=null,tokenCounter=0;
   const closeInline=()=>{if(inline){inline=null;void cmd('login-inline-controls',null);}};
   const fingerprint=ctx=>ctx?.kind==='login'?ctx.origin+'|login':ctx?.origin+'|'+ctx?.key+'|'+ctx?.x+'|'+ctx?.y;
   const isOpen=()=>!panel.hidden;
@@ -220,13 +220,19 @@
     return preferred.length===1?preferred[0]:enabled.length===1?enabled[0]:records.length===1?records[0]:null;
   }
   async function inlineAction(actionName,token){
-    if(!inline||inline.token!==token||!['login','edit'].includes(actionName)||otherDialogs())return;
-    const previous=inline.ctx;closeInline();
+    const trace=stage=>{if(inline?.ctx?.smoke)void cmd('login-inline-smoke-trace',stage);};
+    trace('chrome-inline-called');
+    if(acting||!inline||inline.token!==token||!['login','edit'].includes(actionName)||otherDialogs()){trace('chrome-inline-guard');return;}
+    acting=true;
+    const previous=inline.ctx;
+    const smoke=stage=>{if(previous.smoke)void cmd('login-inline-smoke-trace',stage);};
+    closeInline();
     try{
       const ctx=await cmd('browser-form-context');
-      if(ctx?.kind!=='login'||ctx.tabId!==previous.tabId||ctx.origin!==previous.origin)return;
+      if(ctx?.kind!=='login'||ctx.tabId!==previous.tabId||ctx.origin!==previous.origin){smoke('chrome-context-mismatch');return;}
+      smoke('chrome-context-confirmed');
       const status=await cmd('vault-status','logins');
-      if(!status?.unlocked){await openManager('login',{origin:ctx.origin});return;}
+      if(!status?.unlocked){smoke('chrome-vault-locked');await openManager('login',{origin:ctx.origin});return;}
       const all=await cmd('vault-list');
       const records=(Array.isArray(all)?all:[]).filter(item=>item.origin===ctx.origin);
       const selected=pickLogin(records);
@@ -234,13 +240,16 @@
         await openManager('login',selected||{origin:ctx.origin});return;
       }
       if(selected){
+        smoke('chrome-login-selected');
         const answer=await cmd('vault-login-now',{origin:selected.origin,username:selected.username});
+        smoke(answer?.filled?'chrome-login-scheduled':'chrome-login-rejected');
         if(!answer?.filled)window.minternetToast?.(answer?.message||'Login unavailable');
-      }else await render(ctx,true);
-    }catch(err){window.minternetToast?.(err?.message||'Login unavailable');}
+      }else{smoke('chrome-account-choice');await render(ctx,true);}
+    }catch(err){smoke('chrome-inline-error');window.minternetToast?.(err?.message||'Login unavailable');}
+    finally{acting=false;}
   }
   async function probe(){
-    if(busy||isOpen())return;
+    if(busy||acting||isOpen())return;
     if(otherDialogs()||document.visibilityState==='hidden'){closeInline();return;}
     busy=true;
     try{
