@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'native/desktop/src-tauri/Cargo.toml'
       - 'native/desktop/src-tauri/src/tor_transport.rs'
       - 'native/desktop/src-tauri/src/tor_live_probe.rs'
       - 'native/desktop/src-tauri/src/main.rs'
