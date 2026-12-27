@@ -61,7 +61,16 @@ const command = async (name, value) => {
     if(name==='new'||name==='new-private')focusNewTabAddress();
     return result;
   } catch {
-    toast(name.startsWith('tor')?'Tor action could not be completed. No direct fallback was used.':'The action could not be completed.');
+    if(name.startsWith('tor')&&name!=='tor-status'){
+      // Only use native readiness diagnostics, never a webpage-controlled
+      // error or raw Tor log with relay/destination details.
+      try{
+        const state=await api.command('tor-status');
+        const progress=Number(state?.bootstrapProgressPercent||0);
+        const blockage=typeof state?.bootstrapBlockage==='string'?state.bootstrapBlockage:'';
+        toast('Tor connection not completed · '+Math.min(100,Math.max(0,progress))+'%'+(blockage?' · '+blockage:'')+' · No direct fallback');
+      }catch{toast('Tor action could not be completed. No direct fallback was used.');}
+    }else toast('The action could not be completed.');
   }
 };
 function toast(message) {
@@ -491,7 +500,7 @@ for(const item of torItems){
       if(item.action==='tor-status' && result && !result.message){
         const status=result.connectionState==='connecting'?'Connecting to Tor…':result.bootstrapped?'Tor client ready for traffic':'Tor client not ready';
         const listener=Number(result.activeTabs||0)>0?' · SOCKS listener active':' · No active SOCKS listener';
-        toast(status+' · '+Number(result.bootstrapProgressPercent||0)+'% bootstrap'+listener+' · Not equivalent to Tor Browser');
+        toast(status+' · '+Number(result.bootstrapProgressPercent||0)+'% bootstrap'+listener+(result.bootstrapBlockage?' · '+result.bootstrapBlockage:'')+' · Not equivalent to Tor Browser');
       }
       if(result?.tor&&result.tabId===snapshot.activeId&&['tor','tor-new-identity','duplicate'].includes(item.action))focusNewTabAddress();
     }finally{torButton.disabled=false;}

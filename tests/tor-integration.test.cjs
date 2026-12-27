@@ -16,7 +16,10 @@ test('1. Native desktop embeds Arti, not a Tor shell or informational mock',()=>
  assert.match(native,/tor_transport::prepare\(id\)\.await/);
 });
 test('2. Tor network bootstraps before opening the browser tab',()=>{
- assert.match(transport,/TorClient::create_bootstrapped\(TorClientConfig::default\(\)\)/);
+ assert.match(transport,/TorClient::builder\(\)\.config\(config\)/);
+ assert.match(transport,/bootstrap_behavior\(BootstrapBehavior::Manual\)/);
+ assert.match(transport,/create_unbootstrapped_async\(\)\.await/);
+ assert.match(transport,/timeout\(Duration::from_secs\(150\),client\.bootstrap\(\)\)/);
  assert.match(transport,/bootstrap timed out \(no direct browsing fallback\)/);
  assert.match(native,/if let Err\(error\)=tor_transport::prepare\(id\)\.await/);
  assert.match(native,/return Err\(error\)/);
@@ -231,4 +234,13 @@ test('35. Real transport smoke injects a stopped Tor listener and checks recover
  assert.match(probe,/interrupt_listener_for_smoke\(SMOKE_ID\)/);
  assert.match(probe,/Tor SOCKS listener restored after injected failure/);
  assert.match(probe,/socks_deny_local\(recovered.port\(\)/);
+});
+
+
+test('36. Bootstrap retries preserve authenticated client state, report real progress and suspend idle network work',()=>{
+ assert.match(transport,/CLIENT.get_or_try_init/);
+ assert.match(transport,/status.blocked\(\).map\(\|b\|b.kind\(\).to_string\(\)\)/);
+ assert.match(transport,/client.set_dormant\(DormantMode::Normal\)/);
+ assert.match(transport,/client.set_dormant\(DormantMode::Soft\)/);
+ assert.match(transport,/TorClientConfigBuilder::from_directories\(root.join\("state"\),root.join\("cache"\)\)/);
 });

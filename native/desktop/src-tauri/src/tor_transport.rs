@@ -4,7 +4,7 @@
 use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, OnceLock}, time::Duration};
 use rand::{rngs::OsRng, RngCore};
 use tauri::Manager;
-use arti_client::{TorClient, TorClientConfig};
+use arti_client::{BootstrapBehavior, DormantMode, TorClient, TorClientConfig, config::TorClientConfigBuilder};
 use tor_rtcompat::PreferredRuntime;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, task::JoinHandle};
 
@@ -23,8 +23,11 @@ impl Preparing {
     fn begin()->Self{PREPARING.fetch_add(1,std::sync::atomic::Ordering::Relaxed);Self}
 }
 impl Drop for Preparing {
-    fn drop(&mut self){PREPARING.fetch_sub(1,std::sync::atomic::Ordering::Relaxed);}
+    fn drop(&mut self){
+        if PREPARING.fetch_sub(1,std::sync::atomic::Ordering::AcqRel)==1{sleep_if_idle();}
+    }
 }
+static CLIENT_POWER_GATE: Mutex<()> = Mutex::new(());
 static PREPARE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PROXIES: OnceLock<Mutex<HashMap<u32,TabProxy>>> = OnceLock::new();
 static SESSION_TAG: OnceLock<String> = OnceLock::new();
@@ -64,6 +67,17 @@ fn proxies() -> &'static Mutex<HashMap<u32,TabProxy>> {
     PROXIES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// Retain the same partially bootstrapped client across retries, but do
+// not let background network/CPU work continue when no Tor tab is open.
+fn sleep_if_idle(){
+    let Some(client)=CLIENT.get() else{return};
+    let Ok(_power)=CLIENT_POWER_GATE.lock() else{return};
+    if PREPARING.load(std::sync::atomic::Ordering::Acquire)!=0{return;}
+    if proxies().lock().map(|p|p.values().all(|v|v.task.is_finished())).unwrap_or(false){
+        client.set_dormant(DormantMode::Soft);
+    }
+}
+
 pub fn network_ready()->bool{
     CLIENT.get().is_some_and(|client|client.bootstrap_status().ready_for_traffic())
 }
@@ -100,18 +114,21 @@ pub fn release(app:&tauri::AppHandle,id:u32){
     }
     if removed{cleanup_profile(app,id);}
     else if SESSION_TAG.get().is_some()&&profile_dir(app,id).is_ok_and(|path|path.exists()){cleanup_profile(app,id);}
+    sleep_if_idle();
 }
 
 pub fn status()->serde_json::Value{
     let count=proxies().lock().map(|p|p.values().filter(|v|!v.task.is_finished()).count()).unwrap_or(0);
     // Read live Arti status. A client that bootstrapped earlier may no longer
     // have usable directory/guard state after a network outage.
-    let (ready,progress)=CLIENT.get().map(|client|{
+    let (ready,progress,blockage)=CLIENT.get().map(|client|{
         let status=client.bootstrap_status();
-        (status.ready_for_traffic(),(status.as_frac()*100.0).round() as u32)
-    }).unwrap_or((false,0));
+        (status.ready_for_traffic(),(status.as_frac()*100.0).round() as u32,
+            status.blocked().map(|b|b.kind().to_string()))
+    }).unwrap_or((false,0,None));
     serde_json::json!({"embedded":true,"bootstrapped":ready,
         "bootstrapProgressPercent":progress.min(100),
+        "bootstrapBlockage":blockage,
         "activeTabs":count,
         "connectionState":if PREPARING.load(std::sync::atomic::Ordering::Relaxed)>0 {"connecting"} else if ready && count>0 {"connected"} else if ready {"ready"} else if CLIENT.get().is_some() {"disconnected"} else {"not-started"},
         "browserHardening":"partial",
@@ -128,19 +145,37 @@ pub async fn prepare(id:u32)->Result<(),String>{
         let _status=Preparing::begin();
         let _prepare_guard=PREPARE_GATE.lock().await;
         let client=CLIENT.get_or_try_init(||async{
-            tokio::time::timeout(Duration::from_secs(150),
-                TorClient::create_bootstrapped(TorClientConfig::default()))
-                .await.map_err(|_|"Tor bootstrap timed out (no direct browsing fallback)".to_string())?
-                .map_err(|e|format!("Tor bootstrap failed: {e}"))
+            // Never use a person's regular Arti state for a command-line
+            // diagnostic. A unique temp directory is used only for smoke.
+            let config=if std::env::args().any(|arg|arg=="--minternet-tor-transport-smoke"){
+                let root=std::env::temp_dir().join(format!("minternet-tor-smoke-{}",session_tag()));
+                TorClientConfigBuilder::from_directories(root.join("state"),root.join("cache"))
+                    .build().map_err(|e|format!("Could not configure isolated Tor smoke: {e}"))?
+            }else{TorClientConfig::default()};
+            TorClient::builder().config(config)
+                .bootstrap_behavior(BootstrapBehavior::Manual)
+                .create_unbootstrapped_async().await
+                .map_err(|e|format!("Tor client setup failed: {e}"))
         }).await?;
-        // A Tor client can lose network readiness after its first bootstrap.
-        // Recover the same authenticated Arti client before reusing/creating
-        // a SOCKS listener. Never fall back to the OS network.
+        // Publishing the client before the awaited bootstrap exposes actual
+        // progress. Keep it for retries instead of discarding partial state.
+        // Manual mode guarantees no listener or page traffic before readiness.
+        {
+            let _power=CLIENT_POWER_GATE.lock().map_err(|e|e.to_string())?;
+            client.set_dormant(DormantMode::Normal);
+        }
         if !client.bootstrap_status().ready_for_traffic(){
-            tokio::time::timeout(Duration::from_secs(150),client.bootstrap())
-                .await.map_err(|_|"Tor reconnection timed out; no direct connection allowed".to_string())?
-                .map_err(|e|format!("Tor reconnection failed: {e}"))?;
-            if !client.bootstrap_status().ready_for_traffic(){
+            let outcome=tokio::time::timeout(Duration::from_secs(150),client.bootstrap()).await;
+            let status=client.bootstrap_status();
+            let percent=((status.as_frac()*100.0).round() as u32).min(100);
+            let blockage=status.blocked().map(|b|b.kind().to_string())
+                .unwrap_or_else(||"No specific network blockage reported".into());
+            match outcome{
+                Err(_)=>return Err(format!("Tor bootstrap timed out (no direct browsing fallback); {percent}%: {blockage}")),
+                Ok(Err(_))=>return Err(format!("Tor bootstrap failed; browsing remains blocked; {percent}%: {blockage}")),
+                Ok(Ok(()))=>{}
+            }
+            if !status.ready_for_traffic(){
                 return Err("Tor network is still not ready; browsing remains blocked".into());
             }
         }
