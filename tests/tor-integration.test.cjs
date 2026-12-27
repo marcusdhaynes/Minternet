@@ -244,3 +244,22 @@ test('36. Bootstrap retries preserve authenticated client state, report real pro
  assert.match(transport,/client.set_dormant\(DormantMode::Soft\)/);
  assert.match(transport,/TorClientConfigBuilder::from_directories\(root.join\("state"\),root.join\("cache"\)\)/);
 });
+test('Explicit Tor browser verdict separates a missing body from a negative exit or exposed WebRTC',()=>{
+ const vm=require('node:vm');
+ const match=native.match(/r#"\(\(\)=>\{\s*if\(location\.protocol!==.*?\}\)\(\)"#/s);
+ assert.ok(match,'exact native diagnostic script');
+ const js=match[0].slice(3,-2);
+ const probe=(body,rtc=false,host='check.torproject.org')=>vm.runInNewContext(js,{
+   location:{protocol:'https:',host,pathname:'/api/ip'},
+   document:{body:{innerText:body}},
+   ...(rtc?{RTCPeerConnection:function(){}}:{})
+ });
+ assert.equal(probe('{"IsTor":true}'),3);
+ assert.equal(probe('{"IsTor":false}'),2);
+ assert.equal(probe('{"IsTor":true}',true),1);
+ assert.equal(probe('{"IsTor":false}',true),0);
+ assert.equal(probe(''),8);
+ assert.equal(probe('error document',true),9);
+ assert.equal(probe('{"IsTor":"true"}'),11);
+ assert.equal(probe('{"IsTor":true}',false,'example.com'),12);
+});

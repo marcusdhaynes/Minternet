@@ -4576,42 +4576,65 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                         && event.url().host_str()==Some("check.torproject.org")
                         && event.url().path()=="/api/ip"
                     {
-                        // An actual WebView2 child, isolated profile and
-                        // Arti-managed circuit must observe Tor Project's
-                        // exit verdict. Also ensure the WebRTC constructor
-                        // has been removed in this website's JS world.
+                        // Explicit CI probe only. Never trust a loaded URL
+                        // alone: inspect genuine JSON and the site's JS world.
+                        // Distinguish temporary/non-JSON content from a real
+                        // negative verdict; never retry or accept a negative.
                         let app=for_load.clone();
                         let label=view.label().to_string();
                         std::thread::spawn(move||{
-                            std::thread::sleep(Duration::from_millis(600));
-                            let handle=app.clone();
-                            let _=app.run_on_main_thread(move||{
-                                if let Some(site)=handle.get_webview(&label){
-                                    let marker=std::env::temp_dir().join(format!(
-                                        "minternet-tor-browser-{}.ok",std::process::id()));
-                                    let failure=std::env::temp_dir().join(format!(
-                                        "minternet-tor-browser-{}.failed",std::process::id()));
-                                    let _=site.eval_with_callback(r#"(()=>{
-                                        const raw=(document.body?.innerText||document.documentElement?.textContent||'').trim();
-                                        let data;
-                                        try{data=JSON.parse(raw)}catch{return 0}
-                                        const exit=data?.IsTor===true;
-                                        const noWebRTC=typeof RTCPeerConnection==='undefined' &&
-                                          typeof webkitRTCPeerConnection==='undefined';
-                                        return Number(exit)+2*Number(noWebRTC);
-                                      })()"#,move|result|{
-                                        // Never write/log the Tor exit IP.
-                                        let proof=result.trim().parse::<u8>().unwrap_or(0);
-                                        if proof==3{
-                                            let _=std::fs::write(&marker,
-                                                "PASS: real WebView2 Tor exit confirmed; WebRTC constructor blocked");
-                                        }else{
-                                            let _=std::fs::write(&failure,
-                                                format!("Tor site returned insufficient proof flags: {proof}"));
-                                        }
-                                    });
+                            let marker=std::env::temp_dir().join(format!(
+                                "minternet-tor-browser-{}.ok",std::process::id()));
+                            let failure=std::env::temp_dir().join(format!(
+                                "minternet-tor-browser-{}.failed",std::process::id()));
+                            for attempt in 0..5{
+                                std::thread::sleep(Duration::from_millis(600));
+                                let handle=app.clone();
+                                let label=label.clone();
+                                let (sender,reader)=std::sync::mpsc::sync_channel(1);
+                                let _=app.run_on_main_thread(move||{
+                                    if let Some(site)=handle.get_webview(&label){
+                                        let _=site.eval_with_callback(r#"(()=>{
+                                            if(location.protocol!=='https:'||location.host!=='check.torproject.org'||location.pathname!=='/api/ip')return 12;
+                                            const raw=(document.body?.innerText||document.documentElement?.textContent||'').trim();
+                                            const noWebRTC=typeof RTCPeerConnection==='undefined' &&
+                                              typeof webkitRTCPeerConnection==='undefined';
+                                            let data;
+                                            try{data=JSON.parse(raw)}catch{return noWebRTC?8:9}
+                                            if(typeof data?.IsTor!=='boolean')return 11;
+                                            const exit=data?.IsTor===true;
+                                            return Number(exit)+2*Number(noWebRTC);
+                                          })()"#,move|result|{
+                                            // Send only small fixed verdicts; never the body/IP.
+                                            let _=sender.send(result.trim().parse::<u8>().unwrap_or(13));
+                                        });
+                                    }
+                                });
+                                let proof=reader.recv_timeout(Duration::from_secs(4)).unwrap_or(13);
+                                if proof==3{
+                                    let _=std::fs::write(&marker,
+                                        "PASS: real WebView2 Tor exit confirmed; WebRTC constructor blocked");
+                                    return;
                                 }
-                            });
+                                // Retry only a missing/unparseable JSON body,
+                                // on the exact same Tor Project HTTPS page.
+                                // A bona fide negative exit or exposed WebRTC
+                                // in a verdict is an immediate hard failure.
+                                if matches!(proof,8|9)&&attempt<4{continue;}
+                                let category=match proof{
+                                    0=>"negative Tor verdict; WebRTC exposed",
+                                    1=>"positive Tor verdict; WebRTC exposed",
+                                    2=>"negative Tor verdict; WebRTC blocked",
+                                    8=>"non-JSON content; WebRTC blocked",
+                                    9=>"non-JSON content; WebRTC exposed",
+                                    11=>"JSON without boolean exit verdict",
+                                    12=>"unexpected page origin/path",
+                                    _=>"invalid or missing native evaluation result",
+                                };
+                                let _=std::fs::write(&failure,
+                                    format!("Tor WebView2 proof {proof}: {category}"));
+                                return;
+                            }
                         });
                     }
                     #[cfg(windows)]
