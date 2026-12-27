@@ -8,11 +8,17 @@
   const nonce='__MINTERNET_POPUP_NONCE__';
   if(!/^[0-9a-f]{64}$/.test(nonce))return;
   const apply=Reflect.apply, rawOpen=window.open, URLConstructor=URL;
-  const encode=encodeURIComponent, now=performance.now.bind(performance);
+  const encode=encodeURIComponent, stringify=JSON.stringify, now=performance.now.bind(performance);
+  const smoke='__MINTERNET_POPUP_SMOKE_TRACE__'==='enabled'&&location.origin==='https://example.com'&&!location.search;
   const random=crypto.getRandomValues.bind(crypto);
   const post=window===window.top&&window.chrome?.webview?.postMessage
     ?window.chrome.webview.postMessage.bind(window.chrome.webview):null;
   let gesture=null;
+  // Only the explicitly enabled disposable Windows fixture produces these
+  // small stage labels; no source text, target URLs or nonce is exposed.
+  function smokeStage(stage){
+    if(smoke&&post){try{post('minternet-popup-trace-v1:'+stringify({minternetPopupTrace:1,stage}));}catch{}}
+  }
   function canonical(address){
     try{
       if(address==null||address==='')return 'about:blank';
@@ -60,9 +66,14 @@
     if(!target||!record||record.used)return;
     record.used=true;
     if(post){
-      // A bound native WebView2 function takes an object, not arbitrary app
-      // IPC. The per-WebView secret is a lexical value, never a DOM property.
-      try{post({minternetPopupIntent:1,n:nonce,t:target,k:kind,p:record.proof});return;}catch{}
+      // Wry registers its own WebMessageReceived handler before Minternet.
+      // Its TryGetWebMessageAsString call rejects a posted object. Use a
+      // JSON string on the shared event transport (as the other native
+      // messaging bridges do), then parse it once in the dedicated receiver.
+      // The dedicated non-JSON wire prefix cannot be a Tauri IPC command;
+      // the one-use secret stays lexical.
+      try{post('minternet-popup-intent-v1:'+stringify({minternetPopupIntent:1,n:nonce,t:target,k:kind,p:record.proof}));smokeStage('sent-string');return;}
+      catch{smokeStage('string-send-error');}
     }
     // Portable fallback and cross-origin iframes: a reserved, non-loading
     // browser signal. The host always denies that pseudo-window and validates
@@ -83,7 +94,11 @@
   }
   function capture(event){
     gesture=null;
-    if(!realGesture(event))return;
+    if(!realGesture(event)){
+      if(event.isTrusted)smokeStage('trusted-capture-not-focused');
+      return;
+    }
+    smokeStage('trusted-capture');
     const path=typeof event.composedPath==='function'?event.composedPath():[event.target];
     const target=path.find(el=>el instanceof Element);
     if(!target)return;
@@ -94,6 +109,7 @@
       const address=canonical(link.href);
       if(!address||address==='about:blank')return;
       gesture={kind:'link',url:address,at:now(),proof:proof(),used:false};
+      smokeStage('link-classified');
       if(blankTarget(link)||event.ctrlKey||event.metaKey||event.shiftKey||event.button===1){
         sendIntent(address,'link',gesture);
       }
@@ -106,6 +122,7 @@
     const auth=authLabel.test(label)||(authPath.test(location.pathname)&&/^(?:continue|next|submit|verify)$/i.test(label));
     if(auth||openLabel.test(label)){
       gesture={kind:auth?'auth':'open',at:now(),proof:proof(),used:false};
+      smokeStage(auth?'auth-classified':'open-classified');
     }
   }
   window.addEventListener('click',capture,true);
@@ -117,6 +134,7 @@
       // is compared against the one real click captured before page handlers.
       const name=String(target??'').toLowerCase();
       const requested=canonical(address);
+      if(requested==='about:blank')smokeStage(gesture?'wrapper-auth-with-gesture':'wrapper-auth-no-gesture');
       if(!['_self','_parent','_top'].includes(name)&&requested&&gesture&&!gesture.used){
         const age=now()-gesture.at;
         if(age>=0&&age<=(gesture.kind==='auth'?3500:1200)){

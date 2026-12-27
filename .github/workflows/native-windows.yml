@@ -170,6 +170,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native download harness guard regression' }
           & ./tests/native-download-ci/run.ps1
       - name: Verify native media asset playback in actual Windows WebView2
+        id: native_local_media
         shell: pwsh
         run: |
           $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
@@ -267,6 +268,9 @@ jobs:
             Remove-Item Env:MINTERNET_TEST_BROWSER_PID -ErrorAction SilentlyContinue
           }
       - name: Verify live Stream mini-player with moving synthetic WebView2 video
+        # Both independent diagnostics run after exact EXE + local playback.
+        # The popup failure still fails the job and prevents publication.
+        if: ${{ !cancelled() && steps.native_download.conclusion == 'success' && steps.native_local_media.conclusion == 'success' && (steps.native_popup.conclusion == 'success' || steps.native_popup.conclusion == 'failure') }}
         shell: pwsh
         working-directory: .
         timeout-minutes: 3

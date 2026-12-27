@@ -39,7 +39,7 @@ setTimeout(()=>window.open('https://unrelated.invalid/timer','_blank'),250);
           }return super.observe(...args);}
         disconnect(){if(this.on){this.on=false;window.testActiveObservers--;}return super.disconnect();}
       };
-      window.chrome=window.chrome||{};window.chrome.webview={postMessage:data=>window.testMessages.push(data)};
+      window.chrome=window.chrome||{};window.chrome.webview={postMessage:data=>{if(typeof data!=='string')throw Error('Wry requires string');if(!data.startsWith('minternet-popup-intent-v1:'))throw Error('missing dedicated prefix');window.testMessages.push(JSON.parse(data.slice('minternet-popup-intent-v1:'.length)));}};
       window.open=(...args)=>{window.testOpens.push(args);return null;};
     `+blocker});
     await page.goto('http://127.0.0.1:'+server.address().port);

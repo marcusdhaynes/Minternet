@@ -226,7 +226,9 @@ pub fn new_gate()->ViewGate{
 }
 pub fn init_script(gate:&ViewGate)->String{
     let nonce=gate.lock().map(|g|g.nonce.clone()).unwrap_or_default();
-    include_str!("../../../../ui/site-popup-blocker.js").replace("__MINTERNET_POPUP_NONCE__",&nonce)
+    include_str!("../../../../ui/site-popup-blocker.js")
+        .replace("__MINTERNET_POPUP_NONCE__",&nonce)
+        .replace("__MINTERNET_POPUP_SMOKE_TRACE__",if smoke_active(){"enabled"}else{"disabled"})
 }
 pub fn receive_signal(gate:&ViewGate,url:&Url){
     if !is_signal(url)||url.scheme()!="https"||url.path()!="/permit"||url.as_str().len()>MAX_TARGET*3{return;}
@@ -249,6 +251,26 @@ pub fn allow(gate:&ViewGate,policy:&Policy,opener:&str,target:&Url,auth_candidat
     gate.lock().map(|mut g|g.route(policy,opener,target,auth_candidate,Instant::now())).unwrap_or(false)
 }
 
+// WebView2 wraps a posted string in JSON quotes in WebMessageAsJson.
+// Wry's earlier IPC listener uses TryGetWebMessageAsString, so require that
+// exact representation. The dedicated non-JSON prefix prevents the message
+// being confused with a general Tauri command. Accept only the exact scheme
+// and shape below, not unprefixed, recursive, object or command envelopes.
+fn decode_web_message(body:&str)->Option<Value>{
+    if body.len()>MAX_TARGET*3+2048{return None;}
+    let wire=serde_json::from_str::<String>(body).ok()?;
+    let (payload,intent)=if let Some(p)=wire.strip_prefix("minternet-popup-intent-v1:"){(p,true)}
+        else if let Some(p)=wire.strip_prefix("minternet-popup-trace-v1:"){(p,false)}
+        else{return None;};
+    let value:Value=serde_json::from_str(payload).ok()?;
+    let object=value.as_object()?;
+    if intent{
+        if object.len()!=5||value.get("minternetPopupIntent").and_then(Value::as_u64)!=Some(1)||
+            !["n","t","k","p"].iter().all(|key|value.get(*key).and_then(Value::as_str).is_some()){return None;}
+    }else if object.len()!=2||value.get("minternetPopupTrace").and_then(Value::as_u64)!=Some(1)||
+        value.get("stage").and_then(Value::as_str).is_none(){return None;}
+    Some(value)
+}
 #[cfg(windows)]
 pub fn attach(view:&tauri::Webview,gate:ViewGate){
     use windows::core::{PWSTR,BOOL};
@@ -281,8 +303,17 @@ pub fn attach(view:&tauri::Webview,gate:ViewGate){
             if unsafe{args.WebMessageAsJson(&mut raw)}.is_err(){return Ok(());}
             let body=unsafe{raw.to_string().unwrap_or_default()};
             if !raw.is_null(){unsafe{windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast()));}}
-            if body.len()>MAX_TARGET+1024{return Ok(());}
-            let Ok(value)=serde_json::from_str::<Value>(&body)else{return Ok(());};
+            let Some(value)=decode_web_message(&body)else{return Ok(());};
+            if smoke_active()&&value.get("minternetPopupTrace").and_then(Value::as_u64)==Some(1){
+                if let Some(stage)=value.get("stage").and_then(Value::as_str){
+                    if matches!(stage,"trusted-capture"|"trusted-capture-not-focused"|"link-classified"|
+                        "auth-classified"|"open-classified"|"wrapper-auth-with-gesture"|"wrapper-auth-no-gesture"|
+                        "sent-string"|"string-send-error"){
+                        smoke_trace("document",stage);
+                    }
+                }
+                return Ok(());
+            }
             if value.get("minternetPopupIntent").and_then(Value::as_u64)!=Some(1){return Ok(());}
             let (Some(n),Some(t),Some(k),Some(p))=(value["n"].as_str(),value["t"].as_str(),value["k"].as_str(),value["p"].as_str())else{return Ok(());};
             if let Ok(mut g)=other.lock(){
@@ -307,6 +338,20 @@ mod tests {
     fn url(s:&str)->Url{Url::parse(s).unwrap()}
     const NONCE:&str="n";
     const PROOF:&str="0123456789abcdef0123456789abcdef";
+    #[test] fn wry_shared_event_decodes_only_versioned_exact_string(){
+        let object=json!({"minternetPopupIntent":1,"t":"https://example.com/","n":"test","k":"link","p":"proof"});
+        let envelope=|value:&Value|serde_json::to_string(&format!("minternet-popup-intent-v1:{value}")).unwrap();
+        let wire=envelope(&object);
+        assert_eq!(decode_web_message(&wire),Some(object.clone()));
+        assert!(decode_web_message(&object.to_string()).is_none());
+        assert!(decode_web_message(&serde_json::to_string(&object.to_string()).unwrap()).is_none());
+        assert!(decode_web_message(&serde_json::to_string(&wire).unwrap()).is_none());
+        let mut wrong=object.clone();wrong["n"]=json!(5);
+        assert!(decode_web_message(&envelope(&wrong)).is_none());
+        let mut command=object;command["cmd"]=json!("browser_action");
+        assert!(decode_web_message(&envelope(&command)).is_none());
+        assert!(decode_web_message("null").is_none());
+    }
     #[test] fn spontaneous_and_click_triggered_unrelated_popups_are_denied(){
         let p=Policy::default();let mut g=Gate::new(NONCE.into());let now=Instant::now();
         let advertised=url("https://ad.example/");

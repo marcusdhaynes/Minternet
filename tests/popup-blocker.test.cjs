@@ -22,7 +22,7 @@ function harness({crossFrame=false}={}){
   }
   const document={hasFocus:()=>true,querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},removeEventListener(){}};
   const window={open(...args){opens.push(args);return null;},addEventListener(k,fn){handlers[k]=fn;},
-    removeEventListener(){},chrome:{webview:{postMessage(data){messages.push({...data});}}}};
+    removeEventListener(){},chrome:{webview:{postMessage(data){assert.equal(typeof data,'string','Wry TryGetWebMessageAsString requires string messages');assert.ok(data.startsWith('minternet-popup-intent-v1:'));messages.push(JSON.parse(data.slice('minternet-popup-intent-v1:'.length)));}}}};
   window.top=crossFrame?{}:window;
   const sandbox={window,document,location:new URL('https://video.example/'),Element,
     URL,performance:{now:()=>t},crypto:{getRandomValues(a){a.fill(++seed);return a;}},
@@ -102,6 +102,9 @@ test('Native popup policy precedes ordinary tab and OAuth popup routes; trusted 
   assert.match(main,/if webview.label\(\)!="chrome"\{return Err\("Popup settings/);
   assert.match(native,/args.IsUserInitiated\(&mut initiated\)/);
   assert.match(native,/g.record_native\(&target,initiated.as_bool\(\),Instant::now\(\)\)/);
+  assert.match(native,/decode_web_message\(&body\)/);
+  assert.match(native,/TryGetWebMessageAsString/);
+  assert.match(read('ui/site-popup-blocker.js'),/post\('minternet-popup-intent-v1:'\+stringify\(\{minternetPopupIntent:1/);
   assert.match(native,/self.intent.take\(\)/);assert.match(native,/Mode::Strong=>intentional/);
   assert.match(native,/Mode::Standard=>native==Some\(true\)\|\|intentional/);
   assert.match(native,/popup-blocker\.v1\.json/);
