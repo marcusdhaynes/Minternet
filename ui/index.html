@@ -30,6 +30,7 @@
   <script src="./find-page.js" defer></script>
   <script src="./chrome-tools.js" defer></script>
   <script src="./browser-settings.js" defer></script>
+  <script src="./popup-settings.js" defer></script>
   <script src="./render-compat-ui.js" defer></script>
   <script src="./volume-ui.js" defer></script>
   <script src="./media-launch.js" defer></script>
@@ -53,6 +54,17 @@
   <script src="./updates.js" defer></script>
 </head>
 <body>
+  <section id="mediaLaunchPanel" class="media-launch-panel" role="dialog" aria-label="Open Media" hidden>
+    <div class="media-launch-choices">
+      <button type="button" id="mediaLaunchLocal">Local</button>
+      <button type="button" id="mediaLaunchStream">Stream</button>
+    </div>
+    <div id="mediaStreamChoices" hidden>
+      <small id="mediaStreamHint" role="status">Choose a playing video. Audio remains on its source tab.</small>
+      <div id="mediaStreamTabs"></div>
+    </div>
+  </section>
+
   <section id="startupCurtain" class="startup-curtain" role="status" aria-live="polite"
     aria-label="Restoring Last Tab" aria-hidden="true">
     <div class="startup-curtain-content">
@@ -140,7 +152,7 @@
       </div>
       <div class="toolbar-actions"><span id="nativeExtensionButtons" class="native-extension-buttons"></span>
         <button id="mediaPlayerButton" class="icon-btn media-player-launch" type="button"
-          title="Open Local Audio or Video File" aria-label="Open Local Audio or Video File">
+          title="Open Local or Streaming Media" aria-label="Open Local or Streaming Media" aria-haspopup="dialog" aria-expanded="false" aria-controls="mediaLaunchPanel">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" aria-hidden="true">
             <rect x="2.5" y="4.5" width="19" height="15" rx="3"/>
             <path d="m10 9 6 3-6 3Z" fill="currentColor" stroke="none"/>
@@ -269,6 +281,29 @@
           <input id="tabLimit" type="number" inputmode="numeric" min="0" max="1000000" step="1" value="0" aria-label="Maximum number of tabs, zero for unlimited">
           <button id="tabLimitSave" type="button">Save</button>
         </div>
+      </section>
+      <section class="browser-path-setting" id="popupBlockerSettings" aria-label="Popup Blocker">
+        <label class="auto-unload-setting" for="popupBlockerMode"><span><strong>Popup Protection</strong>
+          <small>Built in; no extension. Strong blocks unexpected new windows and tabs, including click-triggered popups. Intentional links and sign-in windows remain available.</small></span>
+          <select id="popupBlockerMode">
+            <option value="strong" selected>Strong (Recommended)</option>
+            <option value="standard">Standard (User gestures)</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <label class="auto-unload-setting" for="popupBlockerVideoControls"><span><strong>Protect Video Controls</strong>
+          <small>In Strong mode, ignore empty invisible new-window links placed over already-playable video. Doesn't hide visible controls or consent prompts.</small></span>
+          <input id="popupBlockerVideoControls" type="checkbox" checked>
+        </label>
+        <label for="popupBlockerAllowedHosts"><strong>Allowed websites</strong><small>Exact hosts only, separated by spaces or new lines. Example: example.com. These sites use the original new-window behavior.</small></label>
+        <div class="browser-path-actions">
+          <textarea id="popupBlockerAllowedHosts" rows="3" maxlength="8192" spellcheck="false" autocomplete="off" aria-label="Exact website hosts allowed to open popups"></textarea>
+        </div>
+        <div class="browser-path-actions">
+          <button id="popupBlockerSave" type="button">Save Popup Settings</button>
+          <button id="popupBlockerReset" type="button">Restore Defaults</button>
+        </div>
+        <small id="popupBlockerStatus" aria-live="polite">Strong protection on by default.</small>
       </section>
       <section class="browser-path-setting" id="privateLoginSettings" aria-label="Private Tab Login Sessions">
         <label class="auto-unload-setting" for="privateLoginSharing">

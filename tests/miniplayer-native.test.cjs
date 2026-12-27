@@ -22,44 +22,53 @@ test('media toolbar uses the native Windows Open File dialog on a normal button 
   assert.match(cargo,/tauri-plugin-dialog = "2"/);
   new vm.Script(launcher);
 });
-test('click calls native IPC exactly once and cancel leaves the player closed',async()=>{
-  const src=read('ui/media-launch.js');
-  const handlers={},calls=[];
-  const button={
-    disabled:false,
-    setAttribute(){},removeAttribute(){},
-    addEventListener(name,handler){handlers[name]=handler}
-  };
-  const fakeWindow={__TAURI__:{core:{invoke:async(name,payload)=>{
-    calls.push({name,payload});
-    return {ok:true,cancelled:true};
-  }}}};
-  const fakeDocument={getElementById:id=>id==='mediaPlayerButton'?button:null};
-  vm.runInNewContext(src,{window:fakeWindow,document:fakeDocument,setTimeout:()=>{}});
-  assert.equal(typeof handlers.click,'function');
-  await handlers.click();
-  assert.equal(calls.length,1);
-  assert.equal(calls[0].name,'browser_action');
-  assert.equal(calls[0].payload.name,'media-player-pick');
-  assert.equal(button.disabled,false);
+function launchHarness(invoke){
+  const ids=['mediaPlayerButton','mediaLaunchPanel','mediaLaunchLocal','mediaLaunchStream','mediaStreamChoices','mediaStreamHint','mediaStreamTabs','minternetMediaStatus'];
+  const nodes={};
+  function node(){return {hidden:true,disabled:false,handlers:{},style:{},dataset:{},children:[],textContent:'',
+    addEventListener(n,fn){this.handlers[n]=fn;},setAttribute(){},removeAttribute(){},focus(){},
+    getBoundingClientRect(){return {bottom:15,right:40}},contains(){return false;},
+    appendChild(n){this.children.push(n)},replaceChildren(){this.children=[];},offsetWidth:240};}
+  for(const id of ids)nodes[id]=node();
+  const fakeWindow={innerWidth:500,addEventListener(){},__TAURI__:{core:{invoke}}};
+  const document={getElementById:id=>nodes[id],addEventListener(){},createElement:node,body:node()};
+  vm.runInNewContext(read('ui/media-launch.js'),{window:fakeWindow,document,setTimeout:()=>{}});
+  return nodes;
+}
+test('media button offers Local and Stream; Local invokes exactly the previous native OS picker once',async()=>{
+  const calls=[],nodes=launchHarness(async(name,payload)=>{calls.push({name,payload});return {ok:true,cancelled:true};});
+  nodes.mediaPlayerButton.handlers.click();
+  assert.equal(nodes.mediaLaunchPanel.hidden,false);
+  assert.equal(calls.every(c=>c.payload.name==='media-launch-overlay'),true);
+  await nodes.mediaLaunchLocal.handlers.click();
+  assert.equal(calls.filter(c=>c.payload.name==='media-player-pick').length,1);
+  assert.equal(nodes.mediaLaunchPanel.hidden,true);
+  assert.equal(nodes.mediaPlayerButton.disabled,false);
 });
 test('errors from the native Windows dialog are visible to the user',async()=>{
-  const src=read('ui/media-launch.js');
-  const handlers={};
-  const button={disabled:false,setAttribute(){},removeAttribute(){},
-    addEventListener(n,fn){handlers[n]=fn}};
-  const message={id:'minternetMediaStatus',textContent:'',hidden:true};
-  const root={
-    getElementById:id=>id==='mediaPlayerButton'?button:id==='minternetMediaStatus'?message:null
-  };
-  const fakeWindow={__TAURI__:{core:{invoke:async()=>{
-    throw new Error('Windows file picker failed');
-  }}}};
-  vm.runInNewContext(src,{window:fakeWindow,document:root,setTimeout:()=>{}});
-  await handlers.click();
-  assert.match(message.textContent,/Windows file picker failed/);
-  assert.equal(message.hidden,false);
-  assert.equal(button.disabled,false);
+  const nodes=launchHarness(async(name,payload)=>{
+    if(payload.name==='media-player-pick')throw Error('Windows file picker failed');
+    return {ok:true};
+  });
+  nodes.mediaPlayerButton.handlers.click();
+  await nodes.mediaLaunchLocal.handlers.click();
+  assert.match(nodes.minternetMediaStatus.textContent,/Windows file picker failed/);
+  assert.equal(nodes.minternetMediaStatus.hidden,false);
+});
+test('Stream lists playing normal tabs and starts only the chosen tab',async()=>{
+  const calls=[],nodes=launchHarness(async(name,payload)=>{
+    calls.push(payload);
+    if(payload.name==='stream-media-list')return {ok:true,tabs:[{id:31,title:'Synthetic video A'},{id:32,title:'Synthetic video B'}]};
+    return {ok:true};
+  });
+  nodes.mediaPlayerButton.handlers.click();
+  await nodes.mediaLaunchStream.handlers.click();
+  assert.equal(nodes.mediaStreamTabs.children.length,2);
+  assert.equal(nodes.mediaStreamTabs.children[1].textContent,'Synthetic video B');
+  await nodes.mediaStreamTabs.children[1].handlers.click();
+  const starts=calls.filter(c=>c.name==='stream-media-start');
+  assert.equal(starts.length,1);assert.equal(starts[0].value.id,32);
+  assert.equal(calls.some(c=>c.name==='media-player-pick'),false);
 });
 test('native path picker gives scoped byte-range media URL, without file copies',()=>{
   const rust=read('native/desktop/src-tauri/src/main.rs');

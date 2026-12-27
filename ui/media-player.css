@@ -82,3 +82,8 @@ body[data-mode="audio"] #subtitleToggle,body[data-mode="audio"] #fullscreenToggl
   .player-action-row{height:23px;}
   .subtitle-overlay{bottom:52px;font-size:11px;}
 }
+
+/* The source tab owns stream play/pause, seeking and audio. Only window
+   movement, resize, close and fullscreen are applicable to a live mirror. */
+.live-stream .player-seek-row,.live-stream #togglePlayback,.live-stream #subtitleToggle{display:none!important}
+#liveStreamBadge{font-size:9px;line-height:1.1;color:#f5e5da;white-space:nowrap}

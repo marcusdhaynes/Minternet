@@ -2889,3 +2889,16 @@ html.minternet-startup-armed .startup-curtain{
 .tabs .tab.pinned-tab:hover .tab-choose {flex:1 1 auto;min-width:0;justify-content:flex-start;gap:3px;}
 .tabs .tab.pinned-tab:hover .tab-text {display:block!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 @media(prefers-reduced-motion:reduce){.tabs .tab.pinned-tab{transition:none;}}
+
+.media-launch-panel{position:fixed;z-index:10080;width:245px;max-width:calc(100vw - 8px);padding:7px;border:1px solid #655f80;border-radius:7px;background:#20222f;color:#e9e6f5;box-shadow:0 6px 24px #0008}
+.media-launch-panel[hidden],#mediaStreamChoices[hidden]{display:none!important}
+.media-launch-choices{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.media-launch-panel button{width:100%;padding:7px;border:1px solid #635d7c;border-radius:5px;color:inherit;background:#353549;cursor:pointer;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.media-launch-panel button:hover:not(:disabled){background:#555471}
+.media-launch-panel button:disabled{opacity:.55;cursor:wait}
+#mediaStreamChoices{margin-top:8px;display:grid;gap:6px}
+#mediaStreamHint{line-height:1.35}
+#mediaStreamTabs{display:grid;gap:4px;max-height:230px;overflow-y:auto}
+#mediaStreamTabs button{text-align:left}
+/* Native popup preferences share standard browser setting styling. */
+#popupBlockerAllowedHosts{width:100%;box-sizing:border-box;resize:vertical;min-height:50px;color:inherit;background:#192235;border:1px solid #53617d;border-radius:5px;padding:6px;font:inherit}

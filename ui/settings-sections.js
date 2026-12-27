@@ -164,6 +164,8 @@
   const imports=section('Import & Export',userData);
   move(imports,'importBookmarksFile','.bookmark-import-settings');
   move(imports,'importPasswords','.credential-import-settings');
+  const popups=section('Popup Blocker');
+  move(popups,'popupBlockerSettings');
   const privacy=section('Privacy & History');
   move(privacy,'privateLoginSettings');
   move(privacy,'historyManagerOpen');

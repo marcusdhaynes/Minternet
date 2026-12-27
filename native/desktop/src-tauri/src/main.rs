@@ -12,6 +12,7 @@ mod media_devices;
 mod extension_companion;
 mod site_fullscreen;
 mod site_video_resume;
+mod stream_media;
 mod marmalade_watch;
 #[cfg(windows)]
 mod mnemosyne_import;
@@ -31,6 +32,7 @@ mod portable_updater;
 mod session_lifecycle;
 mod session_persistence;
 mod auth_popup;
+mod popup_blocker;
 mod passkey_support;
 #[cfg(any(windows,target_os="linux"))]
 mod tor_transport;
@@ -938,10 +940,11 @@ struct LayoutCache {
     // Downloads own their native surface lifetime independently of generic
     // popup dismissals, including asynchronous autofill/history commands.
     downloads_overlay_open: bool,
+    media_overlay_open: bool,
 }
 impl LayoutCache {
     fn any_overlay_open(&self)->bool {
-        self.overlay_open || self.downloads_overlay_open
+        self.overlay_open || self.downloads_overlay_open || self.media_overlay_open
     }
 }
 #[cfg(test)]
@@ -4001,6 +4004,9 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     let for_navigation = app.clone();
     let for_title = app.clone();
     let for_popup = app.clone();
+    let popup_gate=popup_blocker::new_gate();
+    let popup_route_gate=popup_gate.clone();
+    let popup_navigation_gate=popup_gate.clone();
     let for_download=app.clone();
     // Leave HTML5 drag-and-drop owned by WebView2. Tauri's default native
     // DragDropEvent handler replaces WebView2's Windows IDropTarget and
@@ -4085,7 +4091,6 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
         .initialization_script(include_str!("../../../../ui/audio-gain.js"))
         .initialization_script(include_str!("../../../../ui/site-media-bridge.js"))
         .initialization_script(include_str!("../../../../ui/site-fullscreen-bridge.js"))
-        .initialization_script(include_str!("../../../../ui/site-download-links.js"))
         // A remote page never receives native commands. This reserved
         // non-loading popup URL is a narrowly scoped Ctrl+F signal that
         // the native new-window handler consumes without navigating.
@@ -4117,6 +4122,8 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
               ['https://minternet-autofill.invalid/__retry','_blank']);
           },true);
         })();"#)
+        .initialization_script_for_all_frames(popup_blocker::init_script(&popup_gate))
+        .initialization_script(include_str!("../../../../ui/site-download-links.js"))
         // Honor Ctrl/Cmd + plus/minus and Ctrl + mouse-wheel when focus is
         // inside the actual website WebView, not just the browser toolbar.
         .zoom_hotkeys_enabled(true)
@@ -4124,6 +4131,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
         // must actually load before its first HTTPS navigation. Ordinary HTTP
         // is legitimate browser content but remains visibly marked insecure.
         .on_navigation(move |url| {
+            popup_blocker::clear(&popup_navigation_gate);
             if !tor && url.host_str().is_some_and(|host|host.to_ascii_lowercase().ends_with(".onion")) {
                 return false;
             }
@@ -4138,6 +4146,17 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                     "minternet-auth-popup-{}.ok",std::process::id()));
                 let _=std::fs::write(marker,
                     "PASS: child WebView2 window sent a message through its real window.opener and closed");
+                return false;
+            }
+            if std::env::args().any(|a|a=="--minternet-auth-popup-smoke") &&
+                url.host_str()==Some("minternet-popup-probe.invalid") &&
+                url.path()=="/media-result" && url.scheme()=="https" {
+                let proof=url.query_pairs().any(|(k,v)|k=="ok"&&v=="true");
+                let count=for_navigation.state::<Mutex<Browser>>().lock().map(|b|b.tabs.len()).unwrap_or(0);
+                let ok=proof&&count==1;
+                let marker=std::env::temp_dir().join(format!("minternet-popup-{}-playback.{}",std::process::id(),
+                    if ok{"ok"}else{"failed"}));
+                let _=std::fs::write(marker,format!("Genuine playback, transparent overlay bypass and retained site controls: {proof}; native tabs: {count}"));
                 return false;
             }
             if std::env::args().any(|a|a=="--minternet-passkey-smoke") &&
@@ -4246,6 +4265,10 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
             }
         })
         .on_new_window(move |url, _features| {
+            if popup_blocker::is_signal(&url){
+                popup_blocker::receive_signal(&popup_route_gate,&url);
+                return NewWindowResponse::Deny;
+            }
             if url.host_str()==Some("minternet-mnemosyne.invalid"){
                 #[cfg(windows)]
                 if !private && !tor && !secret && url.scheme()=="https" && url.path()=="/__import" {
@@ -4337,6 +4360,24 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                     .map(|tab|tab.url.clone())).unwrap_or_default();
             // A popup inheriting an ordinary profile could bypass Tor.
             if tor{return NewWindowResponse::Deny;}
+            // Built-in navigation policy, independent of installed extensions.
+            // Destination and intended action are checked before either the
+            // managed opener-preserving popup or ordinary background tab.
+            let policy=popup_blocker::policy(&for_popup);
+            if !popup_blocker::allow(&popup_route_gate,&policy,&opener_url,&url,
+                auth_popup::preserve_opener(&opener_url,&url)){
+                popup_blocker::note_blocked(&for_popup,private||secret);
+                // CI-only markers are written after the real production gate
+                // denies a synthetic target. No fake permission or response.
+                if std::env::args().any(|a|a=="--minternet-auth-popup-smoke") &&
+                    url.scheme()=="https"&&url.host_str()==Some("minternet-blocked-probe.invalid") &&
+                    matches!(url.path(),"/automatic"|"/media") {
+                    let name=url.path().trim_start_matches('/');
+                    let marker=std::env::temp_dir().join(format!("minternet-popup-{}-{name}.ok",std::process::id()));
+                    let _=std::fs::write(marker,"Native popup route denied");
+                }
+                return NewWindowResponse::Deny;
+            }
             if auth_popup::preserve_opener(&opener_url,&url){
                 // A managed Tauri popup receives the opener's WebView2
                 // environment via window_features. That gives window.open
@@ -4472,6 +4513,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                 }
                 if matches!(event.event(), PageLoadEvent::Finished) {
                     media_devices::apply(&for_load,id,event.url().as_str(),private);
+                    popup_blocker::apply_overlay(&view,&popup_blocker::policy(&for_load),event.url().as_str());
                     #[cfg(windows)]
                     if tor && std::env::args().any(|a|a=="--minternet-tor-browser-smoke")
                         && event.url().scheme()=="https"
@@ -4859,28 +4901,76 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                           location.assign('https://minternet-cookie-probe.invalid/__complete?stage=check&ok='+ok);
                         })();"#);
                     }
-                    // CI: prove that an OAuth-style bootstrap popup retains
-                    // window.opener and can send a real postMessage to its site.
+                    // Isolated smoke: actual OS pointer clicks on a synthetic
+                    // video action, sign-in button and ordinary target=_blank
+                    // link. No remote media or arbitrary real user profile.
                     if event.url().host_str()==Some("example.com") &&
                         std::env::args().any(|a|a=="--minternet-auth-popup-smoke") {
-                        let _=view.eval(r#"(function(){
-                          let child=null;
-                          window.addEventListener('message',event=>{
-                            if(event.source===child&&event.data?.minternetAuthProof===true){
-                              let attempts=0;
-                              const closeCheck=setInterval(()=>{
-                                if(child.closed){
-                                  clearInterval(closeCheck);
-                                  location.assign('https://minternet-auth-probe.invalid/__ok');
-                                }else if(++attempts>=100){clearInterval(closeCheck);}
-                              },100);
-                            }
-                          });
-                          setTimeout(()=>{
-                            child=window.open('about:blank','minternet-auth-smoke',
-                              'width=480,height=600');
-                          },250);
-                        })();"#);
+                        if event.url().query()==Some("minternet-popup-proof=1"){
+                            let ok=for_load.state::<Mutex<Browser>>().lock().map(|b|
+                                b.tabs.len()==2&&b.tabs.iter().any(|t|t.id==id&&t.opener_id.is_some())).unwrap_or(false);
+                            let marker=std::env::temp_dir().join(format!("minternet-popup-{}-link.{}",std::process::id(),
+                                if ok{"ok"}else{"failed"}));
+                            let _=std::fs::write(marker,"Actual deliberate cross-window link reached background WebView");
+                        }else if event.url().query().is_none() {
+                            let _=view.eval(r#"(function(){
+                              if(document.getElementById('popup-proof-fixture'))return;
+                              const root=document.createElement('main');root.id='popup-proof-fixture';
+                              root.style.cssText='position:relative;padding:18px;background:white;color:black;z-index:10;font:18px sans-serif';
+                              const button=(text,handler)=>{const b=document.createElement('button');
+                                b.textContent=text;b.style.cssText='display:block;padding:10px;margin:12px 0';
+                                b.addEventListener('click',handler);root.append(b);return b;};
+                              document.body.prepend(root);
+                              const container=document.createElement('div');
+                              container.style.cssText='position:relative;width:320px;height:180px';
+                              const video=document.createElement('video');video.controls=true;video.muted=true;
+                              video.style.cssText='width:320px;height:180px;background:#111';
+                              const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180;
+                              const ctx=canvas.getContext('2d');let n=0;
+                              const draw=()=>{ctx.fillStyle='black';ctx.fillRect(0,0,320,180);ctx.fillStyle='blue';
+                                ctx.fillRect((n++*5)%300,35,20,30);requestAnimationFrame(draw);};draw();
+                              video.srcObject=canvas.captureStream(20);container.append(video);
+                              const trap=document.createElement('a');trap.target='_blank';
+                              trap.href='https://minternet-blocked-probe.invalid/media';trap.style.cssText=
+                                'position:absolute;inset:0;opacity:0;z-index:3';container.append(trap);root.append(container);
+                              button('Play synthetic video',async event=>{
+                                if(!event.isTrusted)return;
+                                // User initiated at OS level, but media controls
+                                // are not deliberate navigation actions.
+                                const surprise=window.open('https://minternet-blocked-probe.invalid/media','_blank');
+                                try{await video.play();}catch{}
+                                setTimeout(()=>{
+                                  const ok=video.currentTime>0&&!video.paused&&video.controls&&
+                                    getComputedStyle(trap).pointerEvents==='none'&&
+                                    document.elementFromPoint(160+container.getBoundingClientRect().left,
+                                      70+container.getBoundingClientRect().top)===video;
+                                  location.assign('https://minternet-popup-probe.invalid/media-result?ok='+ok);
+                                },1800);
+                              });
+                              let child=null;
+                              window.addEventListener('message',event=>{
+                                if(event.source===child&&event.data?.minternetAuthProof===true){
+                                  let attempts=0;
+                                  const closeCheck=setInterval(()=>{
+                                    if(child.closed){
+                                      clearInterval(closeCheck);
+                                      location.assign('https://minternet-auth-probe.invalid/__ok');
+                                    }else if(++attempts>=100){clearInterval(closeCheck);}
+                                  },100);
+                                }
+                              });
+                              button('Sign in to synthetic test',event=>{
+                                if(!event.isTrusted)return;
+                                child=window.open('about:blank','minternet-auth-smoke','width=480,height=600');
+                              });
+                              const link=document.createElement('a');link.target='_blank';
+                              link.href='https://example.com/?minternet-popup-proof=1';
+                              link.textContent='Open deliberate test link';link.style.cssText='display:block;padding:10px;margin:12px';
+                              root.append(link);
+                              // Timer popup deliberately has no user activation.
+                              setTimeout(()=>window.open('https://minternet-blocked-probe.invalid/automatic','_blank'),400);
+                            })();"#);
+                        }
                     }
                     // CI: live HTTPS WebView2 capability check, no user
                     // enrollment, fake private keys or synthesized assertions.
@@ -4975,6 +5065,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     // instead of guessing /favicon.ico like the old toolbar did.
     #[cfg(windows)]
     attach_browser_favicon(app,id,&created);
+    popup_blocker::attach(&created,popup_gate);
     media_devices::attach(app,id,&created,private);
     site_fullscreen::attach(app,id,&created);
     #[cfg(windows)]
@@ -6305,7 +6396,7 @@ fn check_idle_tabs(app:&tauri::AppHandle, minutes:u64) -> Result<(),String>{
         let active=b.active_id;
         let now=Instant::now();
         b.tabs.iter_mut().filter_map(|tab|{
-            if tab.id==active || split.contains(&tab.id) ||
+            if tab.id==active || split.contains(&tab.id) || stream_media::pins_tab(app,tab.id) ||
                 tab.loading || tab.audio_playing || tab.checking_unload || tab.url==HOME ||
                 google_session_page(&tab.url) {
                 return None;
@@ -6346,7 +6437,7 @@ fn check_idle_tabs(app:&tauri::AppHandle, minutes:u64) -> Result<(),String>{
                     if let Some(tab)=b.tabs.iter_mut().find(|t|t.id==id){
                         tab.checking_unload=false;
                         if eligible && !is_active && !split_visible && !tab.loading &&
-                            !tab.audio_playing && tab.view.as_deref()==Some(captured.as_str()) &&
+                            !stream_media::pins_tab(&handle,id) && !tab.audio_playing && tab.view.as_deref()==Some(captured.as_str()) &&
                             tab.inactive_since==Some(since) &&
                             !google_session_page(&tab.url) &&
                             Instant::now().duration_since(since)>=idle {
@@ -6615,21 +6706,10 @@ fn minternet_transcode_file(ffmpeg:std::ffi::OsString,path:&std::path::Path,
     Err("FFmpeg did not produce playable media".into())
 }
 
-fn open_local_media(app:&tauri::AppHandle,selected:&std::path::Path,smoke:bool)
-    ->Result<Value,String>{
-    let path=std::fs::canonicalize(selected)
-        .map_err(|e|format!("Unable to open selected media file: {e}"))?;
-    if !std::fs::metadata(&path).map_err(|e|e.to_string())?.is_file(){
-        return Err("Select a file, not a directory".into());
-    }
-    // Scope starts empty and is expanded only for paths the user picked.
-    // Media streams from disk with byte ranges; no multi-GB JS Blob copy.
-    app.state::<tauri::scope::Scopes>().allow_file(&path).map_err(|e|e.to_string())?;
-    *app.state::<LocalMediaPath>().0.lock().map_err(|e|e.to_string())?=Some(path.clone());
-    let player=if let Some(existing)=app.get_webview_window("minternet-media-player"){
-        existing
-    }else{
-        WebviewWindowBuilder::new(
+// A single existing floating player is shared by local files and live tab preview.
+fn floating_media_player(app:&tauri::AppHandle)->Result<tauri::WebviewWindow,String>{
+    if let Some(existing)=app.get_webview_window("minternet-media-player"){return Ok(existing);}
+    let player=WebviewWindowBuilder::new(
                 app,"minternet-media-player",
                 WebviewUrl::App("media-player.html".into()))
             .title("Minternet Local Media Player")
@@ -6643,8 +6723,29 @@ fn open_local_media(app:&tauri::AppHandle,selected:&std::path::Path,smoke:bool)
             .always_on_top(true)
             .skip_taskbar(true)
             .visible(false)
-            .build().map_err(|e|format!("Unable to open floating media player: {e}"))?
-    };
+            .build().map_err(|e|format!("Unable to open floating media player: {e}"))?;
+    // Closing by the OS or application also releases the capture source.
+    let handle=app.clone();
+    player.on_window_event(move|event|{
+        if matches!(event,tauri::WindowEvent::Destroyed){stream_media::stop(&handle,None);}
+    });
+    Ok(player)
+}
+fn open_local_media(app:&tauri::AppHandle,selected:&std::path::Path,smoke:bool)
+    ->Result<Value,String>{
+    let path=std::fs::canonicalize(selected)
+        .map_err(|e|format!("Unable to open selected media file: {e}"))?;
+    if !std::fs::metadata(&path).map_err(|e|e.to_string())?.is_file(){
+        return Err("Select a file, not a directory".into());
+    }
+    // Scope starts empty and is expanded only for paths the user picked.
+    // Media streams from disk with byte ranges; no multi-GB JS Blob copy.
+    app.state::<tauri::scope::Scopes>().allow_file(&path).map_err(|e|e.to_string())?;
+    let stream_state=app.state::<stream_media::StreamState>();
+    let _transition=stream_state.transition.lock().map_err(|e|e.to_string())?;
+    stream_media::stop(app,None);
+    *app.state::<LocalMediaPath>().0.lock().map_err(|e|e.to_string())?=Some(path.clone());
+    let player=floating_media_player(app)?;
     let url=player.convert_file_src(&path,None).map_err(|e|e.to_string())?;
     let name=path.file_name().map(|s|s.to_string_lossy().to_string())
         .unwrap_or_else(||"Local Media".into());
@@ -6738,6 +6839,11 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             .take(180).collect::<String>();
         let _=std::fs::write(marker,format!("Tor WebView verification failed: {detail}"));
         return Ok(json!({"ok":true}));
+    }
+    if matches!(name.as_str(),"popup-blocker-get"|"popup-blocker-set"){
+        if webview.label()!="chrome"{return Err("Popup settings belong to trusted browser chrome".into());}
+        return if name=="popup-blocker-get"{popup_blocker::settings(&app)}
+            else{popup_blocker::set_settings(&app,value)};
     }
     if name=="startup-status" {
         #[cfg(windows)]
@@ -7092,12 +7198,54 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     // OAuth, Drive and Gmail are only available to the trusted local chrome.
     // All remote network calls run on worker threads so they never pause the
     // native browser event loop. No Google token is returned to web content.
+    if name=="stream-media-list"||name=="stream-media-start" {
+        if webview.label()!="chrome"{return Err("Live video requires trusted browser chrome".into());}
+        let handle=app.clone();
+        return tauri::async_runtime::spawn_blocking(move||{
+            if name=="stream-media-list"{stream_media::list(&handle)}else{
+                let id=value.get("id").and_then(Value::as_u64).and_then(|n|u32::try_from(n).ok())
+                    .ok_or("Select a playing video tab")?;
+                stream_media::start(&handle,id)
+            }
+        }).await.map_err(|e|e.to_string())?;
+    }
+    if name=="stream-media-smoke-proof" {
+        if webview.label()!="minternet-media-player"||!std::env::args().any(|a|a=="--minternet-stream-smoke"){
+            return Err("Stream proof is limited to the synthetic player fixture".into());
+        }
+        let selected=app.state::<LocalMediaSelection>().0.lock().map_err(|e|e.to_string())?.clone();
+        if selected.as_ref().and_then(|v|v.get("streamSmoke")).and_then(Value::as_bool)!=Some(true){
+            return Err("No synthetic source selected".into());
+        }
+        if !stream_media::smoke_background(&app){return Err("The selected source must be a loaded inactive tab".into());}
+        let frames=value.get("frames").and_then(Value::as_u64).unwrap_or(0);
+        let distinct=value.get("distinct").and_then(Value::as_u64).unwrap_or(0);
+        let colors=value.get("colors").and_then(Value::as_u64).unwrap_or(0);
+        let lag=value.get("maxLagMs").and_then(Value::as_u64).unwrap_or(u64::MAX);
+        if frames<8||distinct<5||colors!=2||lag>3000||value.get("muted").and_then(Value::as_bool)!=Some(true){
+            return Err("Live decoded frames or latency did not qualify".into());
+        }
+        let marker=std::env::temp_dir().join(format!("minternet-stream-{}.ok",std::process::id()));
+        std::fs::write(marker,format!("Live decoded frames {frames}; distinct stamps {distinct}; colors {colors}; maxLagMs {lag}; muted true; background source true"))
+            .map_err(|e|e.to_string())?;
+        return Ok(json!({"ok":true}));
+    }
+    if name=="stream-media-poll"||name=="stream-media-stop" {
+        if webview.label()!="minternet-media-player"{return Err("Live video batches belong to the floating player".into());}
+        let key=value.get("key").and_then(Value::as_str).filter(|s|s.len()==32).ok_or("Invalid live preview session")?.to_owned();
+        let handle=app.clone();
+        return tauri::async_runtime::spawn_blocking(move||{
+            if name=="stream-media-poll"{stream_media::poll(&handle,&key)}
+            else{stream_media::stop(&handle,Some(&key));Ok(json!({"ok":true}))}
+        }).await.map_err(|e|e.to_string())?;
+    }
     if name=="media-player-settings-get" {
         let state=app.state::<BrowserPreferenceState>();
         let prefs=state.0.lock().map_err(|e|e.to_string())?;
         return Ok(json!({"fadeSeconds":prefs.miniplayer_fade_seconds}));
     }
     if name=="media-player-current" {
+        if webview.label()!="minternet-media-player"{return Err("Media selection belongs to the floating player".into());}
         let current=app.state::<LocalMediaSelection>().0.lock()
             .map_err(|e|e.to_string())?.clone();
         return Ok(current.unwrap_or(Value::Null));
@@ -9311,6 +9459,15 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             display_active(&app);
             return Ok(json!({"ok": true}));
         }
+        "media-launch-overlay" => {
+            if webview.label()!="chrome"{return Err("Media menu belongs to trusted browser chrome".into());}
+            let open=value.as_bool().ok_or("Overlay setting must be true or false")?;
+            {let cache=app.state::<Mutex<LayoutCache>>();
+             let mut state=cache.lock().map_err(|e|e.to_string())?;
+             state.media_overlay_open=open;state.size_and_home=None;}
+            display_active(&app);
+            return Ok(json!({"ok":true}));
+        }
         "chrome-overlay" | "downloads-overlay" => {
             if name=="downloads-overlay" && webview.label()!="chrome"{
                 return Err("Downloads overlay belongs to trusted browser chrome".into());
@@ -10177,6 +10334,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(window_transfer::TransferState::default())
         .manage(PopupDeduper(Mutex::new(HashMap::new())))
+        .manage(popup_blocker::State::default())
         .manage(DownloadsState::default())
         .manage(media_devices::MediaDeviceState::default())
         .manage(extension_companion::Companions::default())
@@ -10207,6 +10365,7 @@ fn main() {
         .manage(FindBarState(Mutex::new(false)))
         .manage(LocalMediaSelection::default())
         .manage(LocalMediaPath::default())
+        .manage(stream_media::StreamState::default())
         .invoke_handler(tauri::generate_handler![browser_action, browser_snapshot])
         .setup(|app| {
             // Before any WebView2 controller is initialized, select the
@@ -10227,6 +10386,7 @@ fn main() {
                 let _=std::fs::remove_file(folder.join("privacy-shield.v1.json"));
             }
             media_devices::load(app.handle());
+            popup_blocker::load(app.handle());
             let preferences=load_preferences(app.handle());
             if let Ok(mut saved)=app.state::<BrowserPreferenceState>().0.lock(){
                 *saved=preferences.clone();
@@ -10343,6 +10503,7 @@ fn main() {
             let cookie_smoke=std::env::args().any(|a|
                 a=="--minternet-cookie-set-smoke"||a=="--minternet-cookie-check-smoke");
             let media_smoke = std::env::args().any(|a| a == "--minternet-media-smoke");
+            let stream_smoke=std::env::args().any(|a|a=="--minternet-stream-smoke");
             let bookmarks_smoke = std::env::args().any(|a| a == "--minternet-bookmarks-smoke");
             let bookmarks_reopen = std::env::args().any(|a| a == "--minternet-bookmarks-reopen");
             let menus_smoke = std::env::args().any(|a| a == "--minternet-menus-smoke");
@@ -10478,6 +10639,13 @@ fn main() {
                                     }
                                   },800);
                                 "#);
+                            } else if stream_smoke {
+                                if let Ok(target)=std::env::var("MINTERNET_STREAM_SMOKE_URL"){
+                                    if tauri::Url::parse(&target).is_ok_and(|u|u.scheme()=="http"&&u.host_str()==Some("127.0.0.1")&&u.port().is_some()){
+                                        let script=include_str!("stream_media_smoke.js").replace("__FIXTURE_URL__",&json!(target).to_string());
+                                        let _=view.eval(&script);
+                                    }
+                                }
                             } else if media_smoke {
                                 let _=view.eval(r#"
                                   setTimeout(async()=>{

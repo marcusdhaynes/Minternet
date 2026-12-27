@@ -1,0 +1,307 @@
+//! Native, local popup protection. An extension is not required. The remote
+//! document has no native commands; its one-use, per-WebView intent proof can
+//! only request the ordinary bounded window route, never grant another API.
+use rand::{rngs::OsRng,RngCore};
+use serde::{Deserialize,Serialize};
+use serde_json::{json,Value};
+use std::{collections::VecDeque,path::PathBuf,sync::{Arc,Mutex},time::{Duration,Instant}};
+use tauri::{AppHandle,Manager,Url};
+
+#[derive(Clone,Copy,Debug,Default,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(rename_all="lowercase")]
+pub enum Mode {
+    #[default]
+    Strong,
+    Standard,
+    Off,
+}
+
+#[derive(Clone,Deserialize,Serialize,Debug)]
+#[serde(default,rename_all="camelCase")]
+pub struct Policy {
+    mode:Mode,
+    allowed_hosts:Vec<String>,
+    protect_video_controls:bool,
+}
+impl Default for Policy {
+    fn default()->Self { Self{mode:Mode::Strong,allowed_hosts:vec![],protect_video_controls:true} }
+}
+impl Policy {
+    fn mode_for(&self,opener:&str)->Mode {
+        let host=Url::parse(opener).ok().and_then(|u| {
+            if matches!(u.scheme(),"http"|"https"){u.host_str().map(str::to_owned)}else{None}
+        });
+        if host.is_some_and(|h|self.allowed_hosts.contains(&h)){Mode::Off}else{self.mode}
+    }
+    fn overlay_enabled(&self,opener:&str)->bool{
+        self.protect_video_controls&&self.mode_for(opener)==Mode::Strong
+    }
+    fn validated(mut self)->Result<Self,String>{
+        if self.allowed_hosts.len()>32{return Err("Use at most 32 exact website hosts.".into());}
+        let mut hosts=vec![];
+        for entry in self.allowed_hosts {
+            let raw=entry.trim();
+            if raw.is_empty(){continue;}
+            if raw.len()>253||raw.chars().any(|c|matches!(c,'*'|'/'|'\\'|'?'|'#'|'@'|':'))||raw.chars().any(char::is_whitespace) {
+                return Err("Enter exact website hosts, for example example.com (no paths or wildcards).".into());
+            }
+            let u=Url::parse(&format!("https://{raw}/")).map_err(|_|"Invalid website host")?;
+            let host=u.host_str().ok_or("Invalid website host")?.to_ascii_lowercase();
+            if !hosts.contains(&host){hosts.push(host);}
+        }
+        self.allowed_hosts=hosts;
+        Ok(self)
+    }
+}
+
+#[derive(Default)]
+struct Saved { policy:Policy, blocked:u64 }
+#[derive(Default)]
+pub struct State(Mutex<Saved>);
+fn file(app:&AppHandle)->Result<PathBuf,String>{
+    Ok(app.path().app_data_dir().map_err(|e|e.to_string())?.join("popup-blocker.v1.json"))
+}
+pub fn load(app:&AppHandle){
+    let policy=file(app).ok()
+        .and_then(|path|{let bytes=std::fs::read(path).ok()?;if bytes.len()>16_384{return None;}serde_json::from_slice::<Policy>(&bytes).ok()})
+        .and_then(|p|p.validated().ok()).unwrap_or_default();
+    if let Ok(mut state)=app.state::<State>().0.lock(){state.policy=policy;}
+}
+pub fn policy(app:&AppHandle)->Policy{
+    app.state::<State>().0.lock().map(|s|s.policy.clone()).unwrap_or_default()
+}
+pub fn settings(app:&AppHandle)->Result<Value,String>{
+    let state=app.state::<State>();
+    let s=state.0.lock().map_err(|e|e.to_string())?;
+    Ok(json!({"policy":s.policy,"blocked":s.blocked,"nativeUserGesture":cfg!(windows)}))
+}
+pub fn set_settings(app:&AppHandle,raw:Value)->Result<Value,String>{
+    let p=serde_json::from_value::<Policy>(raw).map_err(|_|"Invalid popup blocker settings")?.validated()?;
+    let path=file(app)?;
+    if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
+    let temp=path.with_extension("tmp");
+    let bytes=serde_json::to_vec(&p).map_err(|e|e.to_string())?;
+    let state=app.state::<State>();
+    {
+        let mut s=state.0.lock().map_err(|e|e.to_string())?;
+        std::fs::write(&temp,bytes).map_err(|e|e.to_string())?;
+        if std::fs::rename(&temp,&path).is_err(){
+            std::fs::copy(&temp,&path).map_err(|e|e.to_string())?;
+            let _=std::fs::remove_file(&temp);
+        }
+        s.policy=p.clone();
+    }
+    // The native gate reads the saved preference on EVERY request. The optional
+    // cosmetic video control guard is updated without reloading any live page.
+    for (label,view) in app.webviews(){
+        if !label.starts_with("tab-"){continue;}
+        if let Ok(url)=view.url(){apply_overlay(&view,&p,url.as_str());}
+    }
+    settings(app)
+}
+pub fn note_blocked(app:&AppHandle,private:bool){
+    // No destinations, source URLs, browsing history, or private activity are
+    // recorded. The regular-session-only aggregate resets on restart.
+    if !private {
+        if let Ok(mut s)=app.state::<State>().0.lock(){s.blocked=s.blocked.saturating_add(1);}
+    }
+}
+pub fn apply_overlay(view:&tauri::Webview,p:&Policy,opener:&str){
+    let _=view.eval(&format!("window.__minternetPopupOverlayGuard?.({});",p.overlay_enabled(opener)));
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum IntentKind { Link,Auth,OpenControl }
+impl IntentKind {
+    fn parse(s:&str)->Option<Self>{match s{"link"=>Some(Self::Link),"auth"=>Some(Self::Auth),"open"=>Some(Self::OpenControl),_=>None}}
+}
+#[derive(Clone)]
+struct Intent { target:String,kind:IntentKind,at:Instant }
+#[derive(Clone)]
+struct NativeEvent { target:String,initiated:bool,at:Instant }
+pub struct Gate {
+    nonce:String,
+    intent:Option<Intent>,
+    native_events:VecDeque<NativeEvent>,
+    // Keep a small consumed-proof cache to prevent two immediate requests from
+    // replaying the same evidence. Only the first approved intent is used.
+    proofs:VecDeque<(String,Instant)>,
+}
+pub type ViewGate=Arc<Mutex<Gate>>;
+const LEASE:Duration=Duration::from_secs(2);
+const NATIVE_LEASE:Duration=Duration::from_secs(2);
+const MAX_TARGET:usize=16_384;
+const SIGNAL_HOST:&str="minternet-popup-intent.invalid";
+pub fn is_signal(url:&Url)->bool{url.host_str()==Some(SIGNAL_HOST)}
+fn target_key(s:&str)->Option<String>{
+    if s.len()>MAX_TARGET{return None;}
+    let u=Url::parse(s).ok()?;
+    if u.as_str()=="about:blank"{return Some(u.to_string());}
+    if !matches!(u.scheme(),"http"|"https")||u.host_str().is_none()||
+        !u.username().is_empty()||u.password().is_some()||is_signal(&u){return None;}
+    Some(u.to_string())
+}
+impl Gate {
+    fn new(nonce:String)->Self{Self{nonce,intent:None,native_events:VecDeque::new(),proofs:VecDeque::new()}}
+    fn record_native(&mut self,target:&str,initiated:bool,now:Instant){
+        self.native_events.retain(|v|now.saturating_duration_since(v.at)<=NATIVE_LEASE);
+        while self.native_events.len()>=32{self.native_events.pop_front();}
+        if let Some(target)=target_key(target){self.native_events.push_back(NativeEvent{target,initiated,at:now});}
+    }
+    fn take_native(&mut self,target:&str,now:Instant)->Option<bool>{
+        self.native_events.retain(|v|now.saturating_duration_since(v.at)<=NATIVE_LEASE);
+        let target=target_key(target)?;
+        let index=self.native_events.iter().position(|v|v.target==target)?;
+        self.native_events.remove(index).map(|v|v.initiated)
+    }
+    fn receive(&mut self,nonce:&str,target:&str,kind:&str,proof:&str,now:Instant)->bool{
+        if nonce!=self.nonce||proof.len()!=32||!proof.bytes().all(|b|b.is_ascii_hexdigit()){return false;}
+        self.proofs.retain(|(_,at)|now.saturating_duration_since(*at)<=LEASE);
+        if self.proofs.iter().any(|(p,_)|p==proof)||self.proofs.len()>=32{return false;}
+        let Some(target)=target_key(target)else{return false;};
+        let Some(kind)=IntentKind::parse(kind)else{return false;};
+        self.proofs.push_back((proof.to_string(),now));
+        self.intent=Some(Intent{target,kind,at:now});
+        true
+    }
+    fn route(&mut self,p:&Policy,opener:&str,target:&Url,auth_candidate:bool,now:Instant)->bool{
+        let Some(key)=target_key(target.as_str())else{return false;};
+        let native=self.take_native(target.as_str(),now);
+        if self.intent.as_ref().is_some_and(|i|now.saturating_duration_since(i.at)>LEASE){self.intent=None;}
+        let intent=if self.intent.as_ref().is_some_and(|i|i.target==key){self.intent.take()}else{None};
+        let intentional=intent.is_some_and(|intent|match intent.kind{
+            IntentKind::Link=>target.as_str()!="about:blank",
+            IntentKind::Auth=>auth_candidate,
+            IntentKind::OpenControl=>target.as_str()!="about:blank"&&!auth_candidate,
+        });
+        match p.mode_for(opener) {
+            Mode::Off=>true,
+            // Native WebView2 metadata is authoritative for accidental/no-
+            // gesture popups. Explicit nonce-bound intent covers cross-platform
+            // WebViews, keyboard links and OAuth bootstrap windows.
+            Mode::Standard=>native==Some(true)||intentional,
+            Mode::Strong=>intentional,
+        }
+    }
+}
+pub fn new_gate()->ViewGate{
+    let mut bytes=[0u8;32];OsRng.fill_bytes(&mut bytes);
+    let nonce=bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    Arc::new(Mutex::new(Gate::new(nonce)))
+}
+pub fn init_script(gate:&ViewGate)->String{
+    let nonce=gate.lock().map(|g|g.nonce.clone()).unwrap_or_default();
+    include_str!("../../../../ui/site-popup-blocker.js").replace("__MINTERNET_POPUP_NONCE__",&nonce)
+}
+pub fn receive_signal(gate:&ViewGate,url:&Url){
+    if !is_signal(url)||url.scheme()!="https"||url.path()!="/permit"||url.as_str().len()>MAX_TARGET*3{return;}
+    let fields=url.query_pairs().collect::<std::collections::HashMap<_,_>>();
+    if let (Some(nonce),Some(target),Some(kind),Some(proof))=(fields.get("n"),fields.get("t"),fields.get("k"),fields.get("p")){
+        if let Ok(mut g)=gate.lock(){
+            let now=Instant::now();let _=g.take_native(url.as_str(),now);
+            g.receive(nonce,target,kind,proof,now);
+        }
+    }
+}
+pub fn clear(gate:&ViewGate){
+    if let Ok(mut g)=gate.lock(){g.intent=None;g.native_events.clear();g.proofs.clear();}
+}
+pub fn allow(gate:&ViewGate,policy:&Policy,opener:&str,target:&Url,auth_candidate:bool)->bool{
+    gate.lock().map(|mut g|g.route(policy,opener,target,auth_candidate,Instant::now())).unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub fn attach(view:&tauri::Webview,gate:ViewGate){
+    use windows::core::{PWSTR,BOOL};
+    use webview2_com::{NewWindowRequestedEventHandler,WebMessageReceivedEventHandler};
+    // Wry's registered handler takes a deferral and dispatches its decision
+    // after the COM callback. Capture the native IsUserInitiated value here,
+    // with the exact URI, before that separate decision. Do not alter Handled
+    // or perform browser actions in this read-only callback.
+    let other=gate.clone();
+    let _=view.with_webview(move|native|{
+        let Ok(core)=(unsafe{native.controller().CoreWebView2()})else{return;};
+        let new_window=NewWindowRequestedEventHandler::create(Box::new(move|_,args|{
+            let Some(args)=args else{return Ok(());};
+            let mut raw=PWSTR::null();let mut initiated=BOOL::default();
+            if unsafe{args.Uri(&mut raw)}.is_err(){return Ok(());}
+            let target=unsafe{raw.to_string().unwrap_or_default()};
+            if !raw.is_null(){unsafe{windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast()));}}
+            if !is_reserved_signal(&target)&&target.len()<=MAX_TARGET&&unsafe{args.IsUserInitiated(&mut initiated)}.is_ok(){
+                if let Ok(mut g)=gate.lock(){g.record_native(&target,initiated.as_bool(),Instant::now());}
+            }
+            Ok(())
+        }));
+        let mut token=0i64;
+        let _=unsafe{core.add_NewWindowRequested(&new_window,&mut token)};
+        let message=WebMessageReceivedEventHandler::create(Box::new(move|_,args|{
+            let Some(args)=args else{return Ok(());};
+            let mut raw=PWSTR::null();
+            if unsafe{args.WebMessageAsJson(&mut raw)}.is_err(){return Ok(());}
+            let body=unsafe{raw.to_string().unwrap_or_default()};
+            if !raw.is_null(){unsafe{windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast()));}}
+            if body.len()>MAX_TARGET+1024{return Ok(());}
+            let Ok(value)=serde_json::from_str::<Value>(&body)else{return Ok(());};
+            if value.get("minternetPopupIntent").and_then(Value::as_u64)!=Some(1){return Ok(());}
+            let (Some(n),Some(t),Some(k),Some(p))=(value["n"].as_str(),value["t"].as_str(),value["k"].as_str(),value["p"].as_str())else{return Ok(());};
+            if let Ok(mut g)=other.lock(){g.receive(n,t,k,p,Instant::now());}
+            Ok(())
+        }));
+        let mut message_token=0i64;
+        let _=unsafe{core.add_WebMessageReceived(&message,&mut message_token)};
+    });
+}
+#[cfg(windows)]
+fn is_reserved_signal(target:&str)->bool{Url::parse(target).ok().is_some_and(|u|is_signal(&u))}
+#[cfg(not(windows))]
+pub fn attach(_view:&tauri::Webview,_gate:ViewGate){}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn url(s:&str)->Url{Url::parse(s).unwrap()}
+    const NONCE:&str="n";
+    const PROOF:&str="0123456789abcdef0123456789abcdef";
+    #[test] fn spontaneous_and_click_triggered_unrelated_popups_are_denied(){
+        let p=Policy::default();let mut g=Gate::new(NONCE.into());let now=Instant::now();
+        let advertised=url("https://ad.example/");
+        assert!(!g.route(&p,"https://video.example/",&advertised,false,now));
+        g.record_native(advertised.as_str(),true,now);
+        assert!(!g.route(&p,"https://video.example/",&advertised,false,now));
+        assert!(!g.receive("wrong",advertised.as_str(),"link",PROOF,now));
+    }
+    #[test] fn exact_link_once_oauth_bootstrap_and_wrong_destination(){
+        let p=Policy::default();let mut g=Gate::new(NONCE.into());let now=Instant::now();
+        let dest=url("https://somewhere.example/read");
+        assert!(g.receive(NONCE,dest.as_str(),"link",PROOF,now));
+        assert!(!g.route(&p,"https://news.example/",&url("https://unrelated.example/"),false,now));
+        assert!(g.route(&p,"https://news.example/",&dest,false,now));
+        assert!(!g.route(&p,"https://news.example/",&dest,false,now));
+        assert!(!g.receive(NONCE,dest.as_str(),"link",PROOF,now));
+        assert!(g.receive(NONCE,"about:blank","auth","0123456789abcdef0123456789abcdea",now));
+        assert!(g.route(&p,"https://example.com/login",&url("about:blank"),true,now));
+        assert!(!g.route(&p,"https://example.com/login",&url("about:blank"),true,now));
+    }
+    #[test] fn expired_proofs_and_exact_exceptions_are_safe(){
+        let mut p=Policy::default();let mut g=Gate::new(NONCE.into());let now=Instant::now();
+        let dest=url("https://somewhere.example/");
+        assert!(g.receive(NONCE,dest.as_str(),"open",PROOF,now));
+        assert!(!g.route(&p,"https://example.com/",&dest,false,now+Duration::from_secs(3)));
+        p.allowed_hosts=vec!["example.com".into()];let p=p.validated().unwrap();
+        assert!(g.route(&p,"https://example.com/",&dest,false,now));
+        assert!(!g.route(&p,"https://example.com.evil.test/",&dest,false,now));
+        assert!(!g.route(&p,"https://sub.example.com/",&dest,false,now));
+        assert!(!g.route(&p,"https://example.com/",&url("javascript:alert(1)"),false,now));
+    }
+    #[test] fn standard_requires_native_activation_or_deliberate_intent(){
+        let p=Policy{mode:Mode::Standard,..Default::default()};let mut g=Gate::new(NONCE.into());let now=Instant::now();
+        let dest=url("https://somewhere.example/");
+        g.record_native(dest.as_str(),false,now);
+        assert!(!g.route(&p,"https://example.com/",&dest,false,now));
+        g.record_native(dest.as_str(),true,now);
+        assert!(g.route(&p,"https://example.com/",&dest,false,now));
+        assert!(!g.route(&p,"https://example.com/",&dest,false,now));
+        assert!(g.receive(NONCE,dest.as_str(),"link",PROOF,now));
+        assert!(g.route(&p,"https://example.com/",&dest,false,now));
+    }
+}

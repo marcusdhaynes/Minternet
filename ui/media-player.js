@@ -15,6 +15,8 @@
   let subtitleCues=[],subtitleEnabled=false,stopHoldTimer=null,holdFired=false,fullscreenActive=false;
   const volume={level:100,muted:false};
   let current=null,url=null,sourceGeneration=0,normalizing=false,normalizingGeneration=0,usedCodecFallback=false;
+  let streamSession=null,streamKey=null;
+  const liveBadge=$('liveStreamBadge');
   const HIDE_DELAY=5000,DRAG_THRESHOLD=5,MIN_VIDEO_WIDTH=80;
   let controlsDelay=HIDE_DELAY;
   const geometry=window.MinternetMediaGeometry;
@@ -75,12 +77,13 @@
     const level=volume.muted?0:Math.min(1,ratio);
     for(const media of Object.values(mediaElements)){
       media.muted=volume.muted;
+      if(streamKey!==null)media.muted=true;
       media.volume=level;
     }
     window.__minternetAudioGain?.setLevel(Math.max(1,ratio));
   }
   async function codecFallback(generation,quiet=false){
-    if(generation!==sourceGeneration||normalizing||usedCodecFallback)return false;
+    if(streamKey!==null||generation!==sourceGeneration||normalizing||usedCodecFallback)return false;
     if(!tauri?.core?.invoke)return false;
     normalizing=true;
     normalizingGeneration=generation;
@@ -142,7 +145,7 @@
     subtitleOverlay.hidden=!cue;
   }
   function updateControls(){
-    const media=active();if(!media)return;
+    const media=active();if(!media||streamKey!==null)return;
     playbackIcon.innerHTML=media.paused
       ?'<path d="m8.5 5.5 10.5 6.5-10.5 6.5V5.5Z"/>'
       :'<path d="M8 5.5v13m8-13v13"/>';
@@ -165,13 +168,88 @@
     if(mode==='video')return sizeToVideo(410);
     try{await win.setSize(new tauri.window.LogicalSize(358,76));}catch{}
   }
+  function stopStream(){
+    streamSession?.stop();streamSession=null;streamKey=null;
+    document.body.classList.remove('live-stream');liveBadge.hidden=true;
+  }
+  function streamSmokeFrame(selection,video){
+    if(!selection.streamSmoke)return ()=>{};
+    // This fixture-only path reads pixels from the generated test video.
+    // Production streams never sample or persist frames.
+    const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180;
+    const ctx=canvas.getContext('2d',{willReadFrequently:true});
+    const stamps=new Set(),colors=new Set();
+    let frames=0,maxLagMs=0,reported=false;
+    return ()=>{
+      if(reported||!ctx)return;
+      try{
+        ctx.drawImage(video,0,0,320,180);
+        let stamp=0;
+        for(let i=0;i<8;i++){
+          const p=ctx.getImageData(i*40+20,140,1,1).data;
+          if(p[0]+p[1]+p[2]>400)stamp|=1<<i;
+        }
+        const color=ctx.getImageData(20,20,1,1).data;
+        if(Math.abs(color[0]-color[2])<80)return;
+        const lag=(Math.floor(Date.now()/100)%256-stamp+256)%256*100;
+        // The watermark is a real source-wall-clock stamp, not the decoder's
+        // media timeline. Black/old pixels fail these distinct-frame checks.
+        maxLagMs=Math.max(maxLagMs,lag);
+        stamps.add(stamp);colors.add(color[0]>color[2]?'red':'blue');frames++;
+        if(frames>=8&&stamps.size>=5&&colors.size===2){
+          reported=true;
+          void tauri.core.invoke('browser_action',{name:'stream-media-smoke-proof',
+            value:{frames,distinct:stamps.size,colors:colors.size,maxLagMs,muted:video.muted}})
+            .then(()=>close.click()).catch(e=>fail(String(e)));
+        }
+      }catch{}
+    };
+  }
+  async function selectStream(selection){
+    if(selection.key===streamKey)return;
+    stopStream();
+    ++sourceGeneration;
+    const generation=sourceGeneration;
+    streamKey=selection.key;
+    for(const media of Object.values(mediaElements)){
+      media.pause();media.removeAttribute('src');media.hidden=true;media.load();
+    }
+    current='video';document.body.dataset.mode='video';
+    document.body.classList.add('live-stream');
+    controls.hidden=false;liveBadge.hidden=false;
+    liveBadge.textContent='Connecting…';
+    subtitlePanel.hidden=true;subtitleOverlay.hidden=true;subtitleEnabled=false;subtitleCues=[];
+    metadataSizedGeneration=0;
+    error.hidden=true;
+    mediaElements.video.hidden=false;
+    if(selection.width>0&&selection.height>0)lastVideoRatio=selection.width/selection.height;
+    try{
+      streamSession=window.MinternetStreamPreview.start(mediaElements.video,selection,{
+        command:(name,value)=>tauri.core.invoke('browser_action',{name,value}),
+        onStatus:message=>{
+          if(sourceGeneration!==generation)return;
+          if(message){liveBadge.textContent='Stream waiting';fail(message);}
+          else{liveBadge.textContent='LIVE · source controls';error.hidden=true;}
+        },
+        onFrame:streamSmokeFrame(selection,mediaElements.video)
+      });
+      await resizeWindow('video');
+      showControls();await win?.show();
+    }catch(e){
+      fail(String(e.message||e));
+      void tauri?.core?.invoke('browser_action',{name:'stream-media-stop',value:{key:selection.key}}).catch(()=>{});
+    }
+  }
   async function selectSource(selection){
+    if(selection?.stream===true)return selectStream(selection);
+
     if(!selection || typeof selection.url!=='string' ||
        !(['http://asset.localhost/','https://asset.localhost/','asset://localhost/']
             .some(prefix=>selection.url.startsWith(prefix)))){
       fail('Cannot open the selected local file.');
       return;
     }
+    stopStream();
     // Only a native OS-selected local file is accessible via Tauri's
     // single-file scoped, byte-range streaming asset protocol.
     for(const media of Object.values(mediaElements)){
@@ -221,7 +299,7 @@
     try{
       const selected=await tauri?.core?.invoke('browser_action',
         {name:'media-player-current',value:null});
-      if(selected?.url)await selectSource(selected);
+      if(selected?.url||selected?.stream===true)await selectSource(selected);
       else await win?.close();
     }catch{await win?.close();}
   }
@@ -241,7 +319,7 @@
     showControls();
   }
   toggle.addEventListener('pointerdown',event=>{
-    if(event.button!==0)return;
+    if(event.button!==0||streamKey!==null)return;
     holdFired=false;
     clearTimeout(stopHoldTimer);
     stopHoldTimer=setTimeout(()=>{holdFired=true;stopPlayback();},600);
@@ -249,6 +327,7 @@
   for(const type of ['pointerup','pointercancel','pointerleave'])
     toggle.addEventListener(type,()=>clearTimeout(stopHoldTimer));
   toggle.addEventListener('click',async()=>{
+    if(streamKey!==null)return;
     if(holdFired){holdFired=false;return;}
     const media=active();if(!media)return;
     if(media.paused){
@@ -260,7 +339,7 @@
     updateControls();
   });
   subtitleToggle.addEventListener('click',()=>{
-    if(current!=='video')return;
+    if(current!=='video'||streamKey!==null)return;
     subtitlePanel.hidden=!subtitlePanel.hidden;
     subtitleToggle.setAttribute('aria-expanded',String(!subtitlePanel.hidden));
     showControls();
@@ -311,7 +390,7 @@
     for(const name of ['durationchange','loadedmetadata','timeupdate','play','pause','ended','seeked'])
       media.addEventListener(name,updateControls);
     media.addEventListener('error',()=>{
-      if(media!==active())return;
+      if(media!==active()||streamKey!==null)return;
       if(usedCodecFallback){
         fail('The local codec engine could not play this file.');
       }else if(!normalizing){
@@ -424,7 +503,7 @@
       applyResizeGesture(g);
       setTimeout(()=>{void snapToEdge();},140);
     }
-    if(!g.dragged&&!g.resize&&event.type==='pointerup')toggle.click();
+    if(!g.dragged&&!g.resize&&event.type==='pointerup'&&streamKey===null)toggle.click();
     showControls();
   }
   root.addEventListener('pointerdown',startGesture,true);
@@ -447,6 +526,7 @@
     }).catch(()=>{});
   });
   close.addEventListener('click',()=>{
+    stopStream();
     for(const media of Object.values(mediaElements))media.pause();
     // Native scope grants live only for the media selected in this session.
     void win?.close();
