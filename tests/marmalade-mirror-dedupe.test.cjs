@@ -8,9 +8,9 @@ const sdp2=sdp1.replace('12345','23456');
 const deferred=()=>{let resolve,reject;const promise=new Promise((r,j)=>{resolve=r;reject=j;});return {promise,resolve,reject};};
 const settle=async()=>{for(let i=0;i<12;i++)await Promise.resolve();};
 function harness(){
- const peers=[],reports=[],actions=[];
- const track=()=>({readyState:'live',muted:false,stopped:false,addEventListener(){},stop(){this.stopped=true;}});
- function freshStream(){const video=track(),audio=track();return {getVideoTracks:()=>[video],getAudioTracks:()=>[audio],getTracks:()=>[video,audio]};}
+ const peers=[],reports=[],actions=[],originals=[];
+ const track=kind=>({kind,readyState:'live',muted:false,stopped:false,addEventListener(){},stop(){this.stopped=true;this.readyState='ended';},clone(){return track(kind);}});
+ function freshStream(){const video=track('video'),audio=track('audio');originals.push(video,audio);return {getVideoTracks:()=>[video],getAudioTracks:()=>[audio],getTracks:()=>[video,audio]};}
  const video={readyState:4,videoWidth:640,paused:false,mediaKeys:null,srcObject:null,currentSrc:url+'/movie',muted:false,isConnected:true,
   getBoundingClientRect:()=>({width:640,height:360}),captureStream:freshStream,addEventListener(){},removeEventListener(){}};
  class Peer{
@@ -23,9 +23,9 @@ function harness(){
   close(){this.closed=true;}
  }
  const window={addEventListener(){}},document={querySelectorAll:selector=>selector==='video'?[video]:[]};
- vm.runInNewContext(script,{window,document,location:{href:url},RTCPeerConnection:Peer,MediaStream:class{getTracks(){return [];} addTrack(){}},setTimeout:()=>1,clearTimeout(){},setInterval:()=>2,clearInterval(){},Promise});
+ vm.runInNewContext(script,{window,document,location:{href:url},RTCPeerConnection:Peer,MediaStream:class{constructor(tracks=[]){this.tracks=tracks;}getTracks(){return this.tracks;}getVideoTracks(){return this.tracks.filter(t=>t.kind==="video");}getAudioTracks(){return this.tracks.filter(t=>t.kind==="audio");}addTrack(t){this.tracks.push(t);}},setTimeout:()=>1,clearTimeout(){},setInterval:()=>2,clearInterval(){},Promise});
  const mirror=window.MarmaladeLocalMirror;
- return {peers,reports,actions,mirror,send:(action,sdp)=>mirror.sender({action,session,url,sdp},m=>reports.push(m))};
+ return {peers,reports,actions,originals,mirror,send:(action,sdp)=>mirror.sender({action,session,url,sdp},m=>reports.push(m))};
 }
 test('duplicate identical in-flight and answered offer does not restart peer or emit second SDP answer',async()=>{
  const h=harness();
@@ -43,6 +43,7 @@ test('duplicate identical in-flight and answered offer does not restart peer or 
  h.peers[1].remote.resolve();await second;
  await h.send('mirror-stop');
  assert(h.peers[1].closed);
+ assert(h.originals.every(t=>t.readyState==="live"),"original capture tracks never stopped");
  const third=h.send('mirror-offer',sdp2);
  assert.equal(h.peers.length,3);
  h.peers[2].remote.resolve();await third;

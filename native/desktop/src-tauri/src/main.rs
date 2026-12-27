@@ -7252,21 +7252,22 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         let distinct=value.get("distinct").and_then(Value::as_u64).unwrap_or(0);
         let colors=value.get("colors").and_then(Value::as_u64).unwrap_or(0);
         let lag=value.get("maxLagMs").and_then(Value::as_u64).unwrap_or(u64::MAX);
-        if frames<8||distinct<5||colors!=2||lag>3000||value.get("muted").and_then(Value::as_bool)!=Some(true){
+        if frames<8||distinct<5||colors!=2||lag>3000||value.get("muted").and_then(Value::as_bool)!=Some(true)||value.get("controlsChecked").and_then(Value::as_bool)!=Some(true){
             stream_media::smoke_stage(&format!("native-proof-rejected frames={frames} stamps={distinct} colors={colors} lag={lag}"));
             return Err("Live decoded frames or latency did not qualify".into());
         }
         let marker=std::env::temp_dir().join(format!("minternet-stream-{}.ok",std::process::id()));
-        std::fs::write(marker,format!("Live decoded frames {frames}; distinct stamps {distinct}; colors {colors}; maxLagMs {lag}; muted true; background source true; embedded source {embedded}"))
+        std::fs::write(marker,format!("Live decoded frames {frames}; distinct stamps {distinct}; colors {colors}; maxLagMs {lag}; muted true; background source true; embedded source {embedded}; source controls true"))
             .map_err(|e|e.to_string())?;
         return Ok(json!({"ok":true}));
     }
-    if name=="stream-media-poll"||name=="stream-media-stop" {
+    if name=="stream-media-poll"||name=="stream-media-stop"||name=="stream-media-control" {
         if webview.label()!="minternet-media-player"{return Err("Live video batches belong to the floating player".into());}
         let key=value.get("key").and_then(Value::as_str).filter(|s|s.len()==32).ok_or("Invalid live preview session")?.to_owned();
         let handle=app.clone();
         return tauri::async_runtime::spawn_blocking(move||{
             if name=="stream-media-poll"{stream_media::poll(&handle,&key)}
+            else if name=="stream-media-control"{stream_media::control(&handle,&key,&value)}
             else{stream_media::stop(&handle,Some(&key));Ok(json!({"ok":true}))}
         }).await.map_err(|e|e.to_string())?;
     }

@@ -83,7 +83,10 @@ body[data-mode="audio"] #subtitleToggle,body[data-mode="audio"] #fullscreenToggl
   .subtitle-overlay{bottom:52px;font-size:11px;}
 }
 
-/* The source tab owns stream play/pause, seeking and audio. Only window
-   movement, resize, close and fullscreen are applicable to a live mirror. */
-.live-stream .player-seek-row,.live-stream #togglePlayback,.live-stream #subtitleToggle{display:none!important}
+/* Source-backed controls do not use the mirror decoder's rolling timeline. */
+.live-stream #subtitleToggle,.live-stream.stream-nonseekable .player-seek-row{display:none!important}
+#streamVolume{width:clamp(22px,17vw,68px);min-width:0;flex-shrink:1;margin:0;accent-color:#ffbd6d;cursor:pointer;}
+#liveStreamBadge{overflow:hidden;text-overflow:ellipsis;min-width:0}
+@media(max-width:160px){#liveStreamBadge{display:none!important}}
+.player-controls button:disabled,.player-controls input:disabled{opacity:.45;cursor:default;}
 #liveStreamBadge{font-size:9px;line-height:1.1;color:#f5e5da;white-space:nowrap}

@@ -60,5 +60,52 @@ export async function verifyWatchTogether(browser,source,tmp){
   console.log('PASS actual Minternet WebView2 native acknowledgement and decoded local video',report,state);
   await room.locator('#internetStopMirror').evaluate(b=>b.click());
   await room.waitForFunction(()=>!document.querySelector('#internetLocalMirror'));
+  // The top-level document contains no video. A separate HTTPS origin serves
+  // an ordinary user-selected, unprotected video via the real native frame.
+  const embedUrl='https://example.com/minternet-watch-embedded';
+  const frameUrl='https://example.net/minternet-watch-frame';
+  const framePattern='https://example.net/minternet-watch-*';
+  await source.context().route(framePattern,r=>r.request().url().endsWith('.webm')?r.fulfill({path:movie,contentType:'video/webm'}):r.fulfill({contentType:'text/html',body:'<!doctype html><video id="source" width="640" height="360" src="/minternet-watch-frame-video.webm" loop controls></video>'}));
+  await source.route(embedUrl,r=>r.fulfill({contentType:'text/html',body:'<!doctype html><iframe id="player" src="'+frameUrl+'" width="660" height="380" allow="autoplay"></iframe>'}));
+  await cmd('activate',srcTab.id);
+  await source.goto(embedUrl);
+  const video=source.frameLocator('#player').locator('#source');
+  await video.evaluate(v=>v.play());await video.evaluate(v=>{if(v.readyState<2)throw Error('Embedded source not ready');});
+  await source.waitForFunction(()=>document.querySelectorAll('video').length===0&&document.querySelector('#player').contentDocument===null);
+  const embeddedTab=await getTab(embedUrl);
+  await cmd('activate',embeddedTab.id);
+  await room.evaluate(()=>{window.watchEvents=[];});
+  await cmd('marmalade-watch');
+  try{
+   await room.waitForFunction(()=>window.watchEvents.some(e=>e.type==='selection-ready'&&e.protocol===2),null,{timeout:25000});
+   await room.waitForFunction(()=>document.querySelector('#internetLocalMirror')?.videoWidth===640,null,{timeout:40000});
+  }catch(e){console.error('Native embedded Watch Together diagnostics',await room.evaluate(()=>({status:document.querySelector('#internetNotice').textContent,events:window.watchEvents})));throw e;}
+  const embedded=await room.locator('#internetLocalMirror').evaluate(async v=>{
+   const c=document.createElement('canvas');c.width=64;c.height=36;const cx=c.getContext('2d');
+   const sample=()=>{cx.drawImage(v,0,0,64,36);return [...cx.getImageData(0,0,64,36).data];};
+   const a=sample();await new Promise(r=>setTimeout(r,500));const b=sample();return {changed:a.filter((x,i)=>Math.abs(x-b[i])>12).length,audio:v.srcObject.getAudioTracks().length};
+  });
+  assert(embedded.changed>100,'Cross-origin native frame must decode moving video');assert.equal(embedded.audio,1);
+  // Playback controls must target the selected frame, not the blank parent.
+  const nativeRead=await room.evaluate(()=>new Promise((resolve,reject)=>{
+   let id='embedded-read-'+Date.now();const timeout=setTimeout(()=>reject(Error('Embedded read timeout')),4000);
+   function receive(e){if(e.source!==window||e.data?.source!=='minternet-marmalade'||e.data?.id!==id)return;clearTimeout(timeout);window.removeEventListener('message',receive);resolve(e.data);}
+   window.addEventListener('message',receive);
+   window.chrome.webview.postMessage(JSON.stringify({minternetMarmalade:1,action:'read',id,expectedUrl:'https://example.com/minternet-watch-embedded'}));
+  }));
+  assert.equal(nativeRead.ok,true);assert.equal(nativeRead.result.playing,true);assert(nativeRead.result.time>=0);
+  console.log('PASS actual Minternet WebView2 cross-origin embedded Watch Here local moving video/audio and playback controls',embedded);
+  await room.locator('#internetStopMirror').evaluate(b=>b.click());await room.waitForFunction(()=>!document.querySelector('#internetLocalMirror'));
+  // The room removes its own video before asynchronous native cleanup.
+  for(let i=0;i<16;i++){
+   if(await video.evaluate(v=>!v.muted&&!v.paused))break;
+   await new Promise(r=>setTimeout(r,250));
+  }
+  const before=await video.evaluate(v=>({time:v.currentTime,playing:!v.paused,muted:v.muted}));
+  await new Promise(r=>setTimeout(r,700));
+  const after=await video.evaluate(v=>({time:v.currentTime,playing:!v.paused,muted:v.muted}));
+  assert(before.playing&&after.playing&&after.time>before.time&&!after.muted,'Original frame audio/playback must remain after stop');
+  await source.context().unroute(framePattern);
+
  }finally{await roomBrowser?.close().catch(()=>{});rmSync(ext,{recursive:true,force:true});}
 }

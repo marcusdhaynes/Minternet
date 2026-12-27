@@ -9,6 +9,8 @@ function harness(){
   const distinctAudio={id:'capture-audio',readyState:'live',stop(){this.readyState='ended';}};
   const clone={id:'mirror-only',readyState:'live',stop(){this.readyState='ended';},addEventListener(){}};
   const video={paused:false,ended:false,readyState:4,videoWidth:320,videoHeight:180,isConnected:true,mediaKeys:null,
+    muted:true,volume:1,currentTime:10,duration:100,seekable:{length:1,start:()=>0,end:()=>100},
+    pause(){this.paused=true;},play(){this.paused=false;return Promise.resolve();},
     srcObject:{getTracks:()=>[originalVideo,originalAudio]},
     captureStream:()=>({getVideoTracks:()=>[originalVideo],getTracks:()=>[originalVideo,originalAudio,distinctAudio]}),
     addEventListener(){},removeEventListener(){}};
@@ -22,7 +24,7 @@ function harness(){
     setInterval:()=>1,clearInterval(){}});
   const capture=vm.runInContext('('+read('native/desktop/src-tauri/src/stream_media_capture.js')+')',context);
   const key='abcdefghijklmnopqrstuvwxyzABCDEF';
-  return {video,originalVideo,originalAudio,distinctAudio,clone,window,location,self,request:(op,k=key,url='http://127.0.0.1/',embedded=false)=>capture(op,k,url,embedded)};
+  return {video,originalVideo,originalAudio,distinctAudio,clone,window,location,self,request:(op,k=key,url='http://127.0.0.1/',embedded=false,control)=>capture(op,k,url,embedded,control)};
 }
 test('stream owns only a cloned video track and never stops original source audio or video',()=>{
  const h=harness();
@@ -90,4 +92,39 @@ test('native embedded frame discovery is scoped and retains direct & cross-origi
  assert.match(workflow,/Verify live Stream mini-player with moving synthetic WebView2 video/);
  assert.match(workflow,/Verify embedded cross-origin video Stream mini-player in native WebView2/);
  assert.match(workflow,/embedded source true/);
+});
+
+
+test('source-scoped controls operate on actual selected media and reject unauthorized or unavailable controls',()=>{
+ const h=harness(),key='abcdefghijklmnopqrstuvwxyzABCDEF',url=h.location.href;
+ const control=(action,value,k=key)=>h.request('control',k,url,true,{action,value});
+ assert.equal(h.request('probe',key,null,true).playing,true);
+ assert.ok(h.request('start',key,url,true).mime);
+ assert.ok(control('pause',null,'stale').error);assert.equal(h.video.paused,false);
+ assert.equal(control('pause').state.paused,true);assert.equal(h.video.paused,true);
+ assert.equal(control('play').state.paused,false);assert.equal(h.video.paused,false);
+ assert.equal(control('mute',false).state.muted,false);assert.equal(h.video.muted,false);
+ assert.equal(control('volume',.35).state.volume,.35);assert.equal(h.video.volume,.35);
+ assert.equal(control('seek',45).state.currentTime,45);assert.equal(h.video.currentTime,45);
+ assert.equal(control('seek',101).ok,false);assert.equal(h.video.currentTime,45);
+ assert.equal(control('volume',2).ok,false);assert.equal(h.video.volume,.35);
+ assert.equal(control('mute','false').ok,false);assert.equal(h.video.muted,false);
+ assert.equal(control('eval','alert(1)').ok,false);
+ h.video.duration=Infinity;assert.equal(control('seek',5).ok,false);
+ const snapshot=h.request('poll',key,url,true).state;
+ assert.equal(snapshot.duration,null);assert.equal(snapshot.seekStart,null);assert.equal(snapshot.seekEnd,null);
+ h.location.href=url+'else';assert.ok(control('pause').error);h.location.href=url;
+ h.video.mediaKeys={};assert.ok(control('pause').error);
+ assert.equal(h.video.paused,false);assert.equal(h.clone.readyState,'ended');
+});
+test('source snapshots handle disjoint ranges and finite source timeline only',()=>{
+ const h=harness(),key='abcdefghijklmnopqrstuvwxyzABCDEF',url=h.location.href;
+ h.video.seekable={length:2,start:i=>[0,50][i],end:i=>[20,80][i]};
+ h.video.currentTime=66;h.request('start');
+ const control=(action,value)=>h.request('control',key,url,false,{action,value});
+ let state=h.request('poll').state;assert.equal(state.seekStart,50);assert.equal(state.seekEnd,80);
+ assert.equal(control('seek',25).ok,false);assert.equal(control('seek',72).ok,true);
+ h.video.seekable={length:0};state=h.request('poll').state;
+ assert.equal(state.seekStart,null);assert.equal(state.seekEnd,null);
+ assert.equal(control('seek',10).ok,false);
 });

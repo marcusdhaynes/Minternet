@@ -4,7 +4,7 @@
 // discarded as soon as they leave the short rolling playback window.
 (()=>{
   const MAX_QUEUE=8,MAX_B64=700000,POLL_MS=160;
-  function start(video,selection,{command,onStatus,onFrame,onStage}){
+  function start(video,selection,{command,onStatus,onFrame,onStage,onState,onControlError}){
     const key=selection.key,mime=selection.mime;
     if(!/^[-_A-Za-z0-9]{32}$/.test(key)||!['video/webm;codecs=vp8','video/webm;codecs=vp9'].includes(mime)||
        !window.MediaSource?.isTypeSupported(mime))throw Error('Live preview codec is unavailable.');
@@ -52,13 +52,32 @@
         if(queue.length)buffer.appendBuffer(queue.shift());
       }catch(e){fail(e);}
     }
+    // Keep one native control in flight, coalescing slider changes at the
+    // UI commit boundary. Native replies carry actual source state.
+    let pendingControl=null,controlVersion=0;
+    async function control(action,value){
+      if(closed||pendingControl)return;
+      ++controlVersion;
+      const task=command('stream-media-control',{key,action,value});
+      pendingControl=task;
+      try{
+        const reply=await task;
+        if(closed)return;
+        onState?.(reply.state);
+        if(reply.ok!==true)onControlError?.(reply.reason||'Source control rejected.');
+      }catch(e){if(!closed)onControlError?.(String(e?.message||e));}
+      finally{if(pendingControl===task)pendingControl=null;}
+    }
     async function poll(){
       if(closed)return;
       try{
+        const version=controlVersion;
         const r=await command('stream-media-poll',{key});
         if(closed)return;
         if(!Array.isArray(r?.chunks)||r.chunks.length>4)throw Error('Live preview returned invalid bytes.');
-        if(r.paused===true&&!sourcePaused){sourcePaused=true;onStatus('Source video is paused. Resume it in its tab.');}
+        if(!pendingControl&&version===controlVersion)onState?.(r.state);
+        if(r.controlError)onControlError?.(r.controlError);
+        if(r.paused===true&&!sourcePaused){sourcePaused=true;onStatus(null);}
         else if(r.paused!==true&&sourcePaused){sourcePaused=false;lastFrame=Date.now();waiting=true;}
         if(!firstBatch&&r.chunks.length){firstBatch=true;onStage?.("player-first-batch");}
         for(const encoded of r.chunks){
@@ -96,7 +115,7 @@
       if(Date.now()-lastFrame>4500&&!waiting){waiting=true;onStatus(firstFrame?'Waiting for source video…':'Waiting for the first live frame…');}
       if(Date.now()-lastFrame>18000)fail('The source stopped supplying video frames. Reopen Stream to retry.');
     },700);
-    return {stop};
+    return {stop,control};
   }
   window.MinternetStreamPreview={start};
 })();

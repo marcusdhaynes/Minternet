@@ -16,7 +16,45 @@
   const volume={level:100,muted:false};
   let current=null,url=null,sourceGeneration=0,normalizing=false,normalizingGeneration=0,usedCodecFallback=false;
   let streamSession=null,streamKey=null;
-  const liveBadge=$('liveStreamBadge');
+  const liveBadge=$('liveStreamBadge'),streamMute=$('streamMute'),streamVolume=$('streamVolume'),
+    streamMuteWaves=$('streamMuteWaves');
+  let streamState=null,streamBusy=false,seekEditing=false,volumeEditing=false;
+  function streamControls(state){
+    if(!state||streamKey===null)return;
+    streamState=state;
+    const seekable=Number.isFinite(state.seekStart)&&Number.isFinite(state.seekEnd)&&state.seekEnd>state.seekStart;
+    document.body.classList.toggle('stream-nonseekable',!seekable);
+    playbackIcon.innerHTML=state.paused?'<path d="m8.5 5.5 10.5 6.5-10.5 6.5V5.5Z"/>':'<path d="M8 5.5v13m8-13v13"/>';
+    toggle.title=state.paused?'Play source':'Pause source';
+    toggle.setAttribute('aria-label',toggle.title);
+    toggle.disabled=streamBusy;
+    streamMute.title=state.muted?'Unmute source':'Mute source';
+    streamMute.setAttribute('aria-label',streamMute.title);
+    streamMute.setAttribute('aria-pressed',String(state.muted));
+    streamMuteWaves.setAttribute('d',state.muted?'M16 9l5 6m0-6-5 6':'M16 9q4 3 0 6m2-8q6 5 0 10');
+    streamMute.disabled=streamBusy;streamVolume.disabled=streamBusy;
+    if(!volumeEditing)streamVolume.value=String(Math.round(state.volume*100));
+    streamVolume.setAttribute('aria-valuetext',Math.round(state.volume*100)+'%');
+    scrubber.disabled=!seekable||streamBusy;
+    if(seekable){
+      if(!seekEditing){
+        const progress=(state.currentTime-state.seekStart)/(state.seekEnd-state.seekStart);
+        scrubber.value=String(Math.round(Math.max(0,Math.min(1,progress))*1000));
+        currentTime.textContent=clock(state.currentTime);
+      }
+      durationTime.textContent=clock(state.seekEnd);
+    }
+    liveBadge.textContent=state.paused?'Paused':seekable?'Stream':'LIVE';
+  }
+  async function controlStream(action,value){
+    if(streamKey===null||!streamSession||!streamState||streamBusy)return;
+    const session=streamSession;
+    streamBusy=true;streamControls(streamState);
+    try{await session.control(action,value);}
+    finally{
+      if(streamSession===session){streamBusy=false;streamControls(streamState);showControls();}
+    }
+  }
   const HIDE_DELAY=5000,DRAG_THRESHOLD=5,MIN_VIDEO_WIDTH=80;
   let controlsDelay=HIDE_DELAY;
   const geometry=window.MinternetMediaGeometry;
@@ -170,10 +208,41 @@
   }
   function stopStream(){
     streamSession?.stop();streamSession=null;streamKey=null;
-    document.body.classList.remove('live-stream');liveBadge.hidden=true;
+    document.body.classList.remove('live-stream','stream-nonseekable');liveBadge.hidden=true;
+    streamState=null;streamBusy=false;seekEditing=false;volumeEditing=false;
+    streamMute.hidden=true;streamVolume.hidden=true;
+    toggle.disabled=false;scrubber.disabled=false;
+    toggle.title='Play / Pause · Hold to Stop';
   }
   function streamSmokeStage(selection,stage,metrics={}){
     if(selection?.streamSmoke===true)void tauri?.core?.invoke('browser_action',{name:'stream-media-smoke-stage',value:{stage,...metrics}}).catch(()=>{});
+  }
+  async function streamSmokeControls(video){
+    const wait=async check=>{
+      const until=Date.now()+8000;
+      while(Date.now()<until){
+        if(check())return;
+        await new Promise(resolve=>setTimeout(resolve,100));
+      }
+      throw Error('Source media control did not reach expected state.');
+    };
+    await wait(()=>!streamBusy&&streamState&&!streamState.paused);
+    if(toggle.disabled||streamMute.hidden||streamVolume.hidden||
+      !document.body.classList.contains('stream-nonseekable')||!scrubber.disabled)
+      throw Error('Live source controls are not correctly available.');
+    // Drive the actual floating player's buttons/sliders. The resulting
+    // state comes back from the original selected video via native frame
+    // execution, not from the muted receiver or optimistic UI toggles.
+    toggle.click();await wait(()=>!streamBusy&&streamState.paused);
+    const originalMute=streamState.muted,originalVolume=streamState.volume;
+    streamMute.click();await wait(()=>!streamBusy&&streamState.muted!==originalMute);
+    streamVolume.value='35';streamVolume.dispatchEvent(new Event('change'));
+    await wait(()=>!streamBusy&&Math.abs(streamState.volume-.35)<.001);
+    streamVolume.value=String(Math.round(originalVolume*100));
+    streamVolume.dispatchEvent(new Event('change'));
+    await wait(()=>!streamBusy&&Math.abs(streamState.volume-originalVolume)<.01);
+    streamMute.click();await wait(()=>!streamBusy&&streamState.muted===originalMute);
+    toggle.click();await wait(()=>!streamBusy&&!streamState.paused&&video.muted);
   }
   function streamSmokeFrame(selection,video){
     if(!selection.streamSmoke)return ()=>{};
@@ -182,9 +251,9 @@
     const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180;
     const ctx=canvas.getContext('2d',{willReadFrequently:true});
     const stamps=new Set(),colors=new Set();
-    let frames=0,maxLagMs=0,reported=false;
+    let frames=0,maxLagMs=0,reported=false,controlsChecked=false,controlsStarted=false;
     return ()=>{
-      if(reported||!ctx)return;
+      if(reported||!ctx||(controlsStarted&&!controlsChecked))return;
       try{
         ctx.drawImage(video,0,0,320,180);
         let stamp=0;
@@ -201,9 +270,17 @@
         stamps.add(stamp);colors.add(color[0]>color[2]?'red':'blue');frames++;
         if(frames===1||frames%8===0)streamSmokeStage(selection,'player-proof-candidate',{frames,stamps:stamps.size,colors:colors.size,lag:maxLagMs});
         if(frames>=8&&stamps.size>=5&&colors.size===2){
+          if(!controlsStarted){
+            controlsStarted=true;
+            void streamSmokeControls(video).then(()=>{
+              // Require fresh moving decoded frames after resume, too.
+              controlsChecked=true;frames=0;stamps.clear();colors.clear();maxLagMs=0;
+            }).catch(e=>{reported=true;streamSmokeStage(selection,'player-proof-rejected');fail(String(e));});
+            return;
+          }
           reported=true;
           void tauri.core.invoke('browser_action',{name:'stream-media-smoke-proof',
-            value:{frames,distinct:stamps.size,colors:colors.size,maxLagMs,muted:video.muted}})
+            value:{frames,distinct:stamps.size,colors:colors.size,maxLagMs,muted:video.muted,controlsChecked}})
             .then(()=>{streamSmokeStage(selection,'player-proof-accepted');close.click();}).catch(e=>{streamSmokeStage(selection,'player-proof-rejected');fail(String(e));});
         }
       }catch{streamSmokeStage(selection,'player-pixel-read-failed');}
@@ -220,7 +297,9 @@
       media.pause();media.removeAttribute('src');media.hidden=true;media.load();
     }
     current='video';document.body.dataset.mode='video';
-    document.body.classList.add('live-stream');
+    document.body.classList.add('live-stream','stream-nonseekable');
+    toggle.disabled=true;streamMute.hidden=false;streamVolume.hidden=false;
+    streamMute.disabled=true;streamVolume.disabled=true;scrubber.disabled=true;
     controls.hidden=false;liveBadge.hidden=false;
     liveBadge.textContent='Connecting…';
     subtitlePanel.hidden=true;subtitleOverlay.hidden=true;subtitleEnabled=false;subtitleCues=[];
@@ -234,8 +313,10 @@
         onStatus:message=>{
           if(sourceGeneration!==generation)return;
           if(message){streamSmokeStage(selection,'player-status-waiting');liveBadge.textContent='Stream waiting';fail(message);}
-          else{liveBadge.textContent='LIVE · source controls';error.hidden=true;}
+          else{if(streamState)streamControls(streamState);error.hidden=true;}
         },
+        onState:state=>{if(sourceGeneration===generation)streamControls(state);},
+        onControlError:message=>{if(sourceGeneration===generation)fail(message);},
         onFrame:streamSmokeFrame(selection,mediaElements.video),
         onStage:stage=>streamSmokeStage(selection,stage)
       });
@@ -334,7 +415,7 @@
   for(const type of ['pointerup','pointercancel','pointerleave'])
     toggle.addEventListener(type,()=>clearTimeout(stopHoldTimer));
   toggle.addEventListener('click',async()=>{
-    if(streamKey!==null)return;
+    if(streamKey!==null){if(streamState)void controlStream(streamState.paused?'play':'pause');return;}
     if(holdFired){holdFired=false;return;}
     const media=active();if(!media)return;
     if(media.paused){
@@ -387,7 +468,26 @@
       showControls();
     }catch(e){fail('Full screen failed: '+String(e?.message||e));}
   });
+  streamMute.addEventListener('click',()=>{if(streamState)void controlStream('mute',!streamState.muted);});
+  streamVolume.addEventListener('input',()=>{volumeEditing=true;});
+  streamVolume.addEventListener('change',()=>{
+    volumeEditing=false;void controlStream('volume',Number(streamVolume.value)/100);
+  });
+  streamVolume.addEventListener('blur',()=>{volumeEditing=false;});
+  scrubber.addEventListener('change',()=>{
+    if(streamKey!==null&&streamState&&Number.isFinite(streamState.seekStart)&&Number.isFinite(streamState.seekEnd)){
+      seekEditing=false;
+      void controlStream('seek',streamState.seekStart+(streamState.seekEnd-streamState.seekStart)*Number(scrubber.value)/1000);
+    }
+  });
+  scrubber.addEventListener('blur',()=>{seekEditing=false;});
   scrubber.addEventListener('input',()=>{
+    if(streamKey!==null){
+      if(streamState&&Number.isFinite(streamState.seekStart)&&Number.isFinite(streamState.seekEnd)){
+        seekEditing=true;currentTime.textContent=clock(streamState.seekStart+(streamState.seekEnd-streamState.seekStart)*Number(scrubber.value)/1000);
+      }
+      return;
+    }
     const media=active();
     if(media&&Number.isFinite(media.duration)&&media.duration>0){
       media.currentTime=media.duration*Number(scrubber.value)/1000;
@@ -510,7 +610,7 @@
       applyResizeGesture(g);
       setTimeout(()=>{void snapToEdge();},140);
     }
-    if(!g.dragged&&!g.resize&&event.type==='pointerup'&&streamKey===null)toggle.click();
+    if(!g.dragged&&!g.resize&&event.type==='pointerup')toggle.click();
     showControls();
   }
   root.addEventListener('pointerdown',startGesture,true);
@@ -613,7 +713,7 @@
         else close.click();
       }).catch(()=>close.click());return;
     }
-    if(event.key===' '&&current&&event.target!==scrubber){
+    if(event.key===' '&&current&&event.target!==scrubber&&event.target!==streamVolume&&!event.target.closest?.('button')){
       event.preventDefault();toggle.click();
     }
   });

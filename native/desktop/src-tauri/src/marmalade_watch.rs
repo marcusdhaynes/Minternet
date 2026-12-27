@@ -1,11 +1,13 @@
 //! Explicit local tab association for Internet Sync. No remote native command
 //! access, file extraction, DRM handling, or transmission to other viewers.
-use super::{Browser,extensions,navigate_tab,display_active};
-use std::{collections::HashMap,sync::Mutex};
+use super::{Browser,extensions,navigate_tab,display_active,stream_frames};
+use std::{collections::HashMap,sync::{Mutex,Arc,mpsc},time::{Duration,Instant}};
 use serde_json::{json,Value};
 use tauri::{AppHandle,Manager};
 #[derive(Clone)]
-struct Link{source:u32,url:String,session:String,acknowledged:bool}
+enum MediaTarget{Top,Frame{handle:stream_frames::FrameRef,url:String}}
+#[derive(Clone)]
+struct Link{source:u32,url:String,session:String,acknowledged:bool,media:Arc<Mutex<Option<MediaTarget>>>,offer:Arc<Mutex<Option<String>>>}
 #[derive(Default)]
 pub struct WatchState(Mutex<HashMap<u32,Link>>);
 fn room(u:&tauri::Url)->bool{u.scheme()=="https"&&matches!(u.host_str(),Some("marmaladeum.com"|"www.marmaladeum.com"))&&matches!(u.path(),"/"|"/index.html")&&u.username().is_empty()&&u.password().is_none()}
@@ -84,7 +86,7 @@ pub fn start(app:&AppHandle)->Result<Value,String>{
         (source,url,target,existing.is_some())
     };
     let session=format!("{:032x}",rand::random::<u128>());
-    let link=Link{source,url:url.clone(),session:session.clone(),acknowledged:false};
+    let link=Link{source,url:url.clone(),session:session.clone(),acknowledged:false,media:Arc::new(Mutex::new(None)),offer:Arc::new(Mutex::new(None))};
     let previous=app.state::<WatchState>().0.lock().map_err(|e|e.to_string())?.insert(target,link);
     if let Some(old)=previous{let _=dispatch_mirror(app,&old,"mirror-stop",None);}
     if existing{display_active(app);answer(app,target,json!({"source":"minternet-marmalade","type":"selected","url":url,"session":session,"protocol":2}));}
@@ -120,14 +122,132 @@ fn local_sdp(s:&str)->bool{
     s.lines().any(|l|l.starts_with("a=candidate:")) &&
     s.lines().filter(|l|l.starts_with("a=candidate:")).all(|l|l.contains(" typ host"))
 }
-fn dispatch_mirror(app:&AppHandle,link:&Link,action:&str,sdp:Option<&str>)->Result<(),String>{
+// Resolve one explicit source tab to an ordinary document or an embedded
+// player frame. Frame handles are bound to a native label and navigation
+// generation; only fixed media operations are evaluated in that document.
+fn source_view(app:&AppHandle,link:&Link)->Result<tauri::Webview,String>{
     let allowed=app.state::<Mutex<Browser>>().lock().ok().is_some_and(|b|b.tabs.iter().any(|t|t.id==link.source&&!t.private&&!t.tor&&t.secret_id.is_none()&&t.url==link.url));
     if !allowed{return Err("Original video tab changed or closed.".into());}
     let view=app.get_webview(&format!("tab-{}",link.source)).ok_or("Original video tab is unavailable")?;
     if view.url().map_err(|e|e.to_string())?.as_str()!=link.url{return Err("Original page changed.".into());}
-    let request=json!({"action":action,"session":link.session,"url":link.url,"sdp":sdp});
-    let code=format!("if(!window.MarmaladeLocalMirror){{{}}}\nvoid window.MarmaladeLocalMirror.sender({},m=>window.chrome.webview.postMessage(JSON.stringify({{minternetMarmalade:1,action:'mirror-result',...m}})));",include_str!("marmalade_local_mirror.js"),request);
-    view.eval(&code).map_err(|e|e.to_string())
+    Ok(view)
+}
+fn parse_reply(raw:&str)->Result<Value,String>{
+    if raw.len()>40000{return Err("Video response too large.".into());}
+    let value:Value=serde_json::from_str(raw).map_err(|_|"Invalid video response")?;
+    if let Some(s)=value.as_str(){serde_json::from_str(s).map_err(|_|"Invalid video response".into())}else{Ok(value)}
+}
+fn evaluate(view:&tauri::Webview,target:&MediaTarget,script:&str,timeout:Duration)->Result<Value,String>{
+    let raw=match target{
+        MediaTarget::Top=>{
+            let(tx,rx)=mpsc::sync_channel(1);
+            view.eval_with_callback(script,move|v|{if v.len()<=40000{let _=tx.send(v.to_string());}}).map_err(|e|e.to_string())?;
+            rx.recv_timeout(timeout).map_err(|_|"Video player did not respond")?
+        },
+        MediaTarget::Frame{handle,..}=>stream_frames::execute(view,*handle,script.to_owned()).recv_timeout(timeout)
+            .map_err(|_|"The embedded video frame changed or did not respond")?.1
+    };
+    parse_reply(&raw)
+}
+fn player_script(request:Value)->String{
+    include_str!("marmalade_watch_player.js").replace("__REQUEST__",&request.to_string())
+}
+fn select_media(view:&tauri::Webview,link:&Link)->Result<MediaTarget,String>{
+    // Hold only this per-link selection lease. Never hold the Browser or
+    // WatchState mutex across native WebView callbacks.
+    let mut selected=link.media.lock().map_err(|e|e.to_string())?;
+    if let Some(target)=selected.as_ref(){return Ok(target.clone());}
+    let frames=stream_frames::probe(view,player_script(json!({"action":"probe","embedded":true,"url":null})));
+    let top=evaluate(view,&MediaTarget::Top,&player_script(json!({"action":"probe","url":link.url})),Duration::from_millis(700)).ok();
+    let top_ready=top.as_ref().is_some_and(|v|v["ready"]==true);
+    if top.as_ref().is_some_and(|v|v["playing"]==true){*selected=Some(MediaTarget::Top);return Ok(MediaTarget::Top);}
+    let deadline=Instant::now()+Duration::from_millis(950);
+    let mut best:Option<(MediaTarget,u64)>=None;
+    while let Ok((handle,raw))=frames.recv_timeout(deadline.saturating_duration_since(Instant::now())){
+        if let Ok(v)=parse_reply(&raw){
+            if v["ready"]==true&&v["playing"]==true{
+                if let (Some(url),Some(area))=(v["url"].as_str().filter(|u|u.len()<=8192),v["area"].as_u64().filter(|a|*a>0&&*a<=16384u64*16384)){
+                    // Do not navigate to, expose, log or retrieve this URL.
+                    // It is only a document binding for native frame dispatch.
+                    let eligible=tauri::Url::parse(url).ok().is_some_and(|u|u.scheme()=="https"&&u.username().is_empty()&&u.password().is_none());
+                    if eligible&&best.as_ref().is_none_or(|(_,current)|area>*current){best=Some((MediaTarget::Frame{handle,url:url.to_owned()},area));}
+                }
+            }
+        }
+        if Instant::now()>=deadline{break;}
+    }
+    let target=best.map(|(t,_)|t).or_else(||top_ready.then_some(MediaTarget::Top)).unwrap_or(MediaTarget::Top);
+    // A failing probe is not a durable selection: retry once playback starts.
+    if top_ready||matches!(&target,MediaTarget::Frame{..}){*selected=Some(target.clone());}
+    Ok(target)
+}
+fn dispatch_mirror(app:&AppHandle,link:&Link,action:&str,sdp:Option<&str>)->Result<(),String>{
+    let view=source_view(app,link)?;
+    let media=if action=="mirror-offer"{select_media(&view,link)?}else{
+        let Some(t)=link.media.lock().map_err(|e|e.to_string())?.clone()else{return Ok(());};t
+    };
+    let (url,embedded)=match &media{MediaTarget::Top=>(link.url.as_str(),false),MediaTarget::Frame{url,..}=>(url.as_str(),true)};
+    let request=json!({"action":action,"session":link.session,"url":url,"sdp":sdp,"embedded":embedded});
+    if !embedded{
+        let code=format!("if(!window.MarmaladeLocalMirror){{{}}}\nvoid window.MarmaladeLocalMirror.sender({},m=>window.chrome.webview.postMessage(JSON.stringify({{minternetMarmalade:1,action:'mirror-result',...m}})));",include_str!("marmalade_local_mirror.js"),request);
+        return view.eval(&code).map_err(|e|e.to_string());
+    }
+    // The top-level WebMessage receiver intentionally cannot accept a frame
+    // sender. Poll a bounded, session-specific result from this exact frame
+    // instead of granting that document any native command bridge.
+    let sender=include_str!("marmalade_local_mirror.js");
+    if action!="mirror-offer"{
+        if action=="mirror-stop"{if let Ok(mut offer)=link.offer.lock(){*offer=None;}}
+        let code=format!("if(window.MarmaladeLocalMirror)void window.MarmaladeLocalMirror.sender({},()=>{{}});true",request);
+        let _=evaluate(&view,&media,&code,Duration::from_millis(1200))?;
+        return Ok(());
+    }
+    let offer=sdp.ok_or("Missing embedded offer")?.to_owned();
+    {
+        let mut current=link.offer.lock().map_err(|e|e.to_string())?;
+        if current.as_deref()==Some(offer.as_str()){return Ok(());}
+        *current=Some(offer.clone());
+    }
+    let current_offer=||link.offer.lock().ok().is_some_and(|v|v.as_deref()==Some(offer.as_str()));
+    let secret=format!("{:032x}",rand::random::<u128>());
+    let code=format!("if(!window.MarmaladeLocalMirror){{{sender}}}\n(()=>{{let result=null;let key={};const request={request};if(location.href!==request.url)return {{ok:false}};window.__minternetMarmaladeFrameReply=candidate=>{{if(candidate!==key)return null;const value=result;result=null;return value;}};void window.MarmaladeLocalMirror.sender(request,m=>{{if(m?.session===request.session)result=m;}});return {{ok:true}};}})()",json!(secret));
+    let outcome=(||->Result<(),String>{
+    if !current_offer(){return Ok(());}
+    if evaluate(&view,&media,&code,Duration::from_millis(1500))?["ok"]!=true{return Err("Embedded player changed before local mirroring began.".into());}
+    let poll=format!("window.__minternetMarmaladeFrameReply?.({})??null",json!(secret));
+    let until=Instant::now()+Duration::from_secs(12);
+    while Instant::now()<until{
+        if !current_offer(){return Ok(());}
+        source_view(app,link)?;
+        let target=app.state::<WatchState>().0.lock().ok().and_then(|s|s.iter().find(|(_,l)|l.session==link.session&&l.source==link.source&&l.url==link.url&&l.acknowledged).map(|(id,_)|*id));
+        let Some(target)=target else{return Ok(());};
+        let value=evaluate(&view,&media,&poll,Duration::from_secs(1))?;
+        if !current_offer(){return Ok(());}
+        match value["type"].as_str(){
+            Some("mirror-answer")=>{
+                if value["session"].as_str()!=Some(link.session.as_str()){return Err("Embedded response did not match the selected session.".into());}
+                let sdp=value["sdp"].as_str().filter(|s|local_sdp(s)).ok_or("No permitted local media connection.")?;
+                answer(app,target,json!({"source":"minternet-marmalade","type":"mirror-answer","session":link.session,"sdp":sdp,"sourceMuted":value["sourceMuted"].as_bool().unwrap_or(false)}));return Ok(());
+            },
+            Some("mirror-error")=>return Err(value["error"].as_str().unwrap_or("Embedded local mirror failed.").chars().take(200).collect()),
+            _=>{}
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    Err("Embedded video did not establish a local connection.".into())
+    })();
+    if outcome.is_err(){
+        // Clear only our failed offer. A superseding offer/stop must never
+        // be overwritten or receive an error from this retired connection.
+        let still_current=link.offer.lock().ok().is_some_and(|mut v|{
+            if v.as_deref()==Some(offer.as_str()){*v=None;true}else{false}
+        });
+        if !still_current{return Ok(());}
+        let stop=json!({"action":"mirror-stop","session":link.session,"url":url,"embedded":true});
+        let code=format!("if(window.MarmaladeLocalMirror)void window.MarmaladeLocalMirror.sender({},()=>{{}});true",stop);
+        let _=evaluate(&view,&media,&code,Duration::from_millis(700));
+    }
+    outcome
 }
 pub fn message(app:&AppHandle,target:u32,from:&str,m:Value){
     let Ok(sender)=tauri::Url::parse(from)else{return};
@@ -176,16 +296,13 @@ pub fn message(app:&AppHandle,target:u32,from:&str,m:Value){
     let app=app.clone();
     std::thread::spawn(move||{
         let response=(||->Result<Value,String>{
-            let allowed=app.state::<Mutex<Browser>>().lock().ok().is_some_and(|b|b.tabs.iter().any(|t|t.id==link.source&&!t.private&&!t.tor&&t.secret_id.is_none()&&t.url==link.url));
-            if !allowed{return Err("Original video tab changed or closed. Select Watch Together again.".into());}
-            let view=app.get_webview(&format!("tab-{}",link.source)).ok_or("Original tab is unavailable")?;
-            if view.url().map_err(|e|e.to_string())?.as_str()!=link.url{return Err("Original page changed; reconnect it.".into());}
-            let script=include_str!("marmalade_watch_player.js").replace("__REQUEST__",&request.to_string());
-            let(tx,rx)=std::sync::mpsc::sync_channel(1);
-            view.eval_with_callback(&script,move|v|{let _=tx.send(v.to_string());}).map_err(|e|e.to_string())?;
-            let raw=rx.recv_timeout(std::time::Duration::from_millis(1400)).map_err(|_|"Video player did not respond")?;
-            let v:Value=serde_json::from_str(&raw).map_err(|_|"Invalid video response")?;
-            let v=if let Some(s)=v.as_str(){serde_json::from_str(s).unwrap_or(Value::Null)}else{v};
+            let view=source_view(&app,&link)?;
+            let media=select_media(&view,&link)?;
+            let mut request=request;
+            if let MediaTarget::Frame{url,..}=&media{request["url"]=json!(url);request["embedded"]=json!(true);}
+            let script=player_script(request);
+            let v=evaluate(&view,&media,&script,Duration::from_millis(1000))?;
+            source_view(&app,&link)?;
             if v["error"].is_string(){return Err(v["error"].as_str().unwrap_or("").chars().take(180).collect());}
             if !v["time"].is_number()||!v["playing"].is_boolean(){return Err("No accessible HTML video in the selected tab".into());}
             Ok(v)

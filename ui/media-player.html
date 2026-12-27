@@ -37,6 +37,10 @@
           aria-label="Play or Pause, Hold to Stop" title="Play / Pause · Hold to Stop">
           <svg id="playbackIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8.5 5.5 10.5 6.5-10.5 6.5V5.5Z"/></svg>
         </button>
+        <button id="streamMute" class="player-icon-button" type="button" aria-label="Mute source" title="Mute source" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" aria-hidden="true"><path d="M4 10h4l5-4v12l-5-4H4z"/><path id="streamMuteWaves" d="M16 9q4 3 0 6m2-8q6 5 0 10"/></svg>
+        </button>
+        <input id="streamVolume" type="range" min="0" max="100" step="1" value="100" aria-label="Source volume" title="Source volume" hidden>
         <span class="player-action-spacer"></span>
         <span id="liveStreamBadge" hidden>LIVE · source controls</span>
         <button id="subtitleToggle" class="player-icon-button" type="button" aria-label="Subtitles" title="Subtitles" aria-expanded="false">

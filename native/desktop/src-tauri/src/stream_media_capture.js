@@ -1,6 +1,6 @@
 // Executed only via trusted native browser commands, in the explicitly selected
 // normal tab. No URL or cookie is sent to the receiver; no saved file or network.
-(operation, key, expectedUrl, embedded) => {
+(operation, key, expectedUrl, embedded, control) => {
   'use strict';
   if (embedded) {
     // Honor sandboxed/opaque documents and ordinary media restrictions.
@@ -37,19 +37,19 @@
       let used=false;const issued=Date.now(),original=location.href;
       window[probeSlot]=candidate=>{
         if(used||candidate!==key||location.href!==original||Date.now()-issued>4000)return false;
-        used=true;return true;
+        used=true;return selected;
       };
       return {playing:true,area:selected.videoWidth*selected.videoHeight,url:location.href};
     }
     return {playing:true,area:selected.videoWidth*selected.videoHeight};
   }
-  if(operation==='stop'||operation==='poll'){
-    return typeof window[slot]==='function' ? window[slot](operation,key) : {error:'The source video is no longer available.'};
+  if(operation==='stop'||operation==='poll'||operation==='control'){
+    return typeof window[slot]==='function' ? window[slot](operation,key,control) : {error:'The source video is no longer available.'};
   }
   if(operation!=='start')return {error:'Unknown stream operation.'};
-  if(embedded&&(typeof window[probeSlot]!=='function'||!window[probeSlot](key)))
+  const video=embedded?(typeof window[probeSlot]==='function'?window[probeSlot](key):null):videos().find(allowed);
+  if(embedded&&(!video||!allowed(video)||video.paused||video.ended||!video.isConnected))
     return {error:'Embedded video selection expired; choose Stream again.'};
-  const video=videos().find(allowed);
   if(!video)return {error:'No capturable playing video in this tab. Protected or unsupported video cannot be mirrored.'};
   const mime=['video/webm;codecs=vp8','video/webm;codecs=vp9'].find(type=>window.MediaRecorder?.isTypeSupported(type));
   if(!mime)return {error:'This browser does not support the live preview codec.'};
@@ -79,16 +79,55 @@
   // The session token and encoded bytes stay in closure state, never a DOM
   // attribute or publicly-readable window object. The source page receives
   // no native IPC rights and cannot select another tab.
-  const dispatch=(action,candidate)=>{
+  const snapshot=()=>{
+    const duration=Number.isFinite(video.duration)&&video.duration>0?video.duration:null;
+    let seekStart=null,seekEnd=null;
+    if(duration!==null){
+      for(let i=0;i<Math.min(video.seekable?.length||0,32);i++){
+        const start=video.seekable.start(i),end=video.seekable.end(i);
+        if(Number.isFinite(start)&&Number.isFinite(end)&&start>=0&&end>start&&end<=duration+0.01){
+          // Use the actual available continuous range, not the receiver's
+          // rolling MSE buffer or an inaccessible gap in the source.
+          if(seekStart===null||(video.currentTime>=start&&video.currentTime<=end)){
+            seekStart=start;seekEnd=Math.min(end,duration);
+          }
+        }
+      }
+    }
+    return {paused:video.paused,muted:video.muted,volume:Number.isFinite(video.volume)?video.volume:1,
+      currentTime:Number.isFinite(video.currentTime)?Math.max(0,video.currentTime):0,duration,seekStart,seekEnd};
+  };
+  let controlError=null;
+  const dispatch=(action,candidate,command)=>{
     if(candidate!==key)return {error:'The source video is no longer available.'};
     if(action==='stop'){s.stop('Stopped.');return {ok:true,tracksStopped:mirrorTrack.readyState==='ended',sourcePlaying:!video.paused&&!video.ended&&(typeof video.srcObject?.getTracks!=='function'||video.srcObject.getTracks().every(t=>t.readyState==='live'))};}
-    if(action!=='poll')return {error:'Unknown video operation.'};
+    if(action!=='poll'&&action!=='control')return {error:'Unknown video operation.'};
     if(s.video.mediaKeys||s.video.disablePictureInPicture||!s.video.isConnected||s.video.ended)
       s.stop('The source video ended or no longer permits capture.');
     if(Date.now()-s.lease>8000)s.stop("The live preview lease expired.");
     if(s.error)return {error:s.error};
     s.lease=Date.now();
-    return {mime:s.mime,chunks:s.chunks.splice(0,4),paused:video.paused};
+    if(action==='control'){
+      controlError=null;
+      try{
+        switch(command?.action){
+          case 'play': Promise.resolve(video.play()).catch(()=>{controlError='The source refused playback. Use its tab to resume.';});break;
+          case 'pause': video.pause();break;
+          case 'mute': if(typeof command.value!=='boolean')throw Error();video.muted=command.value;break;
+          case 'volume': if(!Number.isFinite(command.value)||command.value<0||command.value>1)throw Error();video.volume=command.value;break;
+          case 'seek': {
+            const state=snapshot(),time=command.value;
+            if(!Number.isFinite(time)||state.seekStart===null||time<state.seekStart||time>state.seekEnd)
+              return {ok:false,reason:'That position is not seekable.',state};
+            video.currentTime=time;break;
+          }
+          default: return {ok:false,reason:'Unsupported source control.',state:snapshot()};
+        }
+      }catch{return {ok:false,reason:'The source rejected this media control.',state:snapshot()};}
+      return {ok:true,state:snapshot()};
+    }
+    const state=snapshot(),message=controlError;controlError=null;
+    return {mime:s.mime,chunks:s.chunks.splice(0,4),paused:state.paused,state,controlError:message};
   };
   window[slot]=dispatch;
   let interval;

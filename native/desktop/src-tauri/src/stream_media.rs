@@ -33,9 +33,9 @@ fn checked_view(app:&AppHandle,s:&Source)->Result<Webview,String>{
     if view.url().map_err(|e|e.to_string())?.as_str()!=s.url{return Err("The source tab navigated.".into());}
     Ok(view)
 }
-fn script(s:&Source,operation:&str)->String{
+fn script(s:&Source,operation:&str,control:Option<&Value>)->String{
     let (url,embedded)=s.frame.as_ref().map(|f|(f.url.as_str(),true)).unwrap_or((s.url.as_str(),false));
-    format!("({CAPTURE})({},{},{},{embedded})",json!(operation),json!(s.key),json!(url))
+    format!("({CAPTURE})({},{},{},{embedded},{})",json!(operation),json!(s.key),json!(url),json!(control))
 }
 fn frame_probe_script(key:&str)->String{
     format!("({CAPTURE})({}, {},null,true)",json!("probe"),json!(key))
@@ -63,13 +63,13 @@ fn parse(raw:&str)->Result<Value,String>{
     let v:Value=serde_json::from_str(raw).map_err(|_|"Invalid preview response")?;
     if let Some(inner)=v.as_str(){serde_json::from_str(inner).map_err(|_|"Invalid preview response".into())}else{Ok(v)}
 }
-fn request(app:&AppHandle,s:&Source,operation:&str)->Result<Value,String>{
+fn request(app:&AppHandle,s:&Source,operation:&str,control:Option<&Value>)->Result<Value,String>{
     let view=match checked_view(app,s){Ok(v)=>v,Err(e)=>{if is_smoke(s){smoke_stage("native-source-view-check-failed");}return Err(e);}};
     let reply=if let Some(f)=&s.frame{
-        stream_frames::execute(&view,f.handle,script(s,operation)).recv_timeout(Duration::from_millis(1500)).map(|(_,raw)|raw)
+        stream_frames::execute(&view,f.handle,script(s,operation,control)).recv_timeout(Duration::from_millis(1500)).map(|(_,raw)|raw)
     }else{
         let (tx,rx)=mpsc::sync_channel(1);
-        view.eval_with_callback(&script(s,operation),move|value|{
+        view.eval_with_callback(&script(s,operation,control),move|value|{
             if value.len()<=MAX_REPLY{let _=tx.send(value.to_string());}
         }).map_err(|e|e.to_string())?;
         rx.recv_timeout(Duration::from_millis(1500))
@@ -92,7 +92,7 @@ fn request(app:&AppHandle,s:&Source,operation:&str)->Result<Value,String>{
 }
 fn stop_source(app:&AppHandle,s:&Source){
     if let Ok(view)=checked_view(app,s){
-        let js=script(s,"stop");
+        let js=script(s,"stop",None);
         // Test-only verification; ordinary capture never writes a file.
         let smoke=is_smoke(s)&&std::env::temp_dir().join(format!("minternet-stream-{}.ok",std::process::id())).exists();
         if let Some(f)=&s.frame {
@@ -186,7 +186,7 @@ pub(super) fn list(app:&AppHandle)->Result<Value,String>{
         let Ok(view)=checked_view(app,&s) else{continue;};
         let frames=stream_frames::probe(&view,frame_probe_script(""));
         let (tx,rx)=mpsc::sync_channel(1);
-        let _=view.eval_with_callback(&script(&s,"probe"),move|value|{
+        let _=view.eval_with_callback(&script(&s,"probe",None),move|value|{
             if value.len()<1024{let _=tx.send(value.to_string());}
         });
         probes.push((s,title,rx,frames));
@@ -215,7 +215,7 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
     // Evaluate only the selected regular tab. Top-level browser playback has
     // priority. For an embedded player, choose the largest currently playing
     // accessible video frame, then bind a one-use probe to that document.
-    if request(app,&source,"probe").ok().and_then(|v|v.get("playing").and_then(Value::as_bool))!=Some(true){
+    if request(app,&source,"probe",None).ok().and_then(|v|v.get("playing").and_then(Value::as_bool))!=Some(true){
         let view=checked_view(app,&source)?;
         let handle=frame_playing(&view).ok_or("No supported playing video found in this tab or its embedded frames.")?;
         let grant=stream_frames::execute(&view,handle,frame_probe_script(&source.key)).recv_timeout(Duration::from_millis(1500))
@@ -228,7 +228,7 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
         source.frame=Some(FrameSource{handle,url:url.to_owned()});
         if is_smoke(&source){smoke_stage("native-embedded-frame-selected");}
     }
-    let data=match request(app,&source,"start"){Ok(data)=>data,Err(e)=>{stop_source(app,&source);return Err(e);}};
+    let data=match request(app,&source,"start",None){Ok(data)=>data,Err(e)=>{stop_source(app,&source);return Err(e);}};
     let metadata=(||{
         let mime=data.get("mime").and_then(Value::as_str).filter(|s|matches!(*s,"video/webm;codecs=vp8"|"video/webm;codecs=vp9"))
             .ok_or("The selected tab returned an unsupported preview format")?;
@@ -261,12 +261,48 @@ fn validate_batch(data:Value)->Result<Value,String>{
     if !chunks.iter().all(|c|c.as_str().is_some_and(|s|s.len()<=MAX_CHUNK&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'+'|b'/'|b'=')))){
         return Err("Invalid live preview bytes".into());
     }
-    Ok(json!({"chunks":chunks,"paused":data.get("paused").and_then(Value::as_bool).unwrap_or(false)}))
+    Ok(json!({"chunks":chunks,"paused":data.get("paused").and_then(Value::as_bool).unwrap_or(false),
+        "state":media_state(&data),"controlError":data.get("controlError").and_then(Value::as_str).map(|s|s.chars().take(120).collect::<String>())}))
+}
+// Whitelist fields and ranges. Do not relay a source URL or arbitrary reply.
+fn media_state(data:&Value)->Value{
+    let state=&data["state"];
+    let number=|key:&str,max:f64|state.get(key).and_then(Value::as_f64).filter(|v|v.is_finite()&&*v>=0.0&&*v<=max);
+    let duration=number("duration",1e9);
+    let start=number("seekStart",1e9);
+    let end=number("seekEnd",1e9);
+    let (start,end)=match (duration,start,end){(Some(d),Some(a),Some(b)) if a<b&&b<=d=>(Some(a),Some(b)),_=>(None,None)};
+    json!({"paused":state.get("paused").and_then(Value::as_bool).unwrap_or(true),
+        "muted":state.get("muted").and_then(Value::as_bool).unwrap_or(true),
+        "volume":number("volume",1.0).unwrap_or(1.0),"currentTime":number("currentTime",1e9).unwrap_or(0.0),
+        "duration":duration,"seekStart":start,"seekEnd":end})
+}
+fn checked_control(value:&Value)->Result<Value,String>{
+    let action=value.get("action").and_then(Value::as_str).ok_or("Missing source media control")?;
+    let val=value.get("value").unwrap_or(&Value::Null);
+    match action{
+        "play"|"pause" if val.is_null()=>Ok(json!({"action":action})),
+        "mute" if val.is_boolean()=>Ok(json!({"action":action,"value":val})),
+        "volume"|"seek" if val.as_f64().is_some_and(|n|n.is_finite()&&n>=0.0&&n<=if action=="volume"{1.0}else{1e9})=>Ok(json!({"action":action,"value":val})),
+        _=>Err("Unsupported source media control".into())
+    }
+}
+pub(super) fn control(app:&AppHandle,key:&str,value:&Value)->Result<Value,String>{
+    let command=checked_control(value)?;
+    let state=app.state::<StreamState>();
+    // Serialize against selection replacement. The source session, frame
+    // epoch and exact URL must still match; never operate on an active tab.
+    let _transition=state.transition.lock().map_err(|e|e.to_string())?;
+    let source=state.session.lock().map_err(|e|e.to_string())?.clone()
+        .filter(|s|s.key==key).ok_or("This live preview has stopped.")?;
+    let data=request(app,&source,"control",Some(&command))?;
+    Ok(json!({"ok":data.get("ok").and_then(Value::as_bool)==Some(true),"state":media_state(&data),
+        "reason":data.get("reason").and_then(Value::as_str).map(|s|s.chars().take(120).collect::<String>())}))
 }
 pub(super) fn poll(app:&AppHandle,key:&str)->Result<Value,String>{
     let source=app.state::<StreamState>().session.lock().map_err(|e|e.to_string())?.clone()
         .filter(|s|s.key==key).ok_or("This live preview has stopped.")?;
-    let result=request(app,&source,"poll").and_then(validate_batch);
+    let result=request(app,&source,"poll",None).and_then(validate_batch);
     if is_smoke(&source){
         if let Ok(ref batch)=result{
             let count=batch.get("chunks").and_then(Value::as_array).map_or(0,Vec::len);
@@ -279,6 +315,16 @@ pub(super) fn poll(app:&AppHandle,key:&str)->Result<Value,String>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn validates_fixed_source_control_and_filters_state(){
+   assert!(checked_control(&json!({"action":"pause"})).is_ok());
+   assert!(checked_control(&json!({"action":"volume","value":0.4})).is_ok());
+   assert!(checked_control(&json!({"action":"volume","value":2})).is_err());
+   assert!(checked_control(&json!({"action":"seek","value":-1})).is_err());
+   assert!(checked_control(&json!({"action":"eval","value":"alert(1)"})).is_err());
+   let safe=media_state(&json!({"state":{"duration":20,"seekStart":5,"seekEnd":10,"url":"private"}}));
+   assert_eq!(safe["seekStart"],5.0);assert!(safe.get("url").is_none());
+   assert!(media_state(&json!({"state":{"duration":20,"seekStart":5,"seekEnd":30}}))["seekEnd"].is_null());
+ }
  #[test]fn bounds_and_format(){
    assert!(validate_batch(json!({"chunks":["YWJj"]})).is_ok());
    assert!(validate_batch(json!({"chunks":["https://not-data?"]})).is_err());
