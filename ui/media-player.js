@@ -252,6 +252,8 @@
     const ctx=canvas.getContext('2d',{willReadFrequently:true});
     const stamps=new Set(),colors=new Set();
     let frames=0,maxLagMs=0,reported=false,controlsChecked=false,controlsStarted=false;
+    let firstAt=0,lastDistinctAt=0,lastStamp=null,maxFrameGapMs=0;
+    const distinctLags=[];
     return ()=>{
       if(reported||!ctx||(controlsStarted&&!controlsChecked))return;
       try{
@@ -263,24 +265,32 @@
         }
         const color=ctx.getImageData(20,20,1,1).data;
         if(Math.abs(color[0]-color[2])<80)return;
-        const lag=(Math.floor(Date.now()/100)%256-stamp+256)%256*100;
+        const now=Date.now(),lag=(Math.floor(now/100)%256-stamp+256)%256*100;
+        if(stamp!==lastStamp){
+          if(lastDistinctAt)maxFrameGapMs=Math.max(maxFrameGapMs,now-lastDistinctAt);
+          else firstAt=now;
+          lastDistinctAt=now;lastStamp=stamp;distinctLags.push(lag);
+        }
         // The watermark is a real source-wall-clock stamp, not the decoder's
         // media timeline. Black/old pixels fail these distinct-frame checks.
         maxLagMs=Math.max(maxLagMs,lag);
         stamps.add(stamp);colors.add(color[0]>color[2]?'red':'blue');frames++;
         if(frames===1||frames%8===0)streamSmokeStage(selection,'player-proof-candidate',{frames,stamps:stamps.size,colors:colors.size,lag:maxLagMs});
-        if(frames>=8&&stamps.size>=5&&colors.size===2){
+        if(frames>=12&&stamps.size>=10&&colors.size===2&&lastDistinctAt-firstAt>=4000){
           if(!controlsStarted){
             controlsStarted=true;
             void streamSmokeControls(video).then(()=>{
               // Require fresh moving decoded frames after resume, too.
               controlsChecked=true;frames=0;stamps.clear();colors.clear();maxLagMs=0;
+              firstAt=0;lastDistinctAt=0;lastStamp=null;maxFrameGapMs=0;distinctLags.length=0;
             }).catch(e=>{reported=true;streamSmokeStage(selection,'player-proof-rejected');fail(String(e));});
             return;
           }
           reported=true;
+          const ordered=distinctLags.slice().sort((a,b)=>a-b);
+          const p50LagMs=ordered[Math.floor(ordered.length*.5)],p95LagMs=ordered[Math.floor(ordered.length*.95)];
           void tauri.core.invoke('browser_action',{name:'stream-media-smoke-proof',
-            value:{frames,distinct:stamps.size,colors:colors.size,maxLagMs,muted:video.muted,controlsChecked}})
+            value:{frames,distinct:stamps.size,colors:colors.size,maxLagMs,p50LagMs,p95LagMs,maxFrameGapMs,sustainedMs:lastDistinctAt-firstAt,muted:video.muted,controlsChecked}})
             .then(()=>{streamSmokeStage(selection,'player-proof-accepted');close.click();}).catch(e=>{streamSmokeStage(selection,'player-proof-rejected');fail(String(e));});
         }
       }catch{streamSmokeStage(selection,'player-pixel-read-failed');}

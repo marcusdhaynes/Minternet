@@ -7252,12 +7252,16 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         let distinct=value.get("distinct").and_then(Value::as_u64).unwrap_or(0);
         let colors=value.get("colors").and_then(Value::as_u64).unwrap_or(0);
         let lag=value.get("maxLagMs").and_then(Value::as_u64).unwrap_or(u64::MAX);
-        if frames<8||distinct<5||colors!=2||lag>3000||value.get("muted").and_then(Value::as_bool)!=Some(true)||value.get("controlsChecked").and_then(Value::as_bool)!=Some(true){
-            stream_media::smoke_stage(&format!("native-proof-rejected frames={frames} stamps={distinct} colors={colors} lag={lag}"));
+        let median=value.get("p50LagMs").and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let p95=value.get("p95LagMs").and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let gap=value.get("maxFrameGapMs").and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let sustained=value.get("sustainedMs").and_then(Value::as_u64).unwrap_or(0);
+        if frames<12||distinct<10||colors!=2||lag>2200||median>p95||p95>lag||p95>1200||gap>2200||sustained<4000||value.get("muted").and_then(Value::as_bool)!=Some(true)||value.get("controlsChecked").and_then(Value::as_bool)!=Some(true){
+            stream_media::smoke_stage(&format!("native-proof-rejected frames={frames} stamps={distinct} colors={colors} lag={lag} p95={p95} gap={gap} sustained={sustained}"));
             return Err("Live decoded frames or latency did not qualify".into());
         }
         let marker=std::env::temp_dir().join(format!("minternet-stream-{}.ok",std::process::id()));
-        std::fs::write(marker,format!("Live decoded frames {frames}; distinct stamps {distinct}; colors {colors}; maxLagMs {lag}; muted true; background source true; embedded source {embedded}; source controls true"))
+        std::fs::write(marker,format!("Live decoded frames {frames}; distinct stamps {distinct}; colors {colors}; maxLagMs {lag}; p50LagMs {median}; p95LagMs {p95}; maxFrameGapMs {gap}; sustainedMs {sustained}; muted true; background source true; embedded source {embedded}; source controls true"))
             .map_err(|e|e.to_string())?;
         return Ok(json!({"ok":true}));
     }
