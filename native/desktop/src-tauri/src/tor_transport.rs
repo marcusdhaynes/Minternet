@@ -175,7 +175,14 @@ pub async fn prepare(id:u32)->Result<(),String>{
                 Ok(Err(_))=>return Err(format!("Tor bootstrap failed; browsing remains blocked; {percent}%: {blockage}")),
                 Ok(Ok(()))=>{}
             }
-            if !status.ready_for_traffic(){
+            // A successful bootstrap can precede publication of its readiness
+            // status. Re-read the actual status, never use the stale snapshot
+            // above or infer readiness from the bootstrap return value alone.
+            if tokio::time::timeout(Duration::from_secs(5),async{
+                while !client.bootstrap_status().ready_for_traffic(){
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.is_err() || !client.bootstrap_status().ready_for_traffic(){
                 return Err("Tor network is still not ready; browsing remains blocked".into());
             }
         }
