@@ -1,8 +1,15 @@
 // Executed only via trusted native browser commands, in the explicitly selected
 // normal tab. No URL or cookie is sent to the receiver; no saved file or network.
-(operation, key, expectedUrl) => {
+(operation, key, expectedUrl, embedded) => {
   'use strict';
-  if (location.href !== expectedUrl) return {error:'The source tab navigated.'};
+  if (embedded) {
+    // Honor sandboxed/opaque documents and ordinary media restrictions.
+    if (!['http:', 'https:'].includes(location.protocol) || self.origin === 'null')
+      return {error:'Embedded video document is not eligible.'};
+    if (operation !== 'probe' && location.href !== expectedUrl)
+      return {error:'The embedded video frame navigated.'};
+  } else if (location.href !== expectedUrl) return {error:'The source tab navigated.'};
+  const probeSlot='__minternetLiveVideoFrameGrant';
   const slot='__minternetLiveVideoPreview';
   const videos=()=>{
     const out=[],seen=new Set();
@@ -20,11 +27,28 @@
       .sort((a,b)=>b.videoWidth*b.videoHeight-a.videoWidth*a.videoHeight);
   };
   const allowed=v=>!v.mediaKeys&&!v.disablePictureInPicture&&typeof v.captureStream==='function';
-  if(operation==='probe')return {playing:videos().some(allowed)};
+  if(operation==='probe'){
+    const selected=videos().find(allowed);
+    if (!selected) return {playing:false};
+    // A start on an embedded document must be preceded by an exact one-use
+    // native probe on that same document. No frame URL leaves the native
+    // bridge except this explicitly selected probe response.
+    if(embedded&&key){
+      let used=false;const issued=Date.now(),original=location.href;
+      window[probeSlot]=candidate=>{
+        if(used||candidate!==key||location.href!==original||Date.now()-issued>4000)return false;
+        used=true;return true;
+      };
+      return {playing:true,area:selected.videoWidth*selected.videoHeight,url:location.href};
+    }
+    return {playing:true,area:selected.videoWidth*selected.videoHeight};
+  }
   if(operation==='stop'||operation==='poll'){
     return typeof window[slot]==='function' ? window[slot](operation,key) : {error:'The source video is no longer available.'};
   }
   if(operation!=='start')return {error:'Unknown stream operation.'};
+  if(embedded&&(typeof window[probeSlot]!=='function'||!window[probeSlot](key)))
+    return {error:'Embedded video selection expired; choose Stream again.'};
   const video=videos().find(allowed);
   if(!video)return {error:'No capturable playing video in this tab. Protected or unsupported video cannot be mirrored.'};
   const mime=['video/webm;codecs=vp8','video/webm;codecs=vp9'].find(type=>window.MediaRecorder?.isTypeSupported(type));

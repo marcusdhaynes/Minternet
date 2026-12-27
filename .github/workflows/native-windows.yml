@@ -314,6 +314,55 @@ jobs:
             if ($stopped) { Remove-Item $stopped -Force -ErrorAction SilentlyContinue }
             Remove-Item Env:MINTERNET_STREAM_SMOKE_URL -ErrorAction SilentlyContinue
           }
+      - name: Verify embedded cross-origin video Stream mini-player in native WebView2
+        # Both independent diagnostics run after exact EXE + local playback.
+        # The popup failure still fails the job and prevents publication.
+        if: ${{ !cancelled() && steps.native_download.conclusion == 'success' && steps.native_local_media.conclusion == 'success' && (steps.native_popup.conclusion == 'success' || steps.native_popup.conclusion == 'failure') }}
+        shell: pwsh
+        working-directory: .
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
+          $env:MINTERNET_STREAM_SMOKE_EMBEDDED = "1"
+          $urlMarker = Join-Path $env:RUNNER_TEMP ("minternet-stream-url-" + [guid]::NewGuid().ToString("N"))
+          $server = Start-Process node -ArgumentList @("tests/fixtures/stream-video-fixture.cjs", $urlMarker) -PassThru -WindowStyle Hidden
+          $p = $null
+          try {
+            for ($i=0; $i -lt 30 -and !(Test-Path $urlMarker); $i++) { Start-Sleep -Milliseconds 200 }
+            if (!(Test-Path $urlMarker)) { throw "Synthetic source did not start" }
+            $env:MINTERNET_STREAM_SMOKE_URL = (Get-Content $urlMarker -Raw).Trim()
+            $p = Start-Process -FilePath $exe -ArgumentList "--minternet-stream-smoke" -PassThru
+            $marker = Join-Path $env:TEMP "minternet-stream-$($p.Id).ok"
+            $stopped = Join-Path $env:TEMP "minternet-stream-$($p.Id).stopped"
+            $stages = Join-Path $env:TEMP "minternet-stream-$($p.Id).stages"
+            for ($i=0; $i -lt 60; $i++) {
+              $p.Refresh()
+              if ($p.HasExited) { throw "Minternet exited during native live Stream fixture" }
+              if ((Test-Path $marker) -and (Test-Path $stopped)) { break }
+              Start-Sleep -Seconds 1
+            }
+            if (!(Test-Path $marker) -or !(Test-Path $stopped)) {
+              Write-Host "Frame marker: $(Test-Path $marker); cleanup marker: $(Test-Path $stopped)"
+              throw "Live decoded frame or source cleanup proof missing"
+            }
+            $proof = Get-Content $marker -Raw
+            $cleanup = Get-Content $stopped -Raw
+            if ($proof -notmatch 'Live decoded frames' -or $proof -notmatch 'background source true' -or $proof -notmatch 'embedded source true' -or $cleanup -notmatch 'original source video still playing') { throw "Incorrect stream proof" }
+            "PASS: $proof; $cleanup" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          } finally {
+            if ($stages -and (Test-Path $stages)) { Write-Host "Synthetic stage log:"; Get-Content $stages -Tail 160 }
+            if (Test-Path "$urlMarker.requests") { Write-Host "Synthetic source requests:"; Get-Content "$urlMarker.requests" -Tail 32 }
+            if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
+            if (!$server.HasExited) { Stop-Process -Id $server.Id -Force }
+            Remove-Item $urlMarker,"$urlMarker.requests" -Force -ErrorAction SilentlyContinue
+            if ($stages) { Remove-Item $stages -Force -ErrorAction SilentlyContinue }
+            if ($marker) { Remove-Item $marker -Force -ErrorAction SilentlyContinue }
+            if ($stopped) { Remove-Item $stopped -Force -ErrorAction SilentlyContinue }
+            Remove-Item Env:MINTERNET_STREAM_SMOKE_EMBEDDED -ErrorAction SilentlyContinue
+            Remove-Item Env:MINTERNET_STREAM_SMOKE_URL -ErrorAction SilentlyContinue
+          }
       - name: Qualify actual Minternet WebView2 HEVC recovery with pinned Marmaladeum source
         shell: pwsh
         working-directory: .

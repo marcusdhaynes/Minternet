@@ -1,6 +1,6 @@
 // A bounded on-device, user-selected media preview. No file, URL forwarding,
 // shared browser profile access, native video capture or network ICE transport.
-use super::{Browser,LocalMediaSelection,LocalMediaPath};
+use super::{Browser,LocalMediaSelection,LocalMediaPath,stream_frames};
 use serde_json::{json,Value};
 use std::{sync::{Mutex,mpsc},time::Duration,io::Write};
 use tauri::{AppHandle,Manager,Emitter,Webview};
@@ -11,7 +11,9 @@ const MAX_REPLY:usize=3*1024*1024;
 const MAX_CHUNKS:usize=4;
 const MAX_CHUNK:usize=700_000;
 #[derive(Clone)]
-struct Source {id:u32,label:String,url:String,key:String}
+struct FrameSource {handle:stream_frames::FrameRef,url:String}
+#[derive(Clone)]
+struct Source {id:u32,label:String,url:String,key:String,frame:Option<FrameSource>}
 #[derive(Default)]
 pub(super) struct StreamState {session:Mutex<Option<Source>>, pub(super) transition:Mutex<()>}
 fn selected_source(app:&AppHandle,id:u32)->Result<Source,String>{
@@ -22,7 +24,7 @@ fn selected_source(app:&AppHandle,id:u32)->Result<Source,String>{
     let label=t.view.clone().ok_or("The tab is not currently loaded")?;
     let url=tauri::Url::parse(&t.url).map_err(|_|"Unsupported source tab address")?;
     if !matches!(url.scheme(),"http"|"https"){return Err("Only ordinary website tabs can be mirrored".into());}
-    Ok(Source{id,label,url:url.to_string(),key:String::new()})
+    Ok(Source{id,label,url:url.to_string(),key:String::new(),frame:None})
 }
 fn checked_view(app:&AppHandle,s:&Source)->Result<Webview,String>{
     let now=selected_source(app,s.id)?;
@@ -32,7 +34,29 @@ fn checked_view(app:&AppHandle,s:&Source)->Result<Webview,String>{
     Ok(view)
 }
 fn script(s:&Source,operation:&str)->String{
-    format!("({CAPTURE})({},{},{})",json!(operation),json!(s.key),json!(s.url))
+    let (url,embedded)=s.frame.as_ref().map(|f|(f.url.as_str(),true)).unwrap_or((s.url.as_str(),false));
+    format!("({CAPTURE})({},{},{},{embedded})",json!(operation),json!(s.key),json!(url))
+}
+fn frame_probe_script(key:&str)->String{
+    format!("({CAPTURE})({}, {},null,true)",json!("probe"),json!(key))
+}
+fn frame_playing(view:&Webview)->Option<stream_frames::FrameRef>{
+    frame_choice(stream_frames::probe(view,frame_probe_script("")),
+        std::time::Instant::now()+Duration::from_millis(1300))
+}
+fn frame_choice(rx:mpsc::Receiver<stream_frames::Reply>,deadline:std::time::Instant)->Option<stream_frames::FrameRef>{
+    let mut best=None;
+    while let Ok((handle,raw))=rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())){
+        if raw.len()<1024{
+            if let Ok(v)=parse(&raw){
+                let valid=v.get("playing").and_then(Value::as_bool)==Some(true);
+                let area=v.get("area").and_then(Value::as_u64).filter(|a|*a>0&&*a<=16384u64*16384).unwrap_or(0);
+                if valid&&area>0&&best.as_ref().is_none_or(|(_,old)|area>*old){best=Some((handle,area));}
+            }
+        }
+        if std::time::Instant::now()>=deadline{break;}
+    }
+    best.map(|(id,_)|id)
 }
 fn parse(raw:&str)->Result<Value,String>{
     if raw.len()>MAX_REPLY{return Err("Live preview batch exceeded its buffer limit.".into());}
@@ -41,11 +65,16 @@ fn parse(raw:&str)->Result<Value,String>{
 }
 fn request(app:&AppHandle,s:&Source,operation:&str)->Result<Value,String>{
     let view=match checked_view(app,s){Ok(v)=>v,Err(e)=>{if is_smoke(s){smoke_stage("native-source-view-check-failed");}return Err(e);}};
-    let (tx,rx)=mpsc::sync_channel(1);
-    view.eval_with_callback(&script(s,operation),move|value|{
-        if value.len()<=MAX_REPLY{let _=tx.send(value.to_string());}
-    }).map_err(|e|e.to_string())?;
-    let raw=match rx.recv_timeout(Duration::from_millis(1500)){Ok(v)=>v,Err(_)=>{
+    let reply=if let Some(f)=&s.frame{
+        stream_frames::execute(&view,f.handle,script(s,operation)).recv_timeout(Duration::from_millis(1500)).map(|(_,raw)|raw)
+    }else{
+        let (tx,rx)=mpsc::sync_channel(1);
+        view.eval_with_callback(&script(s,operation),move|value|{
+            if value.len()<=MAX_REPLY{let _=tx.send(value.to_string());}
+        }).map_err(|e|e.to_string())?;
+        rx.recv_timeout(Duration::from_millis(1500))
+    };
+    let raw=match reply{Ok(v)=>v,Err(_)=>{
         if is_smoke(s){smoke_stage("native-source-eval-timeout");}return Err("Source video did not respond.".into());
     }};
     let data=match parse(&raw){Ok(v)=>v,Err(e)=>{if is_smoke(s){smoke_stage("native-source-invalid-json");}return Err(e);}};
@@ -65,19 +94,25 @@ fn stop_source(app:&AppHandle,s:&Source){
     if let Ok(view)=checked_view(app,s){
         let js=script(s,"stop");
         // Test-only verification; ordinary capture never writes a file.
-        if is_smoke(s)&&std::env::temp_dir().join(format!("minternet-stream-{}.ok",std::process::id())).exists(){
-            smoke_stage("native-cleanup-requested");
-            let _=view.eval_with_callback(&js,move|raw|{
-                let result=if raw.len()<1024{parse(&raw).ok()}else{None};
-                let tracks=result.as_ref().and_then(|v|v.get("tracksStopped")).and_then(Value::as_bool)==Some(true);
-                let playing=result.as_ref().and_then(|v|v.get("sourcePlaying")).and_then(Value::as_bool)==Some(true);
-                smoke_stage(&format!("native-cleanup-callback tracks={tracks} source-playing={playing}"));
-                if tracks&&playing{
-                    let marker=std::env::temp_dir().join(format!("minternet-stream-{}.stopped",std::process::id()));
-                    let _=std::fs::write(marker,"Captured tracks stopped; original source video still playing");
-                }
-            });
+        let smoke=is_smoke(s)&&std::env::temp_dir().join(format!("minternet-stream-{}.ok",std::process::id())).exists();
+        if let Some(f)=&s.frame {
+            let rx=stream_frames::execute(&view,f.handle,js);
+            if smoke{smoke_stage("native-frame-cleanup-requested");std::thread::spawn(move||{
+                if let Ok((_,raw))=rx.recv_timeout(Duration::from_secs(3)){cleanup_proof(&raw);}
+            });}
+        }else if smoke{
+            smoke_stage("native-cleanup-requested");let _=view.eval_with_callback(&js,move|raw|cleanup_proof(&raw));
         }else{let _=view.eval(&js);}
+    }
+}
+fn cleanup_proof(raw:&str){
+    let result=if raw.len()<1024{parse(raw).ok()}else{None};
+    let tracks=result.as_ref().and_then(|v|v.get("tracksStopped")).and_then(Value::as_bool)==Some(true);
+    let playing=result.as_ref().and_then(|v|v.get("sourcePlaying")).and_then(Value::as_bool)==Some(true);
+    smoke_stage(&format!("native-cleanup-callback tracks={tracks} source-playing={playing}"));
+    if tracks&&playing{
+        let marker=std::env::temp_dir().join(format!("minternet-stream-{}.stopped",std::process::id()));
+        let _=std::fs::write(marker,"Captured tracks stopped; original source video still playing");
     }
 }
 // Hosted synthetic qualification only. No normal browser session can
@@ -117,6 +152,9 @@ pub(super) fn stop(app:&AppHandle,key:Option<&str>){
 }
 // Qualification checks the actual native selected source and active tab at
 // decoded-frame proof time, not just the fixture's previous DOM observation.
+pub(super) fn smoke_embedded(app:&AppHandle)->bool{
+    app.state::<StreamState>().session.lock().ok().and_then(|s|s.as_ref().map(|s|s.frame.is_some())).unwrap_or(false)
+}
 pub(super) fn smoke_background(app:&AppHandle)->bool{
     let source=app.state::<StreamState>().session.lock().ok().and_then(|s|s.clone());
     let Some(s)=source else{return false;};
@@ -146,18 +184,23 @@ pub(super) fn list(app:&AppHandle)->Result<Value,String>{
     for (id,title) in ids{
         let Ok(s)=selected_source(app,id) else{continue;};
         let Ok(view)=checked_view(app,&s) else{continue;};
+        let frames=stream_frames::probe(&view,frame_probe_script(""));
         let (tx,rx)=mpsc::sync_channel(1);
-        if view.eval_with_callback(&script(&s,"probe"),move|value|{
+        let _=view.eval_with_callback(&script(&s,"probe"),move|value|{
             if value.len()<1024{let _=tx.send(value.to_string());}
-        }).is_ok(){probes.push((s,title,rx));}
+        });
+        probes.push((s,title,rx,frames));
     }
     let until=std::time::Instant::now()+Duration::from_millis(1300);
     let mut result=Vec::new();
-    for (s,title,rx) in probes{
+    for (s,title,rx,frames) in probes{
         let raw=rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).ok();
         let playing=raw.as_ref().and_then(|x|parse(x).ok()).and_then(|x|x.get("playing").and_then(Value::as_bool))==Some(true);
         if is_smoke(&s){smoke_stage(&format!("native-source-probe replied={} playing={playing}",raw.is_some()));}
-        if playing&&checked_view(app,&s).is_ok(){result.push(json!({"id":s.id,"title":title}));}
+        let embedded=!playing&&frame_choice(frames,until).is_some();
+        if (playing||embedded)&&checked_view(app,&s).is_ok(){
+            result.push(json!({"id":s.id,"title":title,"embedded":embedded}));
+        }
     }
     Ok(json!({"ok":true,"tabs":result}))
 }
@@ -169,6 +212,22 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
     let mut random=[0u8;24];OsRng.fill_bytes(&mut random);
     source.key=base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
     stop(app,None);
+    // Evaluate only the selected regular tab. Top-level browser playback has
+    // priority. For an embedded player, choose the largest currently playing
+    // accessible video frame, then bind a one-use probe to that document.
+    if request(app,&source,"probe").ok().and_then(|v|v.get("playing").and_then(Value::as_bool))!=Some(true){
+        let view=checked_view(app,&source)?;
+        let handle=frame_playing(&view).ok_or("No supported playing video found in this tab or its embedded frames.")?;
+        let grant=stream_frames::execute(&view,handle,frame_probe_script(&source.key)).recv_timeout(Duration::from_millis(1500))
+            .map_err(|_|"Embedded video frame did not respond.")?;
+        let grant=parse(&grant.1)?;
+        if grant.get("playing").and_then(Value::as_bool)!=Some(true){return Err("Embedded video is no longer playing.".into());}
+        let url=grant.get("url").and_then(Value::as_str).filter(|u|u.len()<=8192).ok_or("Embedded video document changed.")?;
+        let parsed=tauri::Url::parse(url).map_err(|_|"Invalid embedded video document")?;
+        if !matches!(parsed.scheme(),"http"|"https"){return Err("Unsupported embedded video document.".into());}
+        source.frame=Some(FrameSource{handle,url:url.to_owned()});
+        if is_smoke(&source){smoke_stage("native-embedded-frame-selected");}
+    }
     let data=match request(app,&source,"start"){Ok(data)=>data,Err(e)=>{stop_source(app,&source);return Err(e);}};
     let metadata=(||{
         let mime=data.get("mime").and_then(Value::as_str).filter(|s|matches!(*s,"video/webm;codecs=vp8"|"video/webm;codecs=vp9"))

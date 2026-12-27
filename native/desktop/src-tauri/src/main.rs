@@ -13,6 +13,7 @@ mod extension_companion;
 mod site_fullscreen;
 mod site_video_resume;
 mod stream_media;
+mod stream_frames;
 mod marmalade_watch;
 #[cfg(windows)]
 mod mnemosyne_import;
@@ -5071,6 +5072,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     #[cfg(windows)]
     attach_browser_favicon(app,id,&created);
     popup_blocker::attach(&created,popup_gate);
+    if !private&&!tor&&!secret{stream_frames::attach(&created);}
     media_devices::attach(app,id,&created,private);
     site_fullscreen::attach(app,id,&created);
     #[cfg(windows)]
@@ -7243,6 +7245,9 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Err("No synthetic source selected".into());
         }
         if !stream_media::smoke_background(&app){stream_media::smoke_stage("native-proof-background-mismatch");return Err("The selected source must be a loaded inactive tab".into());}
+        let embedded=stream_media::smoke_embedded(&app);
+        let expected_embedded=std::env::var("MINTERNET_STREAM_SMOKE_EMBEDDED").ok().as_deref()==Some("1");
+        if embedded!=expected_embedded{stream_media::smoke_stage("native-proof-embedded-mismatch");return Err("The selected source must match the real document or cross-origin frame fixture".into());}
         let frames=value.get("frames").and_then(Value::as_u64).unwrap_or(0);
         let distinct=value.get("distinct").and_then(Value::as_u64).unwrap_or(0);
         let colors=value.get("colors").and_then(Value::as_u64).unwrap_or(0);
@@ -7252,7 +7257,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             return Err("Live decoded frames or latency did not qualify".into());
         }
         let marker=std::env::temp_dir().join(format!("minternet-stream-{}.ok",std::process::id()));
-        std::fs::write(marker,format!("Live decoded frames {frames}; distinct stamps {distinct}; colors {colors}; maxLagMs {lag}; muted true; background source true"))
+        std::fs::write(marker,format!("Live decoded frames {frames}; distinct stamps {distinct}; colors {colors}; maxLagMs {lag}; muted true; background source true; embedded source {embedded}"))
             .map_err(|e|e.to_string())?;
         return Ok(json!({"ok":true}));
     }

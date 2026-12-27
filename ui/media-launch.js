@@ -63,13 +63,13 @@
       if(generation!==epoch||panel.hidden)return;
       const candidates=Array.isArray(result?.tabs)?result.tabs:[];
       if(!candidates.length){
-        hint.textContent='No supported playing videos found. Play a video and try again. Protected video, inaccessible cross-origin frames and private tabs are excluded.';
+        hint.textContent='No supported playing videos found. Play a video and try again. Protected, unsupported or sandboxed video and private tabs are excluded.';
         return;
       }
       hint.textContent='Choose a playing video. Audio remains on the source tab.';
       for(const tab of candidates){
         if(!Number.isSafeInteger(tab.id))continue;
-        const row=document.createElement('button');row.type='button';row.textContent=tab.title||'Playing video';
+        const row=document.createElement('button');row.type='button';row.textContent=(tab.title||'Playing video')+(tab.embedded?' (embedded video)':'');
         row.dataset.tabId=String(tab.id);
         row.addEventListener('click',async()=>{
           if(busy||panel.hidden)return;

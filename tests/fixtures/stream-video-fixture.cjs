@@ -35,6 +35,8 @@ stage(audio.state==='running'?'audio-running':'audio-suspended');
 video.play().then(()=>stage('play-resolved')).catch(()=>stage('play-rejected'));
 </script>`;
 let requests=0;
+const embedded=process.env.MINTERNET_STREAM_SMOKE_EMBEDDED==='1';
+let frameUrl=null;
 const server=http.createServer((req,res)=>{
   if(req.method==='POST'&&req.url?.startsWith('/stage/')){
     const name=req.url.slice(7);
@@ -49,6 +51,20 @@ const server=http.createServer((req,res)=>{
   }
   if(req.url!=='/'){res.writeHead(404);return res.end();}
   res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
+  if(embedded)return res.end('<!doctype html><title>Minternet cross-origin embedded stream</title><iframe allow="autoplay" src="'+frameUrl+'" width="400" height="240"></iframe>');
   res.end(html);
 });
-server.listen(0,'127.0.0.1',()=>fs.writeFileSync(marker,'http://127.0.0.1:'+server.address().port+'/'));
+function listenMain(){server.listen(0,'127.0.0.1',()=>fs.writeFileSync(marker,'http://127.0.0.1:'+server.address().port+'/'));}
+if(embedded){
+  const frameServer=http.createServer((req,res)=>{
+    if(req.method==='POST'&&req.url?.startsWith('/stage/')){
+      const name=req.url.slice(7);
+      if(/^[a-z-]{1,64}$/.test(name)&&requests++<32)fs.appendFileSync(marker+'.requests','frame '+name+'\n');
+      res.writeHead(204);return res.end();
+    }
+    if(req.url!=='/frame'){res.writeHead(404);return res.end();}
+    fs.appendFileSync(marker+'.requests','cross-origin video frame requested\n');
+    res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});res.end(html);
+  });
+  frameServer.listen(0,'127.0.0.1',()=>{frameUrl='http://127.0.0.1:'+frameServer.address().port+'/frame';listenMain();});
+}else listenMain();

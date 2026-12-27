@@ -17,11 +17,12 @@ function harness(){
   class Stream{constructor(tracks){this.tracks=tracks;}}
   const window={addEventListener(){},removeEventListener(){},MediaRecorder:Recorder};
   const document={querySelectorAll(selector){return selector==='video'?[video]:[];}};
-  const context=vm.createContext({window,document,location:{href:'http://127.0.0.1/'},MediaRecorder:Recorder,MediaStream:Stream,
+  const location={href:'http://127.0.0.1/',protocol:'http:'};const self={origin:'http://127.0.0.1'};
+  const context=vm.createContext({window,document,location,self,MediaRecorder:Recorder,MediaStream:Stream,
     setInterval:()=>1,clearInterval(){}});
   const capture=vm.runInContext('('+read('native/desktop/src-tauri/src/stream_media_capture.js')+')',context);
   const key='abcdefghijklmnopqrstuvwxyzABCDEF';
-  return {video,originalVideo,originalAudio,distinctAudio,clone,window,request:(op,k=key,url='http://127.0.0.1/')=>capture(op,k,url)};
+  return {video,originalVideo,originalAudio,distinctAudio,clone,window,location,self,request:(op,k=key,url='http://127.0.0.1/',embedded=false)=>capture(op,k,url,embedded)};
 }
 test('stream owns only a cloned video track and never stops original source audio or video',()=>{
  const h=harness();
@@ -58,4 +59,35 @@ test('native trust checks, live-only transport limits, and actual frame smoke ga
  assert.match(receiver,/video\.requestVideoFrameCallback\(observeFrame\)/);
  assert.doesNotMatch(receiver,/fetch\(|RTCPeerConnection|localStorage|indexedDB/);
  assert.match(workflow,/Verify live Stream mini-player with moving synthetic WebView2 video/);
+});
+
+test('embedded capture requires an exact same-document one-use grant and honors opaque/protected frames',()=>{
+ const h=harness();
+ const key='abcdefghijklmnopqrstuvwxyzABCDEF';
+ assert.ok(h.request('start',key,'http://127.0.0.1/',true).error);
+ h.self.origin='null';assert.ok(h.request('probe',key,null,true).error);
+ h.self.origin='http://127.0.0.1';h.video.mediaKeys={};assert.equal(h.request('probe',key,null,true).playing,false);
+ h.video.mediaKeys=null;
+ assert.equal(h.request('probe',key,null,true).playing,true);
+ assert.ok(h.request('start','wrong-key','http://127.0.0.1/',true).error);
+ h.location.href='http://127.0.0.1/changed';assert.ok(h.request('start',key,h.location.href,true).error);
+ h.location.href='http://127.0.0.1/';
+ assert.equal(h.request('probe',key,null,true).url,h.location.href);
+ assert.equal(h.request('start',key,h.location.href,true).mime,'video/webm;codecs=vp8');
+ assert.ok(h.request('start',key,h.location.href,true).error);
+ assert.equal(h.request('stop',key,h.location.href,true).tracksStopped,true);
+});
+test('native embedded frame discovery is scoped and retains direct & cross-origin Windows gates',()=>{
+ const native=read('native/desktop/src-tauri/src/main.rs');
+ const frame=read('native/desktop/src-tauri/src/stream_frames.rs');
+ const source=read('native/desktop/src-tauri/src/stream_media.rs');
+ const workflow=read('.github/workflows/native-windows.yml');
+ assert.match(native,/if !private&&!tor&&!secret\{stream_frames::attach/);
+ assert.match(frame,/FrameNavigationStartingEventHandler/);assert.match(frame,/FrameDestroyedEventHandler/);
+ assert.match(frame,/e\.label==label&&e\.id==handle\.id&&e\.epoch\.get\(\)==handle\.generation/);
+ assert.match(source,/frame_probe_script\(&source\.key\)/);
+ assert.match(source,/stream_frames::execute\(&view,f\.handle,script/);
+ assert.match(workflow,/Verify live Stream mini-player with moving synthetic WebView2 video/);
+ assert.match(workflow,/Verify embedded cross-origin video Stream mini-player in native WebView2/);
+ assert.match(workflow,/embedded source true/);
 });
