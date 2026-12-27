@@ -132,6 +132,17 @@ jobs:
         run: npm run build
       - name: Verify password vault cryptography and split-window geometry
         run: cargo test --release --manifest-path src-tauri/Cargo.toml
+      - name: Verify signed CRX identity in an isolated real WebView2 extension context
+        shell: pwsh
+        timeout-minutes: 8
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:MINTERNET_CRX_IDENTITY_FIXTURE_DIR = Join-Path $env:RUNNER_TEMP ('minternet-crx-' + [guid]::NewGuid().ToString('N'))
+          cargo test --release --manifest-path native/desktop/src-tauri/Cargo.toml export_verified_identity_fixture_for_disposable_windows_ci -- --nocapture
+          dotnet run --project tests/native-extension-identity-ci/IdentityProbe.csproj --configuration Release -- $env:MINTERNET_CRX_IDENTITY_FIXTURE_DIR
+          if ($LASTEXITCODE -ne 0) { throw 'Real WebView2 extension identity qualification failed' }
       - name: Copy EXE ALONE to clean directory, ensure no sidecar dependencies
         shell: pwsh
         run: |

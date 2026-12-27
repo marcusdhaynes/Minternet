@@ -27,6 +27,7 @@ struct Candidate {
     priority:u8,
     path:String,
     files:BTreeMap<String,Vec<u8>>,
+    verified_chromium_id:Option<String>,
 }
 #[derive(Default)]
 struct Scan {
@@ -123,7 +124,7 @@ fn fingerprint(files:&BTreeMap<String,Vec<u8>>)->String{
     format!("{:x}",hasher.finalize())[..24].to_owned()
 }
 fn consider(scan:&mut Scan,source:&str,where_found:String,
-            files:BTreeMap<String,Vec<u8>>,manifest:&Value) {
+            files:BTreeMap<String,Vec<u8>>,manifest:&Value,verified_chromium_id:Option<String>) {
     scan.found+=1;
     let Some(name)=manifest.get("name").and_then(Value::as_str)
         .map(str::trim).filter(|x|!x.is_empty()&&x.len()<=240)
@@ -137,7 +138,7 @@ fn consider(scan:&mut Scan,source:&str,where_found:String,
     };
     let key=name.to_lowercase();
     let candidate=Candidate{name:name.into(),version:version.into(),
-        priority,path:where_found,files};
+        priority,path:where_found,files,verified_chromium_id};
     if let Some(pos)=scan.candidates.iter().position(|c|c.name.to_lowercase()==key){
         let old=&scan.candidates[pos];
         // Favor a Minternet-specific package over generic Chromium; use
@@ -157,7 +158,12 @@ fn discover(bytes:&[u8],location:&str,depth:usize,source:&str,
     if depth>MAX_DEPTH{return Err("Too many nested ZIP levels (maximum 8)".into());}
     scan.archives+=1;
     if scan.archives>MAX_ARCHIVES{return Err("Too many nested archives".into());}
-    let body=zip_bytes(bytes)?;
+    // A CRX archive is not just a ZIP. Verify developer proof before
+    // deriving any Chromium identity from it. No native grants follow.
+    let verified=if bytes.starts_with(b"Cr24"){
+        Some(super::crx_identity::verify(bytes)?)
+    }else{None};
+    let body=match &verified{Some(crx)=>crx.archive,None=>zip_bytes(bytes)?};
     let mut archive=ZipArchive::new(Cursor::new(body))
         .map_err(|_|format!("Invalid extension archive at {location}"))?;
     scan.entries=scan.entries.checked_add(archive.len()).ok_or("Archive entry count overflow")?;
@@ -203,7 +209,7 @@ fn discover(bytes:&[u8],location:&str,depth:usize,source:&str,
         if data.len()>MAX_MANIFEST{
             scan.skipped.push(format!("{location}/{path}: oversized manifest"));continue;
         }
-        let Ok(manifest)=serde_json::from_slice::<Value>(data) else{
+        let Ok(mut manifest)=serde_json::from_slice::<Value>(data) else{
             scan.skipped.push(format!("{location}/{path}: invalid manifest JSON"));continue;
         };
         let root=path.strip_suffix("manifest.json").unwrap_or("");
@@ -213,7 +219,23 @@ fn discover(bytes:&[u8],location:&str,depth:usize,source:&str,
                 if !relative.is_empty(){resources.insert(relative.to_owned(),bytes.clone());}
             }
         }
-        consider(scan,source,format!("{location}/{path}"),resources,&manifest);
+        if let Some(crx)=&verified{
+            // The developer proof binds the CRX's root extension only.
+            // Do not lend that identity to embedded manifests or resources.
+            if !root.is_empty(){continue;}
+            if let Some(key)=manifest.get("key"){
+                if key.as_str()!=Some(crx.manifest_key.as_str()){
+                    return Err("CRX manifest key differs from verified developer key".into());
+                }
+            }else{
+                let Some(object)=manifest.as_object_mut() else{return Err("Invalid CRX manifest".into());};
+                object.insert("key".into(),Value::String(crx.manifest_key.clone()));
+                resources.insert("manifest.json".into(),serde_json::to_vec(&manifest)
+                    .map_err(|_|"Cannot encode verified CRX manifest")?);
+            }
+        }
+        consider(scan,source,format!("{location}/{path}"),resources,&manifest,
+            verified.as_ref().map(|crx|crx.chromium_id.clone()));
     }
     Ok(())
 }
@@ -260,7 +282,8 @@ fn install(active:&Path,source:&str,candidate:&Candidate)->Result<Value,String>{
         fs::rename(&staging,&destination).map_err(|e|e.to_string())?;
         Ok(json!({"id":id,"source":source,"name":candidate.name,
             "version":candidate.version,"enabled":true,"restartRequired":true,
-            "nativeMediaServer":false,"packagePath":candidate.path}))
+            "nativeMediaServer":false,"packagePath":candidate.path,
+            "verifiedChromiumId":candidate.verified_chromium_id}))
     })();
     if result.is_err(){let _=fs::remove_dir_all(&staging);}
     result
@@ -347,6 +370,56 @@ mod tests{
         assert!(chosen.files.contains_key("manifest.json"));
         assert!(!chosen.files.contains_key("nested/source/manifest.json"));
         assert!(scan.found>=4);
+    }
+    #[test]
+    fn signed_identity_survives_nested_crx_import_and_rejects_altered_packages(){
+        let manifest=br#"{"name":"Synthetic panel","version":"1","manifest_version":3,"side_panel":{"default_path":"panel.html"}}"#.to_vec();
+        let nested=br#"{"name":"Unrelated inside CRX","version":"1","manifest_version":3}"#.to_vec();
+        let zip=make_zip(vec![("manifest.json",manifest),("panel.html",b"<!doctype html>".to_vec()),
+            ("resources/manifest.json",nested)]);
+        let (mut crx,key)=super::super::crx_identity::signed_test_crx(&zip,false,true);
+        let outer=make_zip(vec![("vendor-extension.crx",crx.clone())]);
+        let mut scan=Scan::default();
+        discover(&outer,"download.zip",0,"minternet",&mut scan).unwrap();
+        assert_eq!(scan.candidates.len(),1);
+        let installed:Value=serde_json::from_slice(&scan.candidates[0].files["manifest.json"]).unwrap();
+        assert_eq!(installed["key"],key);
+        assert_eq!(scan.candidates[0].verified_chromium_id.as_deref(),
+            Some(super::super::crx_identity::verify(&crx).unwrap().chromium_id.as_str()));
+        assert_eq!(installed["side_panel"]["default_path"],"panel.html");
+        assert!(installed.get("permissions").is_none());
+        *crx.last_mut().unwrap()^=1;
+        let outer=make_zip(vec![("vendor-extension.crx",crx)]);
+        assert!(discover(&outer,"download.zip",0,"minternet",&mut Scan::default()).is_err());
+    }
+    #[test]
+    fn signed_payload_cannot_claim_a_different_manifest_key(){
+        let manifest=br#"{"name":"Synthetic panel","version":"1","manifest_version":3,"key":"another-key"}"#.to_vec();
+        let zip=make_zip(vec![("manifest.json",manifest)]);
+        let (crx,_)=super::super::crx_identity::signed_test_crx(&zip,false,true);
+        assert!(discover(&crx,"vendor.crx",0,"chrome",&mut Scan::default()).is_err());
+    }
+    #[test]
+    fn export_verified_identity_fixture_for_disposable_windows_ci(){
+        let Some(root)=std::env::var_os("MINTERNET_CRX_IDENTITY_FIXTURE_DIR") else{return;};
+        assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(),Ok("github-hosted"));
+        let root=PathBuf::from(root);
+        let runner=PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).canonicalize().unwrap();
+        assert!(root.is_absolute()&&!root.exists());
+        assert_eq!(root.parent().unwrap().canonicalize().unwrap(),runner);
+        fs::create_dir(&root).unwrap();
+        let active=root.join("installed");fs::create_dir(&active).unwrap();
+        let manifest=br#"{"name":"Synthetic signed identity proof","version":"1.0","manifest_version":3,"side_panel":{"default_path":"panel.html"},"permissions":["sidePanel","storage","tabs"]}"#.to_vec();
+        let zip=make_zip(vec![("manifest.json",manifest),("panel.html",b"<!doctype html><title>Identity proof</title>".to_vec())]);
+        let (crx,_)=super::super::crx_identity::signed_test_crx(&zip,false,true);
+        let mut scan=Scan::default();
+        discover(&crx,"identity-fixture.crx",0,"chrome",&mut scan).unwrap();
+        assert_eq!(scan.candidates.len(),1);
+        let result=install(&active,"chrome",&scan.candidates[0]).unwrap();
+        let path=active.join(format!("chrome-{}",result["id"].as_str().unwrap()));
+        fs::write(root.join("fixture.json"),serde_json::to_vec(&json!({
+            "directory":path,"id":result["verifiedChromiumId"]
+        })).unwrap()).unwrap();
     }
     #[test]
     fn detects_unsafe_nested_archives_before_installing(){

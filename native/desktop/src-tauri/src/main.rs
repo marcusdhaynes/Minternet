@@ -26,6 +26,7 @@ mod render_visual;
 mod render_compat;
 mod extensions;
 mod extension_archive;
+mod crx_identity;
 mod portable_updater;
 mod session_lifecycle;
 mod session_persistence;
@@ -3945,6 +3946,7 @@ async fn activate_imported_extensions(app:&tauri::AppHandle, details:&Value, fir
             return Err("Invalid imported extension identity".into());
         }
         let path=extensions::active_dir(app)?.join(format!("{source}-{id}"));
+        let verified_id=entry.get("verifiedChromiumId").and_then(Value::as_str).map(str::to_owned);
         let (tx,rx)=std::sync::mpsc::channel::<Result<(),String>>();
         view.with_webview(move|native|{
             let failure=tx.clone();
@@ -3954,7 +3956,16 @@ async fn activate_imported_extensions(app:&tauri::AppHandle, details:&Value, fir
                 let profile=unsafe{profile.Profile()?}.cast::<ICoreWebView2Profile7>()?;
                 let handler=ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move|status,extension|{
                     let result=status.map_err(|e|e.to_string()).and_then(|_|{
-                        if extension.is_some(){Ok(())}else{Err("WebView2 returned no extension".into())}
+                        let extension=extension.ok_or("WebView2 returned no extension")?;
+                        if let Some(expected)=&verified_id{
+                            let mut raw=windows::core::PWSTR::null();
+                            unsafe{extension.Id(&mut raw)}.map_err(|e|e.to_string())?;
+                            let actual=webview2_com::take_pwstr(raw);
+                            if &actual!=expected{
+                                return Err("WebView2 did not retain the verified CRX identity".into());
+                            }
+                        }
+                        Ok(())
                     });
                     let _=tx.send(result);
                     Ok(())
