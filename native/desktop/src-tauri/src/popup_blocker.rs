@@ -141,6 +141,36 @@ fn target_key(s:&str)->Option<String>{
         !u.username().is_empty()||u.password().is_some()||is_signal(&u){return None;}
     Some(u.to_string())
 }
+// Bounded disposable-fixture diagnostics. Only known test destinations
+// receive labels; never write real URLs, nonce/proof values or page data.
+fn smoke_label(target:&str)->Option<&'static str>{
+    let url=Url::parse(target).ok()?;
+    match (url.scheme(),url.host_str(),url.path(),url.query()) {
+        ("about",None,"blank",None)=>Some("auth-blank"),
+        ("https",Some("minternet-blocked-probe.invalid"),"/automatic",None)=>Some("timer"),
+        ("https",Some("minternet-blocked-probe.invalid"),"/media",None)=>Some("media"),
+        ("https",Some("example.com"),"/",Some("minternet-popup-proof=1"))=>Some("link"),
+        _=>None
+    }
+}
+fn smoke_active()->bool{
+    static ACTIVE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(||std::env::args().any(|a|a=="--minternet-auth-popup-smoke"))
+}
+fn smoke_trace(label:&str,stage:&str){
+    if !smoke_active(){return;}
+    use std::io::Write;
+    let path=std::env::temp_dir().join(format!("minternet-popup-{}-trace.log",std::process::id()));
+    if std::fs::metadata(&path).ok().is_some_and(|m|m.len()>=3800){return;}
+    if let Ok(mut f)=std::fs::OpenOptions::new().create(true).append(true).open(path){
+        let _=writeln!(f,"{label}: {stage}");
+    }
+}
+fn smoke_target(target:&str,stage:&str){
+    if smoke_active(){
+        if let Some(label)=smoke_label(target){smoke_trace(label,stage);}
+    }
+}
 impl Gate {
     fn new(nonce:String)->Self{Self{nonce,intent:None,native_events:VecDeque::new(),proofs:VecDeque::new()}}
     fn record_native(&mut self,target:&str,initiated:bool,now:Instant){
@@ -174,14 +204,19 @@ impl Gate {
             IntentKind::Auth=>auth_candidate,
             IntentKind::OpenControl=>target.as_str()!="about:blank"&&!auth_candidate,
         });
-        match p.mode_for(opener) {
+        let mode=p.mode_for(opener);
+        let allowed=match mode {
             Mode::Off=>true,
             // Native WebView2 metadata is authoritative for accidental/no-
             // gesture popups. Explicit nonce-bound intent covers cross-platform
             // WebViews, keyboard links and OAuth bootstrap windows.
             Mode::Standard=>native==Some(true)||intentional,
             Mode::Strong=>intentional,
+        };
+        if smoke_active(){
+            smoke_target(target.as_str(),&format!("route {mode:?}: native={native:?} intentional={intentional} auth={auth_candidate} allow={allowed}"));
         }
+        allowed
     }
 }
 pub fn new_gate()->ViewGate{
@@ -199,12 +234,16 @@ pub fn receive_signal(gate:&ViewGate,url:&Url){
     if let (Some(nonce),Some(target),Some(kind),Some(proof))=(fields.get("n"),fields.get("t"),fields.get("k"),fields.get("p")){
         if let Ok(mut g)=gate.lock(){
             let now=Instant::now();let _=g.take_native(url.as_str(),now);
-            g.receive(nonce,target,kind,proof,now);
+            let accepted=g.receive(nonce,target,kind,proof,now);
+            smoke_target(target,if accepted{"reserved intent accepted"}else{"reserved intent rejected"});
         }
     }
 }
 pub fn clear(gate:&ViewGate){
-    if let Ok(mut g)=gate.lock(){g.intent=None;g.native_events.clear();g.proofs.clear();}
+    if let Ok(mut g)=gate.lock(){
+        if let Some(intent)=g.intent.as_ref(){smoke_target(&intent.target,"intent cleared by navigation");}
+        g.intent=None;g.native_events.clear();g.proofs.clear();
+    }
 }
 pub fn allow(gate:&ViewGate,policy:&Policy,opener:&str,target:&Url,auth_candidate:bool)->bool{
     gate.lock().map(|mut g|g.route(policy,opener,target,auth_candidate,Instant::now())).unwrap_or(false)
@@ -228,12 +267,14 @@ pub fn attach(view:&tauri::Webview,gate:ViewGate){
             let target=unsafe{raw.to_string().unwrap_or_default()};
             if !raw.is_null(){unsafe{windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast()));}}
             if !is_reserved_signal(&target)&&target.len()<=MAX_TARGET&&unsafe{args.IsUserInitiated(&mut initiated)}.is_ok(){
+                smoke_target(&target,if initiated.as_bool(){"native user gesture"}else{"native no gesture"});
                 if let Ok(mut g)=gate.lock(){g.record_native(&target,initiated.as_bool(),Instant::now());}
             }
             Ok(())
         }));
         let mut token=0i64;
-        let _=unsafe{core.add_NewWindowRequested(&new_window,&mut token)};
+        let attached=unsafe{core.add_NewWindowRequested(&new_window,&mut token)}.is_ok();
+        smoke_trace("attach",if attached{"native event registered"}else{"native event registration failed"});
         let message=WebMessageReceivedEventHandler::create(Box::new(move|_,args|{
             let Some(args)=args else{return Ok(());};
             let mut raw=PWSTR::null();
@@ -244,11 +285,15 @@ pub fn attach(view:&tauri::Webview,gate:ViewGate){
             let Ok(value)=serde_json::from_str::<Value>(&body)else{return Ok(());};
             if value.get("minternetPopupIntent").and_then(Value::as_u64)!=Some(1){return Ok(());}
             let (Some(n),Some(t),Some(k),Some(p))=(value["n"].as_str(),value["t"].as_str(),value["k"].as_str(),value["p"].as_str())else{return Ok(());};
-            if let Ok(mut g)=other.lock(){g.receive(n,t,k,p,Instant::now());}
+            if let Ok(mut g)=other.lock(){
+                let accepted=g.receive(n,t,k,p,Instant::now());
+                smoke_target(t,if accepted{"web message intent accepted"}else{"web message intent rejected"});
+            }
             Ok(())
         }));
         let mut message_token=0i64;
-        let _=unsafe{core.add_WebMessageReceived(&message,&mut message_token)};
+        let attached=unsafe{core.add_WebMessageReceived(&message,&mut message_token)}.is_ok();
+        smoke_trace("attach",if attached{"web message registered"}else{"web message registration failed"});
     });
 }
 #[cfg(windows)]

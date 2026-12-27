@@ -4151,12 +4151,14 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
             if std::env::args().any(|a|a=="--minternet-auth-popup-smoke") &&
                 url.host_str()==Some("minternet-popup-probe.invalid") &&
                 url.path()=="/media-result" && url.scheme()=="https" {
-                let proof=url.query_pairs().any(|(k,v)|k=="ok"&&v=="true");
+                let field=|name:&str|url.query_pairs().any(|(k,v)|k==name&&v=="true");
+                let (playing,controls,overlay,hit)=(field("playing"),field("controls"),field("overlay"),field("hit"));
+                let proof=field("ok")&&playing&&controls&&overlay&&hit;
                 let count=for_navigation.state::<Mutex<Browser>>().lock().map(|b|b.tabs.len()).unwrap_or(0);
                 let ok=proof&&count==1;
                 let marker=std::env::temp_dir().join(format!("minternet-popup-{}-playback.{}",std::process::id(),
                     if ok{"ok"}else{"failed"}));
-                let _=std::fs::write(marker,format!("Genuine playback, transparent overlay bypass and retained site controls: {proof}; native tabs: {count}"));
+                let _=std::fs::write(marker,format!("Genuine playback: {playing}; controls: {controls}; transparent overlay ignored: {overlay}; actual video pointer hit: {hit}; combined: {proof}; native tabs: {count}"));
                 return false;
             }
             if std::env::args().any(|a|a=="--minternet-passkey-smoke") &&
@@ -4916,7 +4918,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                             let _=view.eval(r#"(function(){
                               if(document.getElementById('popup-proof-fixture'))return;
                               const root=document.createElement('main');root.id='popup-proof-fixture';
-                              root.style.cssText='position:relative;padding:18px;background:white;color:black;z-index:10;font:18px sans-serif';
+                              root.style.cssText='position:fixed;inset:0;padding:18px;box-sizing:border-box;overflow:auto;background:white;color:black;z-index:10;font:18px sans-serif';
                               const button=(text,handler)=>{const b=document.createElement('button');
                                 b.textContent=text;b.style.cssText='display:block;padding:10px;margin:12px 0';
                                 b.addEventListener('click',handler);root.append(b);return b;};
@@ -4940,11 +4942,14 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                                 const surprise=window.open('https://minternet-blocked-probe.invalid/media','_blank');
                                 try{await video.play();}catch{}
                                 setTimeout(()=>{
-                                  const ok=video.currentTime>0&&!video.paused&&video.controls&&
-                                    getComputedStyle(trap).pointerEvents==='none'&&
-                                    document.elementFromPoint(160+container.getBoundingClientRect().left,
+                                  const playing=video.currentTime>0&&!video.paused;
+                                  const controls=video.controls;
+                                  const overlay=getComputedStyle(trap).pointerEvents==='none';
+                                  const hit=document.elementFromPoint(160+container.getBoundingClientRect().left,
                                       70+container.getBoundingClientRect().top)===video;
-                                  location.assign('https://minternet-popup-probe.invalid/media-result?ok='+ok);
+                                  const ok=playing&&controls&&overlay&&hit;
+                                  location.assign('https://minternet-popup-probe.invalid/media-result?ok='+ok+
+                                    '&playing='+playing+'&controls='+controls+'&overlay='+overlay+'&hit='+hit);
                                 },1800);
                               });
                               let child=null;
@@ -7209,20 +7214,41 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             }
         }).await.map_err(|e|e.to_string())?;
     }
+    if name=="stream-media-smoke-stage" {
+        if !stream_media::smoke_enabled()||!matches!(webview.label(),"chrome"|"minternet-media-player"){
+            return Err("Smoke stages are reserved for the hosted synthetic fixture".into());
+        }
+        let stage=value.get("stage").and_then(Value::as_str).unwrap_or("");
+        let allowed=["chrome-script-ready","chrome-navigation-complete","chrome-source-playing","chrome-background-active",
+            "chrome-launch-menu-open","chrome-source-row-found","chrome-source-row-clicked","chrome-fixture-failed",
+            "chrome-source-not-playing","chrome-background-not-ready","chrome-source-row-missing",
+            "player-selection-received","player-mse-open","player-sourcebuffer-ready","player-first-batch","player-first-frame",
+            "player-proof-candidate","player-proof-accepted","player-proof-rejected","player-decoder-failed",
+            "player-pixel-read-failed","player-stop","player-status-waiting","player-selection-failed"];
+        if allowed.contains(&stage){
+            let frames=value.get("frames").and_then(Value::as_u64).unwrap_or(0).min(10000);
+            let stamps=value.get("stamps").and_then(Value::as_u64).unwrap_or(0).min(256);
+            let colors=value.get("colors").and_then(Value::as_u64).unwrap_or(0).min(2);
+            let lag=value.get("lag").and_then(Value::as_u64).unwrap_or(0).min(25600);
+            stream_media::smoke_stage(&format!("{stage} frames={frames} stamps={stamps} colors={colors} lag={lag}"));
+        }
+        return Ok(json!({"ok":true}));
+    }
     if name=="stream-media-smoke-proof" {
-        if webview.label()!="minternet-media-player"||!std::env::args().any(|a|a=="--minternet-stream-smoke"){
+        if webview.label()!="minternet-media-player"||!stream_media::smoke_enabled(){
             return Err("Stream proof is limited to the synthetic player fixture".into());
         }
         let selected=app.state::<LocalMediaSelection>().0.lock().map_err(|e|e.to_string())?.clone();
         if selected.as_ref().and_then(|v|v.get("streamSmoke")).and_then(Value::as_bool)!=Some(true){
             return Err("No synthetic source selected".into());
         }
-        if !stream_media::smoke_background(&app){return Err("The selected source must be a loaded inactive tab".into());}
+        if !stream_media::smoke_background(&app){stream_media::smoke_stage("native-proof-background-mismatch");return Err("The selected source must be a loaded inactive tab".into());}
         let frames=value.get("frames").and_then(Value::as_u64).unwrap_or(0);
         let distinct=value.get("distinct").and_then(Value::as_u64).unwrap_or(0);
         let colors=value.get("colors").and_then(Value::as_u64).unwrap_or(0);
         let lag=value.get("maxLagMs").and_then(Value::as_u64).unwrap_or(u64::MAX);
         if frames<8||distinct<5||colors!=2||lag>3000||value.get("muted").and_then(Value::as_bool)!=Some(true){
+            stream_media::smoke_stage(&format!("native-proof-rejected frames={frames} stamps={distinct} colors={colors} lag={lag}"));
             return Err("Live decoded frames or latency did not qualify".into());
         }
         let marker=std::env::temp_dir().join(format!("minternet-stream-{}.ok",std::process::id()));
@@ -10640,10 +10666,12 @@ fn main() {
                                   },800);
                                 "#);
                             } else if stream_smoke {
+                                stream_media::smoke_stage("native-chrome-page-ready");
                                 if let Ok(target)=std::env::var("MINTERNET_STREAM_SMOKE_URL"){
-                                    if tauri::Url::parse(&target).is_ok_and(|u|u.scheme()=="http"&&u.host_str()==Some("127.0.0.1")&&u.port().is_some()){
+                                    if stream_media::smoke_enabled(){
                                         let script=include_str!("stream_media_smoke.js").replace("__FIXTURE_URL__",&json!(target).to_string());
-                                        let _=view.eval(&script);
+                                        if view.eval(&script).is_ok(){stream_media::smoke_stage("native-chrome-script-scheduled");}
+                                        else{stream_media::smoke_stage("native-chrome-script-failed");}
                                     }
                                 }
                             } else if media_smoke {

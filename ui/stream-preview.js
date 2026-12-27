@@ -4,14 +4,15 @@
 // discarded as soon as they leave the short rolling playback window.
 (()=>{
   const MAX_QUEUE=8,MAX_B64=700000,POLL_MS=160;
-  function start(video,selection,{command,onStatus,onFrame}){
+  function start(video,selection,{command,onStatus,onFrame,onStage}){
     const key=selection.key,mime=selection.mime;
     if(!/^[-_A-Za-z0-9]{32}$/.test(key)||!['video/webm;codecs=vp8','video/webm;codecs=vp9'].includes(mime)||
        !window.MediaSource?.isTypeSupported(mime))throw Error('Live preview codec is unavailable.');
     const source=new MediaSource(),url=URL.createObjectURL(source);
-    let closed=false,buffer=null,pollTimer=null,frameId=null,queue=[],lastFrame=Date.now(),firstFrame=false,waiting=false,sourcePaused=false,watchdog=null;
+    let closed=false,buffer=null,pollTimer=null,frameId=null,queue=[],lastFrame=Date.now(),firstFrame=false,firstBatch=false,waiting=false,sourcePaused=false,watchdog=null;
     function stop(send=true){
       if(closed)return;
+      onStage?.("player-stop");
       closed=true;clearTimeout(pollTimer);clearInterval(watchdog);queue=[];
       if(frameId!==null)video.cancelVideoFrameCallback?.(frameId);
       if(send)void command('stream-media-stop',{key}).catch(()=>{});
@@ -21,12 +22,14 @@
     }
     function fail(reason){
       if(closed)return;
+      onStage?.("player-decoder-failed");
       stop();
       onStatus(String(reason?.message||reason));
     }
     function observeFrame(now,meta){
       if(closed)return;
       lastFrame=Date.now();
+      if(!firstFrame)onStage?.("player-first-frame");
       if(!firstFrame||(waiting&&!sourcePaused)){
         firstFrame=true;waiting=false;onStatus(null);
       }
@@ -57,6 +60,7 @@
         if(!Array.isArray(r?.chunks)||r.chunks.length>4)throw Error('Live preview returned invalid bytes.');
         if(r.paused===true&&!sourcePaused){sourcePaused=true;onStatus('Source video is paused. Resume it in its tab.');}
         else if(r.paused!==true&&sourcePaused){sourcePaused=false;lastFrame=Date.now();waiting=true;}
+        if(!firstBatch&&r.chunks.length){firstBatch=true;onStage?.("player-first-batch");}
         for(const encoded of r.chunks){
           if(typeof encoded!=='string'||encoded.length>MAX_B64||queue.length>=MAX_QUEUE)
             throw Error('Live preview fell behind.');
@@ -70,11 +74,13 @@
     }
     source.addEventListener('sourceopen',()=>{
       if(closed)return;
+      onStage?.('player-mse-open');
       try{
         buffer=source.addSourceBuffer(mime);
         buffer.addEventListener('updateend',drain);
         buffer.addEventListener('error',()=>fail('The live video decoder failed.'));
         source.duration=Infinity;
+        onStage?.('player-sourcebuffer-ready');
         void poll();
       }catch(e){fail(e);}
     },{once:true});

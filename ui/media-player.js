@@ -172,6 +172,9 @@
     streamSession?.stop();streamSession=null;streamKey=null;
     document.body.classList.remove('live-stream');liveBadge.hidden=true;
   }
+  function streamSmokeStage(selection,stage,metrics={}){
+    if(selection?.streamSmoke===true)void tauri?.core?.invoke('browser_action',{name:'stream-media-smoke-stage',value:{stage,...metrics}}).catch(()=>{});
+  }
   function streamSmokeFrame(selection,video){
     if(!selection.streamSmoke)return ()=>{};
     // This fixture-only path reads pixels from the generated test video.
@@ -196,17 +199,19 @@
         // media timeline. Black/old pixels fail these distinct-frame checks.
         maxLagMs=Math.max(maxLagMs,lag);
         stamps.add(stamp);colors.add(color[0]>color[2]?'red':'blue');frames++;
+        if(frames===1||frames%8===0)streamSmokeStage(selection,'player-proof-candidate',{frames,stamps:stamps.size,colors:colors.size,lag:maxLagMs});
         if(frames>=8&&stamps.size>=5&&colors.size===2){
           reported=true;
           void tauri.core.invoke('browser_action',{name:'stream-media-smoke-proof',
             value:{frames,distinct:stamps.size,colors:colors.size,maxLagMs,muted:video.muted}})
-            .then(()=>close.click()).catch(e=>fail(String(e)));
+            .then(()=>{streamSmokeStage(selection,'player-proof-accepted');close.click();}).catch(e=>{streamSmokeStage(selection,'player-proof-rejected');fail(String(e));});
         }
-      }catch{}
+      }catch{streamSmokeStage(selection,'player-pixel-read-failed');}
     };
   }
   async function selectStream(selection){
     if(selection.key===streamKey)return;
+    streamSmokeStage(selection,'player-selection-received');
     stopStream();
     ++sourceGeneration;
     const generation=sourceGeneration;
@@ -228,14 +233,16 @@
         command:(name,value)=>tauri.core.invoke('browser_action',{name,value}),
         onStatus:message=>{
           if(sourceGeneration!==generation)return;
-          if(message){liveBadge.textContent='Stream waiting';fail(message);}
+          if(message){streamSmokeStage(selection,'player-status-waiting');liveBadge.textContent='Stream waiting';fail(message);}
           else{liveBadge.textContent='LIVE · source controls';error.hidden=true;}
         },
-        onFrame:streamSmokeFrame(selection,mediaElements.video)
+        onFrame:streamSmokeFrame(selection,mediaElements.video),
+        onStage:stage=>streamSmokeStage(selection,stage)
       });
       await resizeWindow('video');
       showControls();await win?.show();
     }catch(e){
+      streamSmokeStage(selection,'player-selection-failed');
       fail(String(e.message||e));
       void tauri?.core?.invoke('browser_action',{name:'stream-media-stop',value:{key:selection.key}}).catch(()=>{});
     }

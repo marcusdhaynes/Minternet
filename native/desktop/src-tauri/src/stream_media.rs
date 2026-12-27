@@ -2,7 +2,7 @@
 // shared browser profile access, native video capture or network ICE transport.
 use super::{Browser,LocalMediaSelection,LocalMediaPath};
 use serde_json::{json,Value};
-use std::{sync::{Mutex,mpsc},time::Duration};
+use std::{sync::{Mutex,mpsc},time::Duration,io::Write};
 use tauri::{AppHandle,Manager,Emitter,Webview};
 use rand::{rngs::OsRng,RngCore};
 use base64::Engine as _;
@@ -40,14 +40,24 @@ fn parse(raw:&str)->Result<Value,String>{
     if let Some(inner)=v.as_str(){serde_json::from_str(inner).map_err(|_|"Invalid preview response".into())}else{Ok(v)}
 }
 fn request(app:&AppHandle,s:&Source,operation:&str)->Result<Value,String>{
-    let view=checked_view(app,s)?;
+    let view=match checked_view(app,s){Ok(v)=>v,Err(e)=>{if is_smoke(s){smoke_stage("native-source-view-check-failed");}return Err(e);}};
     let (tx,rx)=mpsc::sync_channel(1);
     view.eval_with_callback(&script(s,operation),move|value|{
         if value.len()<=MAX_REPLY{let _=tx.send(value.to_string());}
     }).map_err(|e|e.to_string())?;
-    let raw=rx.recv_timeout(Duration::from_millis(1500)).map_err(|_|"Source video did not respond.")?;
-    let data=parse(&raw)?;
-    if let Some(error)=data.get("error").and_then(Value::as_str){return Err(error.chars().take(240).collect());}
+    let raw=match rx.recv_timeout(Duration::from_millis(1500)){Ok(v)=>v,Err(_)=>{
+        if is_smoke(s){smoke_stage("native-source-eval-timeout");}return Err("Source video did not respond.".into());
+    }};
+    let data=match parse(&raw){Ok(v)=>v,Err(e)=>{if is_smoke(s){smoke_stage("native-source-invalid-json");}return Err(e);}};
+    if let Some(error)=data.get("error").and_then(Value::as_str){
+        if is_smoke(s){
+            let cause=if error.contains("capture"){"capture-denied"}else if error.contains("codec"){"codec-unavailable"}
+                else if error.contains("ended"){"source-ended"}else if error.contains("lease"){"lease-expired"}
+                else if error.contains("behind")||error.contains("keep up"){"buffer-overflow"}else{"source-rejected"};
+            smoke_stage(&format!("native-{operation}-error:{cause}"));
+        }
+        return Err(error.chars().take(240).collect());
+    }
     checked_view(app,s)?;
     Ok(data)
 }
@@ -56,9 +66,13 @@ fn stop_source(app:&AppHandle,s:&Source){
         let js=script(s,"stop");
         // Test-only verification; ordinary capture never writes a file.
         if is_smoke(s)&&std::env::temp_dir().join(format!("minternet-stream-{}.ok",std::process::id())).exists(){
+            smoke_stage("native-cleanup-requested");
             let _=view.eval_with_callback(&js,move|raw|{
-                if raw.len()<1024&&parse(&raw).is_ok_and(|v|v.get("tracksStopped").and_then(Value::as_bool)==Some(true)
-                    &&v.get("sourcePlaying").and_then(Value::as_bool)==Some(true)){
+                let result=if raw.len()<1024{parse(&raw).ok()}else{None};
+                let tracks=result.as_ref().and_then(|v|v.get("tracksStopped")).and_then(Value::as_bool)==Some(true);
+                let playing=result.as_ref().and_then(|v|v.get("sourcePlaying")).and_then(Value::as_bool)==Some(true);
+                smoke_stage(&format!("native-cleanup-callback tracks={tracks} source-playing={playing}"));
+                if tracks&&playing{
                     let marker=std::env::temp_dir().join(format!("minternet-stream-{}.stopped",std::process::id()));
                     let _=std::fs::write(marker,"Captured tracks stopped; original source video still playing");
                 }
@@ -66,9 +80,26 @@ fn stop_source(app:&AppHandle,s:&Source){
         }else{let _=view.eval(&js);}
     }
 }
-fn is_smoke(s:&Source)->bool{
+// Hosted synthetic qualification only. No normal browser session can
+// generate diagnostic files, and the log records fixed stages/counters only.
+pub(super) fn smoke_enabled()->bool{
     std::env::args().any(|a|a=="--minternet-stream-smoke")&&
-    std::env::var("MINTERNET_STREAM_SMOKE_URL").ok().as_deref()==Some(s.url.as_str())&&s.url.starts_with("http://127.0.0.1:")
+    std::env::var("RUNNER_ENVIRONMENT").ok().as_deref()==Some("github-hosted")&&
+    std::env::var("MINTERNET_STREAM_SMOKE_URL").ok().and_then(|v|tauri::Url::parse(&v).ok())
+        .is_some_and(|u|u.scheme()=="http"&&u.host_str()==Some("127.0.0.1")&&u.port().is_some()&&u.path()=="/")
+}
+pub(super) fn smoke_stage(stage:&str){
+    if !smoke_enabled(){return;}
+    let safe=stage.chars().filter(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'_'|' '|':'|'='|'.')).take(160).collect::<String>();
+    let path=std::env::temp_dir().join(format!("minternet-stream-{}.stages",std::process::id()));
+    if std::fs::metadata(&path).is_ok_and(|m|m.len()>=32_768){return;}
+    if let Ok(mut file)=std::fs::OpenOptions::new().create(true).append(true).open(path){
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_millis()).unwrap_or(0);
+        let _=writeln!(file,"{stamp} {safe}");
+    }
+}
+fn is_smoke(s:&Source)->bool{
+    smoke_enabled()&&std::env::var("MINTERNET_STREAM_SMOKE_URL").ok().as_deref()==Some(s.url.as_str())
 }
 pub(super) fn stop(app:&AppHandle,key:Option<&str>){
     let state=app.state::<StreamState>();
@@ -123,9 +154,10 @@ pub(super) fn list(app:&AppHandle)->Result<Value,String>{
     let until=std::time::Instant::now()+Duration::from_millis(1300);
     let mut result=Vec::new();
     for (s,title,rx) in probes{
-        if rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).ok()
-            .and_then(|x|parse(&x).ok()).and_then(|x|x.get("playing").and_then(Value::as_bool))==Some(true)
-            && checked_view(app,&s).is_ok(){result.push(json!({"id":s.id,"title":title}));}
+        let raw=rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).ok();
+        let playing=raw.as_ref().and_then(|x|parse(x).ok()).and_then(|x|x.get("playing").and_then(Value::as_bool))==Some(true);
+        if is_smoke(&s){smoke_stage(&format!("native-source-probe replied={} playing={playing}",raw.is_some()));}
+        if playing&&checked_view(app,&s).is_ok(){result.push(json!({"id":s.id,"title":title}));}
     }
     Ok(json!({"ok":true,"tabs":result}))
 }
@@ -133,6 +165,7 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
     let state=app.state::<StreamState>();
     let _transition=state.transition.lock().map_err(|e|e.to_string())?;
     let mut source=selected_source(app,id)?;
+    if is_smoke(&source){smoke_stage("native-source-start");}
     let mut random=[0u8;24];OsRng.fill_bytes(&mut random);
     source.key=base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
     stop(app,None);
@@ -147,17 +180,20 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
     let (mime,width,height)=match metadata{Ok(m)=>m,Err(e)=>{stop_source(app,&source);return Err(e.into());}};
     let key=source.key.clone();
     let smoke=is_smoke(&source);
+    if smoke{smoke_stage("native-source-encoding-started");}
     let selection=json!({"stream":true,"key":key,"mime":mime,"width":width,"height":height,"name":"Live Stream","streamSmoke":smoke});
     *state.session.lock().map_err(|e|e.to_string())?=Some(source);
     *app.state::<LocalMediaPath>().0.lock().map_err(|e|e.to_string())?=None;
     *app.state::<LocalMediaSelection>().0.lock().map_err(|e|e.to_string())?=Some(selection.clone());
-    let player=match super::floating_media_player(app){Ok(p)=>p,Err(e)=>{stop(app,None);return Err(e);}};
+    let player=match super::floating_media_player(app){Ok(p)=>p,Err(e)=>{if smoke{smoke_stage("native-player-create-failed");}stop(app,None);return Err(e);}};
+    if smoke{smoke_stage("native-player-created");}
     if !state.session.lock().map_err(|e|e.to_string())?.as_ref().is_some_and(|s|s.key==key){
         return Err("The live preview was closed.".into());
     }
     let _=app.emit_to("minternet-media-player","minternet:media-selected",selection);
     if let Err(e)=player.show(){stop(app,Some(&key));return Err(e.to_string());}
     let _=player.set_focus();
+    if smoke{smoke_stage("native-player-shown");}
     Ok(json!({"ok":true}))
 }
 fn validate_batch(data:Value)->Result<Value,String>{
@@ -172,6 +208,12 @@ pub(super) fn poll(app:&AppHandle,key:&str)->Result<Value,String>{
     let source=app.state::<StreamState>().session.lock().map_err(|e|e.to_string())?.clone()
         .filter(|s|s.key==key).ok_or("This live preview has stopped.")?;
     let result=request(app,&source,"poll").and_then(validate_batch);
+    if is_smoke(&source){
+        if let Ok(ref batch)=result{
+            let count=batch.get("chunks").and_then(Value::as_array).map_or(0,Vec::len);
+            if count>0{smoke_stage(&format!("native-batch chunks={count}"));}
+        }else{smoke_stage("native-poll-failed");}
+    }
     if result.is_err(){stop(app,Some(key));}
     result
 }
