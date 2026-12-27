@@ -855,12 +855,48 @@ fn remove_archived_pane(app:&tauri::AppHandle,id:u32){
 }
 struct UndoState { tabs: Vec<Tab>, active_id:u32, split_ids:Vec<u32>, split_left:bool, ratios:(f64,f64), archived:Vec<SavedSplit>, ui:Option<Value> }
 struct UndoHistory(Mutex<VecDeque<UndoState>>);
+// Secret bookmarks keep their pre-existing opaque checkpoint semantics.
+// Ordinary Private/Tor sessions are ephemeral: an undo cannot revive or
+// retain their URLs, titles, history, or an obsolete Tor controller.
+fn undo_ephemeral(tab:&Tab)->bool{(tab.private||tab.tor)&&tab.secret_id.is_none()}
+fn restore_ephemeral_tabs(saved:&mut Vec<Tab>,live:&[Tab]){
+    saved.retain(|tab|!undo_ephemeral(tab)&&!live.iter().any(|current|
+        current.id==tab.id&&undo_ephemeral(current)));
+    for (index,tab) in live.iter().enumerate().filter(|(_,tab)|undo_ephemeral(tab)){
+        saved.insert(index.min(saved.len()),tab.clone());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn private_and_tor_undo_keeps_only_current_ephemeral_controllers(){
+    let mut browser=Browser::new();
+    let normal=browser.add(false).unwrap();
+    let private=browser.add(true).unwrap();
+    let tor=browser.add(true).unwrap();
+    browser.tabs.iter_mut().find(|tab|tab.id==tor).unwrap().tor=true;
+    let secret=browser.add(true).unwrap();
+    browser.tabs.iter_mut().find(|tab|tab.id==secret).unwrap().secret_id=Some("opaque".into());
+    let mut saved=browser.tabs.iter().filter(|tab|!undo_ephemeral(tab)).cloned().collect::<Vec<_>>();
+    assert_eq!(saved.iter().map(|tab|tab.id).collect::<Vec<_>>(),vec![normal,secret]);
+    // Even a malformed older checkpoint must not resurrect a closed Tor tab.
+    saved.push(browser.tabs.iter().find(|tab|tab.id==tor).unwrap().clone());
+    browser.tabs.retain(|tab|tab.id!=tor);
+    let current=browser.tabs.iter_mut().find(|tab|tab.id==private).unwrap();
+    current.url="https://private.example/current".into();
+    current.view=Some("live-private-controller".into());
+    restore_ephemeral_tabs(&mut saved,&browser.tabs);
+    assert_eq!(saved.iter().map(|tab|tab.id).collect::<Vec<_>>(),vec![normal,private,secret]);
+    let preserved=saved.iter().find(|tab|tab.id==private).unwrap();
+    assert_eq!(preserved.url,"https://private.example/current");
+    assert_eq!(preserved.view.as_deref(),Some("live-private-controller"));
+}
 
 fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {
     let (tabs,active_id)={
         let state=app.state::<Mutex<Browser>>();
         let Ok(browser)=state.lock() else{return};
-        let safe=browser.tabs.iter().map(|tab|{
+        let safe=browser.tabs.iter().filter(|tab|!undo_ephemeral(tab)).map(|tab|{
             let mut saved=tab.clone();
             // Undo cannot retain or restore an authenticated secret website.
             if saved.secret_id.is_some(){
@@ -872,12 +908,22 @@ fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {
             }
             saved
         }).collect::<Vec<_>>();
-        (safe,browser.active_id)
+        let active_id=if safe.iter().any(|tab|tab.id==browser.active_id){browser.active_id}else{0};
+        (safe,active_id)
     };
-    let split_ids=app.state::<SplitState>().0.lock().map(|s|s.clone()).unwrap_or_default();
+    let mut split_ids=app.state::<SplitState>().0.lock().map(|s|s.clone()).unwrap_or_default();
     let ratios=app.state::<SplitRatios>().0.lock().map(|r|*r).unwrap_or((0.5,0.5));
-    let split_left=app.state::<SplitThreeLeft>().0.lock().map(|v|*v).unwrap_or(false);
-    let archived=app.state::<SplitArchive>().0.lock().map(|a|a.clone()).unwrap_or_default();
+    let mut split_left=app.state::<SplitThreeLeft>().0.lock().map(|v|*v).unwrap_or(false);
+    let mut archived=app.state::<SplitArchive>().0.lock().map(|a|a.clone()).unwrap_or_default();
+    let allowed=|id:&u32|tabs.iter().any(|tab|tab.id==*id);
+    let excluded=split_ids.iter().filter(|id|!allowed(id)).copied().collect::<Vec<_>>();
+    for id in excluded{remove_split_pane(&mut split_ids,id,&mut split_left);}
+    if split_ids.len()<2{split_ids.clear();split_left=false;}
+    for layout in &mut archived{
+        let excluded=layout.ids.iter().filter(|id|!allowed(id)).copied().collect::<Vec<_>>();
+        for id in excluded{remove_split_pane(&mut layout.ids,id,&mut layout.split_left);}
+    }
+    archived.retain(|layout|layout.ids.len()>1);
     let snapshot=UndoState{tabs,active_id,split_ids,split_left,ratios,archived,ui};
     let history=app.state::<UndoHistory>();
     if let Ok(mut list)=history.0.lock(){
@@ -897,7 +943,10 @@ fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
     {
         let state=app.state::<Mutex<Browser>>();
         let mut browser=state.lock().map_err(|e|e.to_string())?;
+        let preserve_active=browser.active().is_some_and(undo_ephemeral);
+        restore_ephemeral_tabs(&mut entry.tabs,&browser.tabs);
         for current in &browser.tabs{
+            if undo_ephemeral(current){continue;}
             let original=entry.tabs.iter().find(|saved|saved.id==current.id);
             if original.map(|saved|saved.url==current.url && saved.private==current.private).unwrap_or(false){
                 continue;
@@ -905,12 +954,14 @@ fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
             if let Some(label)=current.view.clone(){to_close.push(label);}
         }
         for restored in &mut entry.tabs {
+            if undo_ephemeral(restored){continue;}
             if let Some(current)=browser.tabs.iter().find(|t|t.id==restored.id && t.url==restored.url && t.private==restored.private){
                 restored.view=current.view.clone();
             }else{restored.view=None;}
         }
         browser.tabs=entry.tabs;
-        browser.active_id=entry.active_id;
+        if !preserve_active{browser.active_id=entry.active_id;}
+        if !browser.tabs.iter().any(|tab|tab.id==browser.active_id){browser.active_id=0;}
         browser.next_id=browser.next_id.max(browser.tabs.iter().map(|t|t.id).max().unwrap_or(0)+1);
         browser.warming.clear();
         browser.last_notified=None;
@@ -4014,8 +4065,10 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     // prevents File/DataTransfer drops on ChatGPT, Muse, upload targets,
     // sortable lists, editors and ordinary third-party web applications.
     // Browser tab reordering remains scoped to the trusted chrome view.
-    let (tor,secret)=app.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?
-        .tabs.iter().find(|tab|tab.id==id).map(|tab|(tab.tor,tab.secret_id.is_some())).unwrap_or((false,false));
+    let (tor,secret,actual_private)=app.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?
+        .tabs.iter().find(|tab|tab.id==id).map(|tab|(tab.tor,tab.secret_id.is_some(),tab.private))
+        .ok_or("Tab closed before WebView creation")?;
+    if actual_private!=private{return Err("Tab privacy mode changed before WebView creation".into());}
     #[cfg(not(any(windows,target_os="linux")))]
     if tor{return Err("Tor network integration is not supported on this platform".into());}
     let builder=WebviewBuilder::new(label.clone(),url)
@@ -5089,6 +5142,10 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     let mut browser = state.lock().map_err(|e| e.to_string())?;
     if let Some(tab) = browser.tabs.iter_mut().find(|tab| tab.id == id) {
         tab.view = Some(label);
+    }else{
+        drop(browser);
+        let _=created.close();
+        return Err("Tab closed during WebView creation".into());
     }
     let background=browser.active_id!=id;
     drop(browser);
@@ -6131,11 +6188,14 @@ fn defer_private_first_navigation(app:&tauri::AppHandle,id:u32,
         let mut seen=std::collections::HashSet::new();
         // Cookie data exists only within this worker and its isolated target
         // profile. Never print it or send it through the JS command bridge.
+        let still_current=||owner.state::<PrivateLoginCopyState>().0.lock()
+            .map(|copies|copies.pending.get(&id)==Some(&generation)).unwrap_or(false)
+            && private_login_sharing_enabled(&owner);
         for source in sources{
-            if !private_login_sharing_enabled(&owner){break;}
+            if !still_current(){break;}
             if let Ok(cookies)=source.cookies(){
                 for cookie in cookies.into_iter().take(8000){
-                    if !private_login_sharing_enabled(&owner){break;}
+                    if !still_current(){break;}
                     let key=(cookie.domain().unwrap_or("").to_string(),
                         cookie.path().unwrap_or("/").to_string(),
                         cookie.name().to_string());
@@ -6403,7 +6463,7 @@ fn check_idle_tabs(app:&tauri::AppHandle, minutes:u64) -> Result<(),String>{
         let active=b.active_id;
         let now=Instant::now();
         b.tabs.iter_mut().filter_map(|tab|{
-            if tab.id==active || split.contains(&tab.id) || stream_media::pins_tab(app,tab.id) ||
+            if undo_ephemeral(tab) || tab.id==active || split.contains(&tab.id) || stream_media::pins_tab(app,tab.id) ||
                 tab.loading || tab.audio_playing || tab.checking_unload || tab.url==HOME ||
                 google_session_page(&tab.url) {
                 return None;
@@ -6443,7 +6503,7 @@ fn check_idle_tabs(app:&tauri::AppHandle, minutes:u64) -> Result<(),String>{
                     let is_active=b.active_id==id;
                     if let Some(tab)=b.tabs.iter_mut().find(|t|t.id==id){
                         tab.checking_unload=false;
-                        if eligible && !is_active && !split_visible && !tab.loading &&
+                        if eligible && !undo_ephemeral(tab) && !is_active && !split_visible && !tab.loading &&
                             !stream_media::pins_tab(&handle,id) && !tab.audio_playing && tab.view.as_deref()==Some(captured.as_str()) &&
                             tab.inactive_since==Some(since) &&
                             !google_session_page(&tab.url) &&
@@ -6796,6 +6856,7 @@ async fn restore_tor_proxy(app:&tauri::AppHandle,id:u32,force_check:bool)
     // Network loss can invalidate Arti's bootstrap while the listener is
     // still alive. Repair both network state and the listener, fail-closed.
     tor_transport::prepare(id).await?;
+    confirm_tor_tab_exists(app,id)?;
     if listener_alive{return Ok(false);}
     // The former WebView2 controller contains an obsolete SOCKS port.
     if let Some(ref label)=old_view{
@@ -6814,6 +6875,17 @@ async fn restore_tor_proxy(app:&tauri::AppHandle,id:u32,force_check:bool)
 }
 
 #[cfg(any(windows,target_os="linux"))]
+fn confirm_tor_tab_exists(app:&tauri::AppHandle,id:u32)->Result<(),String>{
+    let exists=app.state::<Mutex<Browser>>().lock()
+        .map_err(|e|e.to_string())?.tabs.iter().any(|tab|tab.id==id&&tab.tor);
+    if !exists{
+        tor_transport::release(app,id);
+        return Err("Tor tab was closed before connection completed".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows,target_os="linux"))]
 async fn prepare_new_tor_tab(app:&tauri::AppHandle,id:u32)->Result<(),String>{
     if let Err(error)=tor_transport::prepare(id).await {
         tor_transport::release(&app,id);
@@ -6825,7 +6897,7 @@ async fn prepare_new_tor_tab(app:&tauri::AppHandle,id:u32)->Result<(),String>{
         notify(app);
         return Err(error);
     }
-    Ok(())
+    confirm_tor_tab_exists(app,id)
 }
 
 #[tauri::command]
@@ -6875,11 +6947,28 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         "tor-new-identity") {
         dismiss_restored_chrome_for_navigation(&app);
     }
+    if matches!(name.as_str(),"tor"|"tor-status"|"tor-reconnect"|"tor-check"|"tor-new-identity")&&webview.label()!="chrome"{
+        return Err("Tor controls belong to trusted browser chrome".into());
+    }
     if name=="tor-status" {
         #[cfg(any(windows,target_os="linux"))]
         {return Ok(tor_transport::status());}
         #[cfg(not(any(windows,target_os="linux")))]
         {return Ok(json!({"embedded":false,"bootstrapped":false,"warning":"Tor tabs are not enabled on this platform"}));}
+    }
+    if name=="tor-check" {
+        #[cfg(not(any(windows,target_os="linux")))]
+        {return Err("Tor is not supported on this platform".into());}
+        #[cfg(any(windows,target_os="linux"))]
+        {
+            let id=value.as_u64().and_then(|id|u32::try_from(id).ok()).ok_or("Select a Tor tab")?;
+            confirm_tor_tab_exists(&app,id)?;
+            restore_tor_proxy(&app,id,false).await?;
+            confirm_tor_tab_exists(&app,id)?;
+            navigate_tab(&app,id,Some(tauri::Url::parse("https://check.torproject.org/").map_err(|e|e.to_string())?),true)?;
+            notify(&app);
+            return Ok(json!({"ok":true,"tor":true,"tabId":id}));
+        }
     }
     if name=="tor-reconnect" {
         #[cfg(not(any(windows,target_os="linux")))]
@@ -6889,7 +6978,8 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             let (id,url)={
                 let store=app.state::<Mutex<Browser>>();
                 let browser=store.lock().map_err(|e|e.to_string())?;
-                let tab=browser.active().ok_or("Open a Tor tab first")?;
+                let id=value.as_u64().and_then(|id|u32::try_from(id).ok()).ok_or("Select a Tor tab to reconnect")?;
+                let tab=browser.tabs.iter().find(|tab|tab.id==id).ok_or("Tor tab was closed")?;
                 if !tab.tor{return Err("Select a Tor tab to reconnect".into());}
                 (tab.id,tab.url.clone())
             };
@@ -6922,6 +7012,10 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             // Recover a missing listener before any page or history operation.
             // A failed repair returns an error; no navigation can bypass Tor.
             let _=restore_tor_proxy(&app,id,false).await?;
+            if !matches!(name.as_str(),"activate"|"reload-tab") &&
+                !app.state::<Mutex<Browser>>().lock().map(|browser|browser.active_id==id).unwrap_or(false){
+                return Err("Selected tab changed during connection; navigation cancelled".into());
+            }
         }
     }
     if name=="tor" {
@@ -6929,25 +7023,30 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         {return Err("Tor is currently available only on Windows and Linux desktop builds".into());}
         #[cfg(any(windows,target_os="linux"))]
         {
-            let id={
+            let (id,previous)={
                 let state=app.state::<Mutex<Browser>>();
                 let mut b=state.lock().map_err(|e|e.to_string())?;
+                let previous=b.active_id;
                 let id=b.add(true)?;
                 if let Some(tab)=b.tabs.iter_mut().find(|t|t.id==id){tab.tor=true;}
-                id
+                (id,previous)
             };
+            // The pending Tor tab is a local dashboard, not a direct WebView.
+            display_active(&app);
+            notify(&app);
             if let Err(error)=tor_transport::prepare(id).await {
                 tor_transport::release(&app,id);
                 if let Ok(mut b)=app.state::<Mutex<Browser>>().lock(){
                     b.tabs.retain(|t|t.id!=id);
-                    if b.active_id==id{b.active_id=0;}
+                    if b.active_id==id{b.active_id=if b.tabs.iter().any(|tab|tab.id==previous){previous}else{0};}
                 }
                 display_active(&app);
                 notify(&app);
                 return Err(error);
             }
+            confirm_tor_tab_exists(&app,id)?;
             display_active(&app);
-            focus_address_bar(&app);
+            if app.state::<Mutex<Browser>>().lock().map(|b|b.active_id==id).unwrap_or(false){focus_address_bar(&app);}
             notify(&app);
             return Ok(json!({"ok":true,"tor":true,"tabId":id,
                 "message":"Tor circuit ready. This is Tor-routed Minternet, not the hardened Tor Browser."}));
@@ -6981,11 +7080,13 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             }
             for id in &ids{tor_transport::release(&app,*id);}
             prune_splits(&app);
+            display_active(&app);
+            notify(&app);
             if let Err(error)=prepare_new_tor_tab(&app,new_id).await {
                 return Err(error);
             }
             display_active(&app);
-            focus_address_bar(&app);
+            if app.state::<Mutex<Browser>>().lock().map(|b|b.active_id==new_id).unwrap_or(false){focus_address_bar(&app);}
             notify(&app);
             return Ok(json!({"ok":true,"tor":true,"tabId":new_id,
                 "closedTorTabs":ids.len(),
@@ -8323,7 +8424,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         return Ok(json!({"ok":true}));
     }
     if matches!(name.as_str(),
-        "new"|"new-private"|"new-url"|"new-background-url"|"new-private-background-url"|"pin"|"unpin"|"toggle-pin"|
+        "new"|"new-private"|"new-url"|"new-private-url"|"new-background-url"|"new-private-background-url"|"pin"|"unpin"|"toggle-pin"|
         "duplicate"|"close"|"close-many"|"navigate"|"home"|"privacy"|
         "back"|"forward"|"split-add"|"split-remove"|"split-clear") {
         remember_undo(&app,None);
@@ -9743,10 +9844,10 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             }
             return Ok(json!({"ok":true}));
         }
-        "new" | "new-private" | "new-url" | "new-background-url" | "new-private-background-url" => {
-            let private = name == "new-private" || name == "new-private-background-url";
+        "new" | "new-private" | "new-url" | "new-private-url" | "new-background-url" | "new-private-background-url" => {
+            let private = matches!(name.as_str(),"new-private"|"new-private-url"|"new-private-background-url");
             let background = name == "new-background-url" || name == "new-private-background-url";
-            let address = if name == "new-url" || background {
+            let address = if matches!(name.as_str(),"new-url"|"new-private-url") || background {
                 let raw=value.as_str().or_else(||value.get("url").and_then(Value::as_str))
                     .ok_or("Missing URL")?;
                 Some(tauri::Url::parse(raw).map_err(|_|"Invalid URL".to_string())?)
@@ -9762,11 +9863,17 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 let mut b=state.lock().map_err(|e|e.to_string())?;
                 if background {
                     // Preserve the original network mode when opening a link.
-                    let claimed=value.get("openerTabId").and_then(Value::as_u64).map(|id|id as u32);
-                    let opener=claimed.filter(|id|b.tabs.iter().any(|t|t.id==*id))
-                        .unwrap_or(b.active_id);
+                    let opener=match value.get("openerTabId").filter(|v|!v.is_null()){
+                        Some(claimed)=>{
+                            let id=claimed.as_u64().and_then(|id|u32::try_from(id).ok()).ok_or("Invalid opener tab")?;
+                            if !b.tabs.iter().any(|tab|tab.id==id){return Err("Opening tab was closed".into());}
+                            id
+                        },
+                        None=>b.active_id,
+                    };
                     let tor=b.tabs.iter().find(|t|t.id==opener).is_some_and(|t|t.tor);
-                    let id=b.add_after(private || tor,opener,true)?;
+                    let opener_private=b.tabs.iter().find(|t|t.id==opener).is_some_and(|t|t.private);
+                    let id=b.add_after(private || opener_private || tor,opener,true)?;
                     if let Some(tab)=b.tabs.iter_mut().find(|t|t.id==id){tab.tor=tor;}
                     (id,tor)
                 }else{(b.add(private)?,false)}
@@ -9951,6 +10058,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             };
             app.state::<AuthorizedSecrets>().items.lock().map_err(|e|e.to_string())?
                 .retain(|id,_|!wanted.contains(id));
+            for id in &wanted{forget_private_login_copy(&app,*id);}
             for label in labels {if let Some(wv)=app.get_webview(&label){let _=wv.close();}}
             #[cfg(any(windows,target_os="linux"))]
             for id in &wanted {tor_transport::release(&app,*id);}
@@ -9978,6 +10086,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             };
             app.state::<AuthorizedSecrets>().items.lock().map_err(|e|e.to_string())?
                 .remove(&id);
+            forget_private_login_copy(&app,id);
             if let Some(label)=label {
                 if let Some(wv)=app.get_webview(&label) { let _=wv.close(); }
             }

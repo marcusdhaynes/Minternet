@@ -33,9 +33,8 @@ fn curl(proxy:&str,url:&str,head:bool)->Result<String,String>{
 }
 
 async fn socks_deny_local(port:u16)->Result<(),String>{
-    let mut stream=tokio::time::timeout(Duration::from_secs(8),
-        TcpStream::connect(("127.0.0.1",port))).await
-        .map_err(|_|"SOCKS local-denial test timed out".to_string())?
+    tokio::time::timeout(Duration::from_secs(8),async{
+    let mut stream=TcpStream::connect(("127.0.0.1",port)).await
         .map_err(|e|e.to_string())?;
     stream.write_all(&[5,1,0]).await.map_err(|e|e.to_string())?;
     let mut method=[0;2];
@@ -50,17 +49,20 @@ async fn socks_deny_local(port:u16)->Result<(),String>{
         return Err("SOCKS proxy accepted direct loopback IP destination".into());
     }
     Ok(())
+    }).await.map_err(|_|"SOCKS local-denial handshake timed out".to_string())?
 }
 
 pub fn run()->Result<(),String>{
     let runtime=tokio::runtime::Builder::new_multi_thread()
         .enable_all().build().map_err(|e|e.to_string())?;
-    runtime.block_on(async{
+    let outcome=runtime.block_on(async{
+        eprintln!("Tor smoke: bootstrapping embedded client");
         tokio::time::timeout(Duration::from_secs(190),super::tor_transport::prepare(SMOKE_ID))
             .await.map_err(|_|"Embedded Arti startup timed out".to_string())??;
         let proxy=super::tor_transport::proxy_url(SMOKE_ID)?;
         let port=proxy.port().ok_or("Embedded Arti SOCKS proxy missing port")?;
         socks_deny_local(port).await?;
+        eprintln!("Tor smoke: local denial passed; confirming HTTPS exit");
         // curl is intentionally blocking: run it outside async worker threads.
         let address=format!("socks5h://127.0.0.1:{port}");
         let first=address.clone();
@@ -73,6 +75,7 @@ pub fn run()->Result<(),String>{
         }
         // Onion-service access cannot be supplied by ordinary public DNS.
         // HTTPS prevents mistaking a generic proxy failure page for a site.
+        eprintln!("Tor smoke: authenticated exit confirmed; checking onion service");
         let onion=tokio::task::spawn_blocking(move||curl(&address,ONION_CHECK,true))
             .await.map_err(|e|format!("Onion-service probe failed to execute: {e}"))??;
         let status:u16=onion.trim().parse().map_err(|_|"No onion HTTP status".to_string())?;
@@ -85,7 +88,8 @@ pub fn run()->Result<(),String>{
         if super::tor_transport::proxy_url(SMOKE_ID).is_ok(){
             return Err("Interrupted Tor listener unexpectedly remained available".into());
         }
-        super::tor_transport::prepare(SMOKE_ID).await?;
+        tokio::time::timeout(Duration::from_secs(30),super::tor_transport::prepare(SMOKE_ID))
+            .await.map_err(|_|"Tor listener recovery timed out".to_string())??;
         let recovered=super::tor_transport::proxy_url(SMOKE_ID)?;
         socks_deny_local(recovered.port().ok_or("Recovered Tor SOCKS port missing")?).await?;
         println!("PASS: Tor SOCKS listener restored after injected failure.");
@@ -93,5 +97,9 @@ pub fn run()->Result<(),String>{
         println!("PASS: Embedded SOCKS rejects direct IP requests; remote DNS required.");
         println!("LIMIT: This does not check WebView2 browser leaks or fingerprinting.");
         Ok(())
-    })
+    });
+    // Arti runs long-lived background tasks; make smoke exit bounded even
+    // after network verification rather than hanging in Tokio runtime Drop.
+    runtime.shutdown_timeout(Duration::from_secs(3));
+    outcome
 }

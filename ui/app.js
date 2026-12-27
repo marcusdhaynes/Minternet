@@ -61,7 +61,7 @@ const command = async (name, value) => {
     if(name==='new'||name==='new-private')focusNewTabAddress();
     return result;
   } catch {
-    toast('The action could not be completed.');
+    toast(name.startsWith('tor')?'Tor action could not be completed. No direct fallback was used.':'The action could not be completed.');
   }
 };
 function toast(message) {
@@ -75,7 +75,7 @@ function tabTooltip(tab) {
   if(tab.secretTab)return (tab.secretPending?'Unloaded · ':'')+
     (window.minternetSecretTabNames?.get(tab.id)||'Secret Tab');
   const title=tab.title || (tab.url?.startsWith('https://') ? new URL(tab.url).hostname : 'New Tab');
-  return (tab.suspended ? 'Unloaded · ' : tab.loading ? 'Loading · ' : '') + title;
+  return (tab.tor?'Tor · ':tab.private?'Private · ':'')+(tab.suspended ? 'Unloaded · ' : tab.loading ? 'Loading · ' : '') + title;
 }
 // Render previously visited site icons directly from compact, persistent
 // verified image bytes. The first visit to a new host still needs a network
@@ -250,8 +250,16 @@ function renderSiteIcon(tab,slot){
     return;
   }
   const key=siteIconKey(tab.url),host=new URL(tab.url).hostname.toLowerCase();
-  slot.dataset.siteKey=key;
   const native=nativeTabIcons.get(tab.id);
+  // Private pages never make a discovery request through ordinary chrome
+  // or reuse shared favicon cache entries. Only local image bytes from
+  // this exact private WebView are eligible.
+  if(tab.private){
+    if(native?.key===key&&/^data:image\/png;base64,/i.test(native.src))paintIcon(slot,native.src);
+    else slot.append(iconFallback(host));
+    return;
+  }
+  slot.dataset.siteKey=key;
   const cached=faviconCache.get(key);
   const image=(native?.key===key&&native.src)||cached?.src;
   if(image){
@@ -274,14 +282,19 @@ if(window.__TAURI__?.event){
         typeof image!=='string'||image.length>125000||
         !/^data:image\/png;base64,[a-z0-9+/=]+$/i.test(image))return;
     const tab=snapshot.tabs.find(t=>t.id===tabId);
-    if(!tab||tab.secretTab||!/^https?:\/\//.test(tab.url))return;
+    if(!tab||tab.secretTab||tab.tor||!/^https?:\/\//.test(tab.url))return;
     let source,actual;
     try{source=new URL(page);actual=new URL(tab.url);}catch{return;}
     if(source.origin!==actual.origin)return;
     const key=siteIconKey(page);
     if(!key||key!==siteIconKey(tab.url))return;
     nativeTabIcons.set(tabId,{key,src:image});
-    if(!tab.private){
+    if(tab.private){
+      for(const slot of document.querySelectorAll('.tab-symbol[data-tab-id]')){
+        if(slot.dataset.tabId===String(tabId)&&slot.classList.contains('tab-symbol'))renderSiteIcon(tab,slot);
+      }
+      return;
+    }else{
       faviconCache.set(key,{src:image,loading:false,persisted:true,native:true});
       persistFavicon(key,image);
     }
@@ -473,18 +486,14 @@ for(const item of torItems){
     if(item.requiresTor && !active?.tor)return toast('Select a Tor tab first.');
     torButton.disabled=true;
     try{
-      if(item.action==='tor-check'){
-        // Verify via the selected Tor WebView, never an ordinary browser tab.
-        await command('navigate','https://check.torproject.org/');
-        return;
-      }
-      const result=await command(item.action,item.action==='duplicate'?active.id:undefined);
+      // All selected-tab operations carry the exact identity to native code.
+      const result=await command(item.action,item.requiresTor?active.id:undefined);
       if(item.action==='tor-status' && result && !result.message){
-        const status=result.bootstrapped?'Tor client ready for traffic':'Tor client not ready';
+        const status=result.connectionState==='connecting'?'Connecting to Tor…':result.bootstrapped?'Tor client ready for traffic':'Tor client not ready';
         const listener=Number(result.activeTabs||0)>0?' · SOCKS listener active':' · No active SOCKS listener';
         toast(status+' · '+Number(result.bootstrapProgressPercent||0)+'% bootstrap'+listener+' · Not equivalent to Tor Browser');
       }
-      if(result?.tor)focusNewTabAddress();
+      if(result?.tor&&result.tabId===snapshot.activeId&&['tor','tor-new-identity','duplicate'].includes(item.action))focusNewTabAddress();
     }finally{torButton.disabled=false;}
   });
   torMenu.append(button);
@@ -496,8 +505,9 @@ const hideTorMenu=()=>{torMenu.hidden=true;torButton.setAttribute('aria-expanded
 torButton.addEventListener('contextmenu',event=>{
   event.preventDefault();event.stopPropagation();
   const active=snapshot.tabs.find(t=>t.id===snapshot.activeId);
-  const fresh=torMenu.querySelector('[data-action="duplicate"]');
-  fresh.disabled=!active?.tor;
+  for(const item of torItems){
+    torMenu.querySelector('[data-action="'+item.action+'"]').disabled=Boolean(item.requiresTor&&!active?.tor);
+  }
   torMenu.hidden=false;torButton.setAttribute('aria-expanded','true');
   const x=Math.min(Math.max(4,event.clientX),Math.max(4,innerWidth-247));
   const y=Math.min(Math.max(4,event.clientY),Math.max(4,innerHeight-134));
@@ -516,9 +526,11 @@ byId('tor').addEventListener('click',async()=>{
   button.disabled=true;
   button.classList.add('tor-connecting');
   button.setAttribute('aria-busy','true');
+  const title=button.title;
+  button.title='Connecting to Tor… No direct connection will be used.';
   toast('Connecting to Tor…');
-  try{const result=await command('tor');if(result?.tor)focusNewTabAddress();}
-  finally{button.disabled=false;button.classList.remove('tor-connecting');button.removeAttribute('aria-busy');}
+  try{const result=await command('tor');if(result?.tor&&result.tabId===snapshot.activeId)focusNewTabAddress();}
+  finally{button.title=title;button.disabled=false;button.classList.remove('tor-connecting');button.removeAttribute('aria-busy');}
 });
 byId('addressForm').addEventListener('submit', event => {
   event.preventDefault();

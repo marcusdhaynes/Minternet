@@ -17,6 +17,14 @@ struct TabProxy {
 static CLIENT: tokio::sync::OnceCell<Arc<Client>> = tokio::sync::OnceCell::const_new();
 // Serializes reconnection so competing Tor navigation commands cannot replace
 // a just-created SOCKS port and strand the already-configured WebView2.
+static PREPARING: std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+struct Preparing;
+impl Preparing {
+    fn begin()->Self{PREPARING.fetch_add(1,std::sync::atomic::Ordering::Relaxed);Self}
+}
+impl Drop for Preparing {
+    fn drop(&mut self){PREPARING.fetch_sub(1,std::sync::atomic::Ordering::Relaxed);}
+}
 static PREPARE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PROXIES: OnceLock<Mutex<HashMap<u32,TabProxy>>> = OnceLock::new();
 static SESSION_TAG: OnceLock<String> = OnceLock::new();
@@ -91,6 +99,7 @@ pub fn release(app:&tauri::AppHandle,id:u32){
         }
     }
     if removed{cleanup_profile(app,id);}
+    else if SESSION_TAG.get().is_some()&&profile_dir(app,id).is_ok_and(|path|path.exists()){cleanup_profile(app,id);}
 }
 
 pub fn status()->serde_json::Value{
@@ -104,7 +113,7 @@ pub fn status()->serde_json::Value{
     serde_json::json!({"embedded":true,"bootstrapped":ready,
         "bootstrapProgressPercent":progress.min(100),
         "activeTabs":count,
-        "connectionState":if ready && count>0 {"connected"} else if ready {"ready"} else if CLIENT.get().is_some() {"disconnected"} else {"not-started"},
+        "connectionState":if PREPARING.load(std::sync::atomic::Ordering::Relaxed)>0 {"connecting"} else if ready && count>0 {"connected"} else if ready {"ready"} else if CLIENT.get().is_some() {"disconnected"} else {"not-started"},
         "browserHardening":"partial",
         "warning":"Arti readiness is not proof of browser anonymity, DNS leak resistance or Tor Browser fingerprint protection."})
 }
@@ -116,6 +125,7 @@ pub async fn prepare(id:u32)->Result<(),String>{
     return Err("Native Tor tabs are not enabled on this platform".into());
     #[cfg(any(windows,target_os="linux"))]
     {
+        let _status=Preparing::begin();
         let _prepare_guard=PREPARE_GATE.lock().await;
         let client=CLIENT.get_or_try_init(||async{
             tokio::time::timeout(Duration::from_secs(150),
