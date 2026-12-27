@@ -235,33 +235,55 @@ pub async fn prepare(id:u32)->Result<(),String>{
 // SOCKS5: only CONNECT, only domain-name destinations, only no-auth.
 // Crucially: reject IP-literal requests rather than performing a local
 // getaddrinfo or silently bypassing the Tor network.
-async fn serve(mut socket:TcpStream,client:Arc<Client>)->std::io::Result<()>{
+async fn deny_request(socket:&mut TcpStream,status:u8)->std::io::Result<()>{
+    socket.write_all(&reply(status)).await?;
+    socket.shutdown().await
+}
+
+// Consume a complete bounded SOCKS request before denying a known address
+// type. Closing with unread address/port bytes resets the connection on
+// Windows (WSAECONNRESET), which can discard the explicit denial frame.
+async fn socks_handshake(socket:&mut TcpStream)->std::io::Result<Option<(String,u16)>>{
     let mut hello=[0u8;2];
     socket.read_exact(&mut hello).await?;
-    if hello[0]!=5 || hello[1]==0 || hello[1]>16{return Ok(());}
+    if hello[0]!=5 || hello[1]==0 || hello[1]>16{return Ok(None);}
     let mut methods=vec![0u8;hello[1] as usize];
     socket.read_exact(&mut methods).await?;
-    if !methods.contains(&0){socket.write_all(&[5,255]).await?;return Ok(());}
+    if !methods.contains(&0){socket.write_all(&[5,255]).await?;socket.shutdown().await?;return Ok(None);}
     socket.write_all(&[5,0]).await?;
     let mut header=[0u8;4];
     socket.read_exact(&mut header).await?;
-    if header[0]!=5 || header[1]!=1 || header[2]!=0 || header[3]!=3{
-        socket.write_all(&reply(7)).await?;
-        return Ok(());
-    }
-    let mut length=[0u8;1];
-    socket.read_exact(&mut length).await?;
-    if length[0]==0 {socket.write_all(&reply(8)).await?;return Ok(());}
-    let mut host=vec![0u8;length[0] as usize];
-    socket.read_exact(&mut host).await?;
+    let host=match header[3]{
+        1=>{let mut ip=[0u8;4];socket.read_exact(&mut ip).await?;Vec::new()},
+        4=>{let mut ip=[0u8;16];socket.read_exact(&mut ip).await?;Vec::new()},
+        3=>{
+            let mut length=[0u8;1];
+            socket.read_exact(&mut length).await?;
+            let mut host=vec![0u8;length[0] as usize];
+            socket.read_exact(&mut host).await?;
+            host
+        },
+        _=>{deny_request(socket,8).await?;return Ok(None);}
+    };
     let mut port=[0u8;2];
     socket.read_exact(&mut port).await?;
+    if header[0]!=5 || header[1]!=1 || header[2]!=0 || header[3]!=3{
+        deny_request(socket,if header[3]!=3{8}else{7}).await?;
+        return Ok(None);
+    }
     let domain=match String::from_utf8(host){
         Ok(value) if valid_destination(&value)=>value,
-        _=>{socket.write_all(&reply(8)).await?;return Ok(());}
+        _=>{deny_request(socket,8).await?;return Ok(None);}
     };
     let port=u16::from_be_bytes(port);
-    if port==0{socket.write_all(&reply(8)).await?;return Ok(());}
+    if port==0{deny_request(socket,8).await?;return Ok(None);}
+    Ok(Some((domain,port)))
+}
+async fn serve(mut socket:TcpStream,client:Arc<Client>)->std::io::Result<()>{
+    // Limit incomplete handshakes; never keep an idle loopback connection
+    // open indefinitely, and never resolve a destination during negotiation.
+    let Some((domain,port))=tokio::time::timeout(Duration::from_secs(8),socks_handshake(&mut socket))
+        .await.map_err(|_|std::io::Error::new(std::io::ErrorKind::TimedOut,"SOCKS handshake timed out"))?? else{return Ok(());};
     // Emit only protocol stages in the explicit CI smoke; never hostnames,
     // user addresses or exit IPs. Normal browsing does not log destinations.
     if std::env::args().any(|a|a=="--minternet-tor-transport-smoke"){
@@ -322,6 +344,37 @@ mod tests {
     #[test] fn socks_connect_replies_are_well_formed(){
         assert_eq!(reply(0),[5,0,0,1,0,0,0,0,0,0]);
         assert_eq!(reply(7)[1],7);
+    }
+    #[tokio::test] async fn socks_denial_delivers_full_frame_on_real_loopback_tcp(){
+        // Test complete pipelined IPv4, IPv6, invalid commands and numeric
+        // textual domains without initializing Arti or making external calls.
+        let mut ipv6=vec![5,1,0,4];ipv6.extend([0u8;15]);ipv6.push(1);ipv6.extend([0,80]);
+        let cases=vec![
+            (vec![5,1,0,1,127,0,0,1,0,80],8),
+            (ipv6,8),
+            (vec![5,2,0,3,3,b'a',b'.',b'b',0,80],7),
+            (vec![5,1,0,3,9,b'1',b'2',b'7',b'.',b'0',b'.',b'0',b'.',b'1',0,80],8),
+            (vec![5,1,0,3,0,0,80],8),
+        ];
+        for (request,status) in cases{
+            tokio::time::timeout(Duration::from_secs(5),async{
+                let listener=TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+                let address=listener.local_addr().unwrap();
+                let server=tokio::spawn(async move{
+                    let (mut socket,_)=listener.accept().await.unwrap();
+                    assert!(socks_handshake(&mut socket).await.unwrap().is_none());
+                });
+                let mut peer=TcpStream::connect(address).await.unwrap();
+                peer.write_all(&[5,1,0]).await.unwrap();
+                let mut method=[0u8;2];peer.read_exact(&mut method).await.unwrap();
+                assert_eq!(method,[5,0]);
+                peer.write_all(&request).await.unwrap();
+                let mut denied=[0u8;10];peer.read_exact(&mut denied).await.unwrap();
+                assert_eq!(denied,reply(status));
+                let mut after=[0u8;1];assert_eq!(peer.read(&mut after).await.unwrap(),0);
+                server.await.unwrap();
+            }).await.expect("bounded local SOCKS denial");
+        }
     }
     #[test] fn reject_tor_local_or_numeric_top_level(){
         for input in ["https://localhost/","http://127.0.0.1:3000/","https://[::1]/",

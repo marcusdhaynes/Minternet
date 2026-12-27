@@ -61,7 +61,8 @@ pub fn run()->Result<(),String>{
             .await.map_err(|_|"Embedded Arti startup timed out".to_string())??;
         let proxy=super::tor_transport::proxy_url(SMOKE_ID)?;
         let port=proxy.port().ok_or("Embedded Arti SOCKS proxy missing port")?;
-        socks_deny_local(port).await?;
+        eprintln!("Tor smoke: bootstrap ready; verifying explicit local denial");
+        socks_deny_local(port).await.map_err(|e|format!("SOCKS local-denial stage: {e}"))?;
         eprintln!("Tor smoke: local denial passed; confirming HTTPS exit");
         // curl is intentionally blocking: run it outside async worker threads.
         let address=format!("socks5h://127.0.0.1:{port}");
