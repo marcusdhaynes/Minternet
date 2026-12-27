@@ -410,7 +410,32 @@ mod tests{
         fs::create_dir(&root).unwrap();
         let active=root.join("installed");fs::create_dir(&active).unwrap();
         let manifest=br#"{"name":"Synthetic signed identity proof","version":"1.0","manifest_version":3,"side_panel":{"default_path":"panel.html"},"permissions":["sidePanel","storage","tabs"]}"#.to_vec();
-        let zip=make_zip(vec![("manifest.json",manifest),("panel.html",b"<!doctype html><title>Identity proof</title>".to_vec())]);
+        let panel=br#"<!doctype html><title>Identity proof</title><button id="open" style="width:220px;height:65px;margin:16px">Open synthetic panel</button><script src="probe.js"></script>"#;
+        let probe=br#"
+(async () => {
+const report = {ready: false};
+window.probeReport = report;
+async function attempt(fn) {
+  try { return {ok: true, value: await Promise.race([Promise.resolve(fn()), new Promise((_,reject) => setTimeout(() => reject(new Error("API timed out")), 1800))])}; }
+  catch(e) { return {ok: false, error: String(e?.message ?? e)}; }
+}
+report.tabs = await attempt(async () => (await chrome.tabs.query({})).map(t => ({id:t.id, windowId:t.windowId})));
+report.windows = await attempt(async () => (await chrome.windows.getAll()).map(w => ({id:w.id})));
+report.contextsBefore = await attempt(async () => (await chrome.runtime.getContexts({})).map(c => ({type:c.contextType, tabId:c.tabId, windowId:c.windowId})));
+report.options = await attempt(() => chrome.sidePanel.getOptions({}));
+document.getElementById('open').addEventListener('click', async event => {
+  report.realClick = event.isTrusted && navigator.userActivation.isActive;
+  if (!report.realClick) return;
+  const windowId = report.windows.ok && report.windows.value.length ? report.windows.value[0].id : -2;
+  report.open = await attempt(() => chrome.sidePanel.open({windowId}));
+  await new Promise(resolve => setTimeout(resolve, 500));
+  report.contextsAfter = await attempt(async () => (await chrome.runtime.getContexts({contextTypes:['SIDE_PANEL']})).map(c => ({type:c.contextType, tabId:c.tabId, windowId:c.windowId})));
+  report.finished = true;
+});
+report.ready = true;
+})();
+"#;
+        let zip=make_zip(vec![("manifest.json",manifest),("panel.html",panel.to_vec()),("probe.js",probe.to_vec())]);
         let (crx,_)=super::super::crx_identity::signed_test_crx(&zip,false,true);
         let mut scan=Scan::default();
         discover(&crx,"identity-fixture.crx",0,"chrome",&mut scan).unwrap();

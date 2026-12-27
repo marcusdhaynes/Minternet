@@ -2,11 +2,17 @@
 // the actual Rust archive importer. No user profile, vendor code, credentials,
 // native messaging host, or internet-facing page is loaded.
 using System.Text.Json;
+using System.Runtime.InteropServices;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 internal static class Program
 {
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")]
+    private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -74,6 +80,40 @@ internal static class Program
                 if (js.RootElement.GetProperty("id").GetString() != expected)
                     throw new InvalidOperationException("Extension runtime ID did not match verified CRX");
                 Console.WriteLine($"Extension-owned document identity verified. API presence only: {js.RootElement}");
+                // Do not treat API existence as genuine panel support. Exercise the
+                // real browser activation path on the disposable synthetic page.
+                bool ready = false;
+                for (int i = 0; i < 40; i++)
+                {
+                    if (await view.CoreWebView2.ExecuteScriptAsync("window.probeReport?.ready === true") == "true")
+                    { ready = true; break; }
+                    await Task.Delay(250);
+                }
+                if (!ready) throw new InvalidOperationException("Synthetic API probe did not initialize");
+                window.Activate();
+                view.Focus();
+                await Task.Delay(250);
+                // The test button is at (24,24)-(244,89) CSS pixels; account for DPI.
+                using var rect = JsonDocument.Parse(await view.CoreWebView2.ExecuteScriptAsync(
+                    "(()=>{const r=document.querySelector('#open').getBoundingClientRect();return {x:(r.left+r.width/2)*devicePixelRatio,y:(r.top+r.height/2)*devicePixelRatio}})()"));
+                var point = view.PointToScreen(new Point((int)rect.RootElement.GetProperty("x").GetDouble(),
+                    (int)rect.RootElement.GetProperty("y").GetDouble()));
+                if (!SetCursorPos(point.X, point.Y)) throw new InvalidOperationException("Synthetic click positioning failed");
+                mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+                mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                bool finished = false;
+                for (int i = 0; i < 40; i++)
+                {
+                    if (await view.CoreWebView2.ExecuteScriptAsync("window.probeReport?.finished === true") == "true")
+                    { finished = true; break; }
+                    await Task.Delay(250);
+                }
+                using var report = JsonDocument.Parse(await view.CoreWebView2.ExecuteScriptAsync("window.probeReport"));
+                Console.WriteLine($"WebView2 actual extension capability report: {report.RootElement}");
+                // A negative panel capability is a platform finding, not an
+                // identity regression. An untrusted or missing click is not proof.
+                if (!finished || !report.RootElement.TryGetProperty("realClick", out var real) || !real.GetBoolean())
+                    throw new InvalidOperationException("No completed trusted sidePanel invocation");
                 code = 0;
             }
             catch (Exception ex) { Console.Error.WriteLine(ex); }
