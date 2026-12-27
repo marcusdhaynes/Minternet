@@ -6,7 +6,7 @@ function harness({crossFrame=false}={}){
   const handlers={},messages=[],opens=[];
   let t=10,seed=0;
   class Element{
-    constructor(tag,attrs={},label='',parent=null){this.tagName=tag.toUpperCase();this.attrs=attrs;this.textContent=label;this.parent=parent;
+    constructor(tag,attrs={},label='',parent=null){this.tagName=tag.toUpperCase();this.attrs=attrs;this.textContent=label;this.parent=parent;this.parentElement=parent;this.innerText=label;
       this.href=attrs.href;this.target=attrs.target;this.value=attrs.value||'';}
     getAttribute(k){return this.attrs[k]??null}
     hasAttribute(k){return Object.hasOwn(this.attrs,k)}
@@ -30,7 +30,7 @@ function harness({crossFrame=false}={}){
     console,Reflect,Array,Uint8Array};
   vm.runInNewContext(read('ui/site-popup-blocker.js').replace('__MINTERNET_POPUP_NONCE__',nonce),sandbox);
   function click(element,overrides={}){
-    const event={type:'click',button:0,isTrusted:true,target:element,composedPath:()=>[element],...overrides};
+    const event={type:'click',button:0,isTrusted:true,target:element,composedPath:()=>[element],preventDefault(){this.prevented=true},stopImmediatePropagation(){this.stopped=true},...overrides};
     handlers[event.type](event);return event;
   }
   return {window,Element,messages,opens,click,advance(ms){t+=ms;}};
@@ -115,4 +115,44 @@ test('Native popup policy precedes ordinary tab and OAuth popup routes; trusted 
   assert.match(workflow,/Wait-Proof "\$prefix-media\.ok"/);
   assert.match(workflow,/Wait-Proof "\$prefix-playback\.ok"/);
   assert.match(workflow,/Wait-Proof "\$prefix-link\.ok"/);
+});
+
+test('deceptive browser installer permission controls are stopped without modifying or dismissing the prompt',()=>{
+  const h=harness();
+  const modal=new h.Element('div',{},'Attention Please install Opera One to continue watching in safe mode. Use Only While Browsing Always Use');
+  const affirmative=new h.Element('button',{},'Use Only While Browsing',modal);
+  const other=new h.Element('button',{},'Always Use',modal);
+  for(const type of ['pointerdown','mousedown','pointerup','mouseup','click']){
+    const event=h.click(affirmative,{type});
+    assert.equal(event.prevented,true);
+    assert.equal(event.stopped,true);
+  }
+  assert.equal(h.opens.length,1);
+  const signal=new URL(h.opens[0][0]);
+  assert.equal(signal.pathname,'/browser-install-warning');
+  assert.equal(signal.searchParams.get('n'),nonce);
+  assert.deepEqual([...signal.searchParams.keys()],['n']);
+  assert.equal(h.click(other).prevented,true);
+  assert.equal(h.opens.length,1);
+  assert.equal(h.click(new h.Element('button',{},'Cancel',modal)).prevented,undefined);
+  assert.equal(modal.textContent.includes('Attention'),true);
+  h.advance(6000);
+  assert.equal(h.click(other).prevented,true);
+  assert.equal(h.opens.length,2);
+});
+test('the scam guard leaves ordinary software downloads, permissions, payment and synthetic clicks alone',()=>{
+  const h=harness();
+  for(const text of [
+    'Permission: allow this site to use camera. Use Only While Browsing Always Use',
+    'Install Chrome. Use Only While Browsing Always Use',
+    'Subscribe to continue watching. Use Only While Browsing Always Use',
+    'Install Opera One to continue watching in safe mode. Cancel'
+  ]){
+    const control=new h.Element('button',{},'Always Use',new h.Element('div',{},text));
+    assert.equal(h.click(control).prevented,undefined);
+  }
+  const modal=new h.Element('div',{},'Please install Opera One to continue watching in safe mode. Use Only While Browsing Always Use');
+  assert.equal(h.click(new h.Element('button',{},'Always Use',modal),{isTrusted:false}).prevented,undefined);
+  assert.equal(h.opens.length,0);
+  assert.equal(h.messages.length,0);
 });

@@ -209,7 +209,8 @@ jobs:
           $click=Join-Path $env:GITHUB_WORKSPACE 'tests/native-popup-ci/click.ps1'
           $trace="$prefix-trace.log"
           $proofFiles=@($marker,"$prefix-automatic.ok","$prefix-media.ok","$prefix-playback.ok",
-            "$prefix-playback.failed","$prefix-link.ok","$prefix-link.failed",$trace)
+            "$prefix-playback.failed","$prefix-link.ok","$prefix-link.failed",
+            "$prefix-install-warning.ok","$prefix-install-cancel.ok","$prefix-install-cancel.failed",$trace)
           function Show-PopupProof {
             $p.Refresh()
             $handle=if($p.HasExited){'unavailable'}else{$p.MainWindowHandle}
@@ -241,6 +242,12 @@ jobs:
             if($LASTEXITCODE -ne 0){throw "Actual native media control click failed"}
             Wait-Proof "$prefix-media.ok"
             Wait-Proof "$prefix-playback.ok"
+            & pwsh -NoProfile -File $click -Kind install
+            if($LASTEXITCODE -ne 0){throw "Actual deceptive installer control click failed"}
+            Wait-Proof "$prefix-install-warning.ok"
+            & pwsh -NoProfile -File $click -Kind cancel-install
+            if($LASTEXITCODE -ne 0){throw "Actual legitimate dismiss control click failed"}
+            Wait-Proof "$prefix-install-cancel.ok"
             & pwsh -NoProfile -File $click -Kind auth
             if($LASTEXITCODE -ne 0){throw "Actual native auth control click failed"}
             $passed = $false
@@ -258,7 +265,7 @@ jobs:
             & pwsh -NoProfile -File $click -Kind link
             if($LASTEXITCODE -ne 0){throw "Actual intentional link click failed"}
             Wait-Proof "$prefix-link.ok" 40
-            "PASS: native blocker denied timer and media-click popup; generated video played and transparent overlay did not intercept controls. Real deliberate link reached background tab. Real WebView2 OAuth-style popup preserved window.opener, delivered postMessage, and closed." >> $env:GITHUB_STEP_SUMMARY
+            "PASS: native blocker denied timer and media-click popup; generated video played and transparent overlay did not intercept controls. Deceptive installer control blocked and native warning emitted; dialog preserved and explicit Cancel remained functional. Real deliberate link reached background tab. Real WebView2 OAuth-style popup preserved window.opener, delivered postMessage, and closed." >> $env:GITHUB_STEP_SUMMARY
           } catch {
             Show-PopupProof
             throw

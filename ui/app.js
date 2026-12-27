@@ -285,6 +285,10 @@ window.minternetRenderSplitIcon=renderSiteIcon;
 // WebView2 supplies the actual favicon image bytes from its own browser cache.
 // There is no guessing or cross-site probe required for an opened Windows tab.
 if(window.__TAURI__?.event){
+  // Fixed browser-owned warning: never render text supplied by the page.
+  void window.__TAURI__.event.listen('minternet:install-scam-warning',()=>{
+    toast('Suspicious browser-install request blocked. Do not install from this page. Use Back or close the tab.');
+  }).catch(()=>{});
   void window.__TAURI__.event.listen('minternet:native-favicon',event=>{
     const {tabId,page,image}=event.payload||{};
     if(!Number.isSafeInteger(tabId)||typeof page!=='string'||

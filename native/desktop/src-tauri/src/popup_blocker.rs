@@ -126,6 +126,7 @@ pub struct Gate {
     // Keep a small consumed-proof cache to prevent two immediate requests from
     // replaying the same evidence. Only the first approved intent is used.
     proofs:VecDeque<(String,Instant)>,
+    install_warning_at:Option<Instant>,
 }
 pub type ViewGate=Arc<Mutex<Gate>>;
 const LEASE:Duration=Duration::from_secs(2);
@@ -172,7 +173,7 @@ fn smoke_target(target:&str,stage:&str){
     }
 }
 impl Gate {
-    fn new(nonce:String)->Self{Self{nonce,intent:None,native_events:VecDeque::new(),proofs:VecDeque::new()}}
+    fn new(nonce:String)->Self{Self{nonce,intent:None,native_events:VecDeque::new(),proofs:VecDeque::new(),install_warning_at:None}}
     fn record_native(&mut self,target:&str,initiated:bool,now:Instant){
         self.native_events.retain(|v|now.saturating_duration_since(v.at)<=NATIVE_LEASE);
         while self.native_events.len()>=32{self.native_events.pop_front();}
@@ -229,6 +230,21 @@ pub fn init_script(gate:&ViewGate)->String{
     include_str!("../../../../ui/site-popup-blocker.js")
         .replace("__MINTERNET_POPUP_NONCE__",&nonce)
         .replace("__MINTERNET_POPUP_SMOKE_TRACE__",if smoke_active(){"enabled"}else{"disabled"})
+}
+// Only a fixed notification from the installed document guard is accepted.
+pub fn receive_install_warning(gate:&ViewGate,url:&Url)->bool{
+    if !is_signal(url)||url.scheme()!="https"||url.path()!="/browser-install-warning"||
+        url.username()!=""||url.password().is_some()||url.port().is_some()||url.fragment().is_some()||
+        url.as_str().len()>160{return false;}
+    let mut fields=url.query_pairs();
+    let Some((key,value))=fields.next()else{return false;};
+    if key!="n"||fields.next().is_some(){return false;}
+    let Ok(mut g)=gate.lock()else{return false;};
+    if value.as_ref()!=g.nonce.as_str(){return false;}
+    let now=Instant::now();
+    if g.install_warning_at.is_some_and(|at|now.saturating_duration_since(at)<Duration::from_secs(5)){return false;}
+    g.install_warning_at=Some(now);
+    true
 }
 pub fn receive_signal(gate:&ViewGate,url:&Url){
     if !is_signal(url)||url.scheme()!="https"||url.path()!="/permit"||url.as_str().len()>MAX_TARGET*3{return;}
@@ -351,6 +367,15 @@ mod tests {
         let mut command=object;command["cmd"]=json!("browser_action");
         assert!(decode_web_message(&envelope(&command)).is_none());
         assert!(decode_web_message("null").is_none());
+    }
+    #[test] fn install_warning_is_exact_and_rate_limited(){
+        let gate=Arc::new(Mutex::new(Gate::new(NONCE.into())));
+        let base="https://minternet-popup-intent.invalid/browser-install-warning";
+        for target in [format!("{base}?n=wrong"),format!("{base}?n=n&text=spoof"),format!("{base}?n=n&n=n"),format!("{base}?n=n#fragment"),"https://elsewhere.example/browser-install-warning?n=n".into()] {
+            assert!(!receive_install_warning(&gate,&url(&target)));
+        }
+        assert!(receive_install_warning(&gate,&url(&format!("{base}?n=n"))));
+        assert!(!receive_install_warning(&gate,&url(&format!("{base}?n=n"))));
     }
     #[test] fn spontaneous_and_click_triggered_unrelated_popups_are_denied(){
         let p=Policy::default();let mut g=Gate::new(NONCE.into());let now=Instant::now();

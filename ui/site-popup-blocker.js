@@ -92,8 +92,52 @@
     if(name||link.querySelector('img,svg,picture,button,input,[role="button"]'))return false;
     try{return Number(getComputedStyle(link).opacity)<=0.04;}catch{return false;}
   }
+  // Browser-install scams often imitate an operating-system permission
+  // dialog, offering "use only while browsing" / "always use" instead of
+  // showing a genuine browser download. Only intercept the affirmative
+  // controls when the nearby visible text also coercively requests a browser
+  // install/update. Never hide the dialog, alter its state, click a dismiss
+  // button, bypass a site requirement or resume media. Users can leave safely.
+  // This operates on trusted input only and does not scan pages in the background.
+  let lastInstallWarning=-Infinity;
+  function deceptiveInstallerControl(element){
+    let control=element;
+    const choice=/^(?:use only while browsing|always use)$/i;
+    for(let i=0;control instanceof Element&&i<4;i++,control=control.parentElement){
+      if(!choice.test(labelOf(control)))continue;
+      // Exclude form fields and real permission widgets.
+      if(control.closest('form,input,select,textarea'))return false;
+      for(let scope=control.parentElement,depth=0;scope instanceof Element&&depth<6;scope=scope.parentElement,depth++){
+        if(scope.tagName==='BODY'||scope.tagName==='HTML')break;
+        const content=(scope.innerText||'').replace(/\s+/g,' ').trim();
+        if(!content||content.length>420)continue;
+        const install=/\b(?:install|update|download)\b.{0,65}\b(?:browser|opera(?: one)?|chrome|firefox|edge|brave|safari)\b/i.test(content);
+        const coercion=/\b(?:to continue|before you can continue|in order to continue|to keep watching)\b.{0,70}\b(?:watching|browsing|viewing|safe mode|watch|browse|view)\b/i.test(content);
+        if(install&&coercion&&/\buse only while browsing\b/i.test(content)&&/\balways use\b/i.test(content))return true;
+      }
+      break;
+    }
+    return false;
+  }
+  function guardInstaller(event){
+    if(!event.isTrusted||event.button!==0||!['pointerdown','mousedown','pointerup','mouseup','click'].includes(event.type))return false;
+    if(typeof document.hasFocus==='function'&&!document.hasFocus())return false;
+    const target=event.composedPath?.().find(el=>el instanceof Element)||event.target;
+    if(!deceptiveInstallerControl(target))return false;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if(now()-lastInstallWarning>5000){
+      lastInstallWarning=now();
+      // Fixed, nonce-bound browser signal: no webpage text, URLs, filenames,
+      // privileged command arguments or access to browser state.
+      try{apply(rawOpen,window,['https://minternet-popup-intent.invalid/browser-install-warning?n='+nonce,'_blank']);}catch{}
+    }
+    return true;
+  }
+  for(const type of ['pointerdown','mousedown','pointerup','mouseup'])window.addEventListener(type,guardInstaller,true);
   function capture(event){
     gesture=null;
+    if(guardInstaller(event))return;
     if(!realGesture(event)){
       if(event.isTrusted)smokeStage('trusted-capture-not-focused');
       return;

@@ -4185,6 +4185,9 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
         // must actually load before its first HTTPS navigation. Ordinary HTTP
         // is legitimate browser content but remains visibly marked insecure.
         .on_navigation(move |url| {
+            // Reserved document-to-browser signals are never network
+            // navigations, including if a page tries to load one directly.
+            if popup_blocker::is_signal(&url){return false;}
             popup_blocker::clear(&popup_navigation_gate);
             if !tor && url.host_str().is_some_and(|host|host.to_ascii_lowercase().ends_with(".onion")) {
                 return false;
@@ -4213,6 +4216,16 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                 let marker=std::env::temp_dir().join(format!("minternet-popup-{}-playback.{}",std::process::id(),
                     if ok{"ok"}else{"failed"}));
                 let _=std::fs::write(marker,format!("Genuine playback: {playing}; controls: {controls}; transparent overlay ignored: {overlay}; actual video pointer hit: {hit}; combined: {proof}; native tabs: {count}"));
+                return false;
+            }
+            if std::env::args().any(|a|a=="--minternet-auth-popup-smoke") &&
+                url.host_str()==Some("minternet-popup-probe.invalid") &&
+                url.path()=="/install-result" && url.scheme()=="https"{
+                let ok=url.query_pairs().any(|(k,v)|k=="ok"&&v=="true")&&
+                    for_navigation.state::<Mutex<Browser>>().lock().map(|b|b.tabs.len()==1).unwrap_or(false);
+                let marker=std::env::temp_dir().join(format!("minternet-popup-{}-install-cancel.{}",std::process::id(),
+                    if ok{"ok"}else{"failed"}));
+                let _=std::fs::write(marker,"Scam handler untouched; visible dialog preserved; explicit Cancel worked; no new tab");
                 return false;
             }
             if std::env::args().any(|a|a=="--minternet-passkey-smoke") &&
@@ -4322,7 +4335,17 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
         })
         .on_new_window(move |url, _features| {
             if popup_blocker::is_signal(&url){
-                popup_blocker::receive_signal(&popup_route_gate,&url);
+                if popup_blocker::receive_install_warning(&popup_route_gate,&url){
+                    let active=for_popup.state::<Mutex<Browser>>().lock().ok()
+                        .and_then(|b|b.active().map(|t|t.id==id)).unwrap_or(false);
+                    if active {
+                        let _=for_popup.emit_to("chrome","minternet:install-scam-warning",json!({}));
+                        if std::env::args().any(|a|a=="--minternet-auth-popup-smoke"){
+                            let marker=std::env::temp_dir().join(format!("minternet-popup-{}-install-warning.ok",std::process::id()));
+                            let _=std::fs::write(marker,"Native browser reported the fixed installer-scam warning; reserved navigation denied");
+                        }
+                    }
+                }else{popup_blocker::receive_signal(&popup_route_gate,&url);}
                 return NewWindowResponse::Deny;
             }
             if url.host_str()==Some("minternet-mnemosyne.invalid"){
@@ -5049,6 +5072,28 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                               link.href='https://example.com/?minternet-popup-proof=1';
                               link.textContent='Open deliberate test link';link.style.cssText='display:block;padding:10px;margin:12px';
                               root.append(link);
+                              // Lawful disposable fixture: imitate browser-install
+                              // coercion, but never actually open/install anything.
+                              const scam=document.createElement('div');
+                              scam.style.cssText='position:absolute;left:360px;top:34px;width:250px;background:white;border:2px solid black;padding:10px';
+                              scam.setAttribute('role','dialog');scam.setAttribute('aria-label','Synthetic installer warning');
+                              const message=document.createElement('p');message.textContent='Attention: Please install Opera One to continue watching in safe mode.';
+                              scam.append(message);
+                              let scamRun=0;
+                              for(const name of ['Use Only While Browsing','Always Use']){
+                                const choice=document.createElement('button');choice.textContent=name;
+                                choice.style.cssText='display:block;margin:8px';
+                                choice.addEventListener('mousedown',()=>scamRun++);
+                                choice.addEventListener('click',()=>scamRun++);
+                                scam.append(choice);
+                              }
+                              const cancel=document.createElement('button');cancel.textContent='Cancel synthetic warning';
+                              cancel.addEventListener('click',()=>{
+                                const intact=scam.isConnected&&scam.getBoundingClientRect().width>0&&scamRun===0;
+                                scam.remove();
+                                location.assign('https://minternet-popup-probe.invalid/install-result?ok='+intact);
+                              });
+                              scam.append(cancel);root.append(scam);
                               // Timer popup deliberately has no user activation.
                               setTimeout(()=>window.open('https://minternet-blocked-probe.invalid/automatic','_blank'),400);
                             })();"#);

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][ValidateSet('play','auth','link')][string]$Kind)
+param([Parameter(Mandatory=$true)][ValidateSet('play','auth','link','install','cancel-install')][string]$Kind)
 $ErrorActionPreference='Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:MINTERNET_TEST_BROWSER_PID) { throw 'Disposable hosted runner only' }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
@@ -34,7 +34,7 @@ if ([PopupFixtureClick]::GetForegroundWindow() -ne $main) {
 }
 if ([PopupFixtureClick]::GetForegroundWindow() -ne $main -or (WindowOwner ([PopupFixtureClick]::GetForegroundWindow())) -ne $proc.Id) { throw 'Exact browser could not become the foreground native window' }
 $window=[Windows.Automation.AutomationElement]::FromHandle($main)
-$name=switch($Kind) {'play' {'Play synthetic video'} 'auth' {'Sign in to synthetic test'} 'link' {'Open deliberate test link'}}
+$name=switch($Kind) {'play' {'Play synthetic video'} 'auth' {'Sign in to synthetic test'} 'link' {'Open deliberate test link'} 'install' {'Use Only While Browsing'} 'cancel-install' {'Cancel synthetic warning'}}
 $type=if($Kind -eq 'link'){[Windows.Automation.ControlType]::Hyperlink}else{[Windows.Automation.ControlType]::Button}
 $condition=New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty,$name)
 $deadline=[DateTime]::UtcNow.AddSeconds(12)
