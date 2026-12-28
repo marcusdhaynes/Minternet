@@ -5,6 +5,7 @@ on:
     paths:
       - 'native/desktop/src-tauri/Cargo.toml'
       - 'native/desktop/src-tauri/src/tor_transport.rs'
+      - 'native/desktop/src-tauri/src/tor_profile_cleanup.rs'
       - 'native/desktop/src-tauri/src/tor_live_probe.rs'
       - 'native/desktop/src-tauri/src/tor_boundary_probe.rs'
       - 'scripts/tor-boundary-qualified.ps1'
