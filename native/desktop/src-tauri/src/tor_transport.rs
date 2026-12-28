@@ -11,6 +11,7 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, ta
 type Client = TorClient<PreferredRuntime>;
 struct TabProxy {
     port: u16,
+    generation:String,
     task: JoinHandle<()>,
     shutdown: tokio::sync::watch::Sender<bool>,
 }
@@ -116,8 +117,18 @@ fn profile_path(app:&tauri::AppHandle,id:u32)->Result<PathBuf,String>{
 pub fn profile_dir(app:&tauri::AppHandle,id:u32)->Result<PathBuf,String>{
     let root=profile_root(app)?;
     let _gate=PROFILE_GATE.lock().map_err(|_|"Tor profile ownership unavailable")?;
-    super::tor_profile_cleanup::ensure_profile(&root,std::process::id(),session_tag(),id)
-        .map_err(|_|"Could not establish isolated Tor profile ownership".into())
+    let tab=super::tor_profile_cleanup::ensure_profile(&root,std::process::id(),session_tag(),id)
+        .map_err(|_|"Could not establish isolated Tor profile ownership")?;
+    #[cfg(windows)]
+    {
+        let generation=proxies().lock().map_err(|_|"Tor proxy state unavailable")?
+            .get(&id).filter(|p|!p.task.is_finished()).map(|p|p.generation.clone())
+            .ok_or("Tor renderer profile requires a ready proxy")?;
+        return super::tor_profile_cleanup::ensure_generation(&tab,&generation)
+            .map_err(|_|"Could not establish isolated Tor proxy-generation profile".into());
+    }
+    #[cfg(not(windows))]
+    {Ok(tab)}
 }
 pub fn cleanup_dead_profiles(app:&tauri::AppHandle){
     let Ok(root)=profile_root(app)else{return;};
@@ -170,6 +181,11 @@ pub fn network_ready()->bool{
     CLIENT.get().is_some_and(|client|client.bootstrap_status().ready_for_traffic())
 }
 
+pub fn proxy_generation(id:u32)->Result<String,String>{
+    proxies().lock().map_err(|_|"Tor proxy state unavailable")?
+        .get(&id).filter(|p|!p.task.is_finished())
+        .map(|p|p.generation.clone()).ok_or("Tor proxy generation unavailable".into())
+}
 pub fn proxy_url(id:u32)->Result<tauri::Url,String>{
     let state=proxies().lock().map_err(|e|e.to_string())?;
     let proxy=state.get(&id).filter(|proxy|!proxy.task.is_finished())
@@ -196,6 +212,18 @@ pub async fn interrupt_listener_for_smoke(id:u32)->Result<(),String>{
         Ok(Err(_))=>Err("Interrupted Tor listener task failed".into()),
         Err(_)=>Err("Interrupted Tor listener task did not terminate".into()),
     }
+}
+
+// A failed renderer creation must not leave a replacement listener falsely
+// marking a stale controller ready. Keep the site's identity and ownership.
+pub fn stop_proxy_preserve_identity(id:u32){
+    if let Ok(mut state)=proxies().lock(){
+        if let Some(proxy)=state.remove(&id){
+            let _=proxy.shutdown.send(true);
+            proxy.task.abort();
+        }
+    }
+    sleep_if_idle();
 }
 
 pub fn release(app:&tauri::AppHandle,id:u32){
@@ -330,7 +358,7 @@ pub async fn prepare(id:u32)->Result<(),String>{
             }
         });
         let mut state=proxies().lock().map_err(|e|e.to_string())?;
-        if let Some(old)=state.insert(id,TabProxy{port,task,shutdown}){
+        if let Some(old)=state.insert(id,TabProxy{port,generation:format!("{:032x}",rand::random::<u128>()),task,shutdown}){
             let _=old.shutdown.send(true);
             old.task.abort();
         }

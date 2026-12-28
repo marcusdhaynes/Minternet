@@ -6449,7 +6449,19 @@ fn navigate_tab(app: &tauri::AppHandle, id: u32, url: Option<tauri::Url>, append
         if let Some(view)=existing_view {
             view.navigate(url).map_err(|e|e.to_string())?;
         } else {
-            create_webview(app,id,WebviewUrl::External(url),private)?;
+            if let Err(error)=create_webview(app,id,WebviewUrl::External(url),private){
+                #[cfg(any(windows,target_os="linux"))]
+                if tor_tab{
+                    tor_transport::stop_proxy_preserve_identity(id);
+                    if let Some(view)=app.get_webview(&format!("tab-{id}")){let _=view.close();}
+                    if let Ok(mut browser)=app.state::<Mutex<Browser>>().lock(){
+                        if let Some(tab)=browser.tabs.iter_mut().find(|tab|tab.id==id&&tab.tor){
+                            tab.view=None;tab.loading=false;
+                        }
+                    }
+                }
+                return Err(format!("Renderer creation failed: {error}"));
+            }
         }
     } else if let Some(label) = existing {
         if let Some(view) = app.get_webview(&label) { let _ = view.close(); }
@@ -6993,8 +7005,17 @@ mod local_media_tests{
 // reconstructed with the new Tor-only proxy. Never reuse it with direct
 // networking or let a website request the repair command.
 #[cfg(any(windows,target_os="linux"))]
+static TOR_RECOVERY_GATE:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
+#[cfg(any(windows,target_os="linux"))]
 async fn restore_tor_proxy(app:&tauri::AppHandle,id:u32,force_check:bool)
     ->Result<bool,String>{
+    // Ordinary and Private tabs never wait for Tor recovery.
+    {
+        let store=app.state::<Mutex<Browser>>();
+        let browser=store.lock().map_err(|e|e.to_string())?;
+        if !browser.tabs.iter().any(|tab|tab.id==id&&tab.tor){return Ok(false);}
+    }
+    let _recovery=TOR_RECOVERY_GATE.lock().await;
     let (is_tor,old_view)={
         let store=app.state::<Mutex<Browser>>();
         let browser=store.lock().map_err(|e|e.to_string())?;
@@ -7004,26 +7025,35 @@ async fn restore_tor_proxy(app:&tauri::AppHandle,id:u32,force_check:bool)
         (tab.tor,tab.view.clone())
     };
     if !is_tor{return Ok(false);}
+    // Never publish a new proxy before dropping a stale controller. If the
+    // close fails, the tab stays disconnected and no new listener is orphaned.
     let listener_alive=tor_transport::proxy_url(id).is_ok();
     if listener_alive && tor_transport::network_ready() && !force_check{return Ok(false);}
-    // Network loss can invalidate Arti's bootstrap while the listener is
-    // still alive. Repair both network state and the listener, fail-closed.
-    tor_transport::prepare(id).await?;
+    if !listener_alive{
+        let stale_label=old_view.clone().unwrap_or_else(||format!("tab-{id}"));
+        {
+            let label=&stale_label;
+            if let Some(view)=app.get_webview(label){
+                view.close().map_err(|e|format!("Tor recovery controller close: {e}"))?;
+            }
+            for _ in 0..40{
+                if app.get_webview(label).is_none(){break;}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if app.get_webview(label).is_some(){return Err("Tor recovery old controller still registered".into());}
+        }
+        {
+            let store=app.state::<Mutex<Browser>>();
+            let mut browser=store.lock().map_err(|e|e.to_string())?;
+            if let Some(tab)=browser.tabs.iter_mut().find(|tab|tab.id==id){
+                if tab.view==old_view{tab.view=None;}
+            }
+        }
+    }
+    tor_transport::prepare(id).await.map_err(|e|format!("Tor recovery proxy setup: {e}"))?;
     confirm_tor_tab_exists(app,id)?;
-    if listener_alive{return Ok(false);}
-    // The former WebView2 controller contains an obsolete SOCKS port.
-    if let Some(ref label)=old_view{
-        if let Some(view)=app.get_webview(label){
-            view.close().map_err(|e|format!("Could not rebuild disconnected Tor view: {e}"))?;
-        }
-    }
-    {
-        let store=app.state::<Mutex<Browser>>();
-        let mut browser=store.lock().map_err(|e|e.to_string())?;
-        if let Some(tab)=browser.tabs.iter_mut().find(|tab|tab.id==id){
-            if tab.view==old_view{tab.view=None;}
-        }
-    }
+    if listener_alive{return Ok(old_view.is_none()&&force_check);}
+
     Ok(true)
 }
 
@@ -7182,7 +7212,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             notify(&app);
             return Ok(json!({"ok":true,"tor":true,"reconstructed":rebuilt,
                 "status":tor_transport::status(),
-                "message":"Tor proxy is ready. A live Tor exit and browser anonymity have not yet been verified."}));
+                "message":if rebuilt{"Tor connection rebuilt. Your previous Tor site session may have been reset. Browser anonymity has not been verified."}else{"Tor proxy is ready. A live Tor exit and browser anonymity have not yet been verified."}}));
         }
     }
     #[cfg(any(windows,target_os="linux"))]

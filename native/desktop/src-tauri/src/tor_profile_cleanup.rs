@@ -119,6 +119,27 @@ pub fn ensure_profile(root:&Path,pid:u32,tag:&str,id:u32)->io::Result<PathBuf>{
         Err(e)=>Err(e)
     }
 }
+/// A distinct WebView2 user data folder for each SOCKS generation. This
+/// prevents a still-running old WebView2 process from sharing incompatible
+/// proxy options with the replacement controller. The owned tab remains
+/// the sole cleanup boundary for all its generations.
+pub fn ensure_generation(tab:&Path,generation:&str)->io::Result<PathBuf>{
+    if !valid_tag(generation){return Err(fail());}
+    match fs::create_dir(tab){
+        Ok(())=>{},
+        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(e)
+    }
+    if !directory(tab){return Err(fail());}
+    let path=tab.join(format!("proxy-{generation}"));
+    match fs::create_dir(&path){
+        Ok(())=>{},
+        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(e)
+    }
+    if !directory(&path){return Err(fail());}
+    Ok(path)
+}
 /// Scoped tab cleanup never touches the session marker or other tabs.
 /// Recheck exact owner marker and reject top-level symlinks every attempt.
 pub fn cleanup_tab(root:&Path,pid:u32,tag:&str,id:u32)->io::Result<()>{
@@ -206,6 +227,20 @@ mod tests{
         cleanup_tab(&root,1001,TAG,1).unwrap();
         assert!(own_marker(&session,1001,TAG));assert!(second.exists());assert!(!session.join("tab-1").exists());
         assert!(cleanup_tab(&root,1002,TAG,2).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test] fn each_proxy_generation_stays_within_owned_tab_and_cleanup_removes_both(){
+        let root=test_root();let session=make(&root,1001);
+        let tab=session.join("tab-1");
+        let first=ensure_generation(&tab,TAG).unwrap();
+        let second=ensure_generation(&tab,"fedcba0987654321fedcba0987654321").unwrap();
+        assert_ne!(first,second);assert_eq!(first.parent(),Some(tab.as_path()));
+        fs::write(first.join("synthetic-cookie"),b"first").unwrap();
+        assert!(!second.join("synthetic-cookie").exists());
+        assert_eq!(ensure_generation(&tab,TAG).unwrap(),first);
+        assert!(ensure_generation(&tab,"../ordinary").is_err());
+        cleanup_tab(&root,1001,TAG,1).unwrap();
+        assert!(!first.exists()&&!second.exists());assert!(own_marker(&session,1001,TAG));
         fs::remove_dir_all(root).unwrap();
     }
     #[test] fn locked_files_retain_owner_marker_and_allow_later_recovery(){

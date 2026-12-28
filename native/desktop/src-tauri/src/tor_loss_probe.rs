@@ -1,10 +1,11 @@
 //! Hosted CI fixture only. Invoked from the native authenticated-exit probe;
 //! no renderer IPC action introduces a fault or accepts arbitrary destinations.
-use std::sync::atomic::{AtomicU8,AtomicU32,Ordering};
+use std::sync::{OnceLock,atomic::{AtomicU8,AtomicU32,Ordering}};
 use std::time::Duration;
 use tauri::Manager;
 static PHASE:AtomicU8=AtomicU8::new(0);
 static TAB:AtomicU32=AtomicU32::new(0);
+static OLD_GENERATION:OnceLock<String>=OnceLock::new();
 pub fn enabled()->bool{
     std::env::var("RUNNER_ENVIRONMENT").ok().as_deref()==Some("github-hosted") &&
         std::env::args().any(|a|a=="--minternet-tor-browser-smoke")
@@ -77,6 +78,7 @@ pub fn proof(app:&tauri::AppHandle,label:&str,id:u32)->Result<bool,String>{
         TAB.store(id,Ordering::SeqCst);
         authenticated_fetch(app,label,true,None)?;
         let old=super::tor_transport::proxy_url(id)?;
+        OLD_GENERATION.set(super::tor_transport::proxy_generation(id)?).map_err(|_|"Old Tor generation already recorded")?;
         let port=old.port().ok_or("Missing old SOCKS port")?;
         tauri::async_runtime::block_on(super::tor_transport::interrupt_listener_for_smoke(id))?;
         if super::tor_transport::proxy_url(id).is_ok(){return Err("Interrupted SOCKS listener still registered".into());}
@@ -107,7 +109,7 @@ pub fn proof(app:&tauri::AppHandle,label:&str,id:u32)->Result<bool,String>{
         let handle=app.clone();
         app.run_on_main_thread(move||{
             if let Some(chrome)=handle.get_webview("chrome"){
-                let script=format!("window.__TAURI__.core.invoke('browser_action',{{name:'tor-reconnect',value:{id}}}).catch(()=>window.__TAURI__.core.invoke('browser_action',{{name:'tor-browser-smoke-failure',value:'Native recovery failed'}}))");
+                let script=format!("window.__TAURI__.core.invoke('browser_action',{{name:'tor-reconnect',value:{id}}}).catch(error=>window.__TAURI__.core.invoke('browser_action',{{name:'tor-browser-smoke-failure',value:'Native recovery failed: '+String(error).slice(0,140)}}))");
                 if chrome.eval(&script).is_ok(){return;}
             }
             let _=std::fs::write(failure,"Native chrome recovery scheduling failed");
@@ -116,6 +118,7 @@ pub fn proof(app:&tauri::AppHandle,label:&str,id:u32)->Result<bool,String>{
     }
     if PHASE.load(Ordering::SeqCst)==2 && super::tor_transport::proxy_url(id).is_ok() && PHASE.compare_exchange(2,3,Ordering::SeqCst,Ordering::SeqCst).is_ok(){
         if TAB.load(Ordering::SeqCst)!=id||super::tor_transport::proxy_url(id).is_err(){return Err("Recovery did not restore the original Tor tab".into());}
+        if OLD_GENERATION.get()==Some(&super::tor_transport::proxy_generation(id)?){return Err("Recovery reused previous Tor proxy generation".into());}
         authenticated_fetch(app,label,true,None)?;
         return Ok(true);
     }

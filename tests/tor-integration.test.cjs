@@ -219,7 +219,7 @@ test('34. Lost SOCKS listeners are recreated on navigation without direct fallba
  assert.match(native,/async fn restore_tor_proxy\(/);
  assert.match(native,/let listener_alive=tor_transport::proxy_url\(id\).is_ok\(\)/);
  assert.match(native,/tor_transport::network_ready\(\)/);
- assert.match(native,/tor_transport::prepare\(id\).await\?/);
+ assert.match(native,/tor_transport::prepare\(id\).await.map_err/);
  assert.match(native,/if tab.view==old_view\{tab.view=None;\}/);
  assert.match(native,/restore_tor_proxy\(&app,id,false\).await\?/);
  assert.match(native,/"navigate"\|"activate"\|"reload-tab"\|"back"\|"forward"/);
@@ -386,4 +386,13 @@ test('actual packaged Tor browser must prove renderer fail-closed on listener lo
  for(const path of ['.github/workflows/native-windows.yml','.github/workflows/tor-live-security.yml','scripts/tor-webview-qualified.sh']){
   assert.match(source(path),/disconnected renderer rejected fresh fetch and zero canary connections; explicit reconnect authenticated Tor exit/);
  }
+});
+
+test('Tor recovery never reuses a Windows profile for a new proxy generation',()=>{
+ assert.match(transport,/generation:format!/);
+ assert.match(transport,/ensure_generation\(&tab,&generation\)/);
+ assert.match(source('native/desktop/src-tauri/src/tor_profile_cleanup.rs'),/each_proxy_generation_stays_within_owned_tab/);
+ assert.match(native,/Tor recovery old controller still registered/);
+ assert.match(native,/stop_proxy_preserve_identity\(id\)/);
+ assert.match(source('native/desktop/src-tauri/src/tor_loss_probe.rs'),/Recovery reused previous Tor proxy generation/);
 });
