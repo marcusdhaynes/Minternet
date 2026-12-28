@@ -92,6 +92,22 @@
     if(name||link.querySelector('img,svg,picture,button,input,[role="button"]'))return false;
     try{return Number(getComputedStyle(link).opacity)<=0.04;}catch{return false;}
   }
+  // A trusted pointer event does not establish informed popup intent when
+  // an invisible ancestor hides the control. Do not modify the page or
+  // redirect the click to the underlying element; only withhold proof.
+  function visibleIntent(control){
+    try{
+      let opacity=1;
+      for(let el=control;el instanceof Element;el=el.parentElement){
+        const style=getComputedStyle(el);
+        if(style.display==='none'||(el===control&&['hidden','collapse'].includes(style.visibility)))return false;
+        const value=Number(style.opacity);
+        if(Number.isFinite(value))opacity*=value;
+        if(opacity<=0.04)return false;
+      }
+      return true;
+    }catch{return false;}
+  }
   // Browser-install scams often imitate an operating-system permission
   // dialog, offering "use only while browsing" / "always use" instead of
   // showing a genuine browser download. Only intercept the affirmative
@@ -149,7 +165,7 @@
     if(target.closest('video,audio,[role="slider"],input[type="range"]'))return;
     const link=target.closest('a[href],area[href]');
     if(link){
-      if(link.hasAttribute('download')||transparentAnchor(link))return;
+      if(link.hasAttribute('download')||transparentAnchor(link)||!visibleIntent(link))return;
       const address=canonical(link.href);
       if(!address||address==='about:blank')return;
       gesture={kind:'link',url:address,at:now(),proof:proof(),used:false};
@@ -160,7 +176,7 @@
       return;
     }
     const control=target.closest('button,input[type="button"],input[type="submit"],[role="button"]');
-    if(!control)return;
+    if(!control||!visibleIntent(control))return;
     const label=labelOf(control);
     if(mediaLabel.test(label))return;
     const auth=authLabel.test(label)||(authPath.test(location.pathname)&&/^(?:continue|next|submit|verify)$/i.test(label));

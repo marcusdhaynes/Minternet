@@ -11,6 +11,8 @@ const html=`<!doctype html><meta charset="utf-8"><title>Synthetic popup test</ti
 <a id="visible" href="https://consent.invalid/" target="_blank" aria-label="Consent">Consent</a></div>
 <button id="play">Play video</button><button id="login">Sign in</button>
 <a id="link" href="https://expected.invalid/article" target="_blank">Read article</a>
+<div style="opacity:0"><a id="hiddenLink" href="https://hidden.invalid/" target="_blank">Read hidden article</a></div>
+<div style="opacity:.1"><div style="opacity:.2"><button id="hiddenAuth">Sign in</button></div></div>
 <script>
 const canvas=document.createElement('canvas'); canvas.width=320;canvas.height=180;
 const ctx=canvas.getContext('2d');let n=0;function draw(){ctx.fillStyle='navy';ctx.fillRect(0,0,320,180);
@@ -19,6 +21,8 @@ film.srcObject=canvas.captureStream(20);
 play.addEventListener('click',()=>{window.open('https://unrelated.invalid/media','_blank');film.play();});
 login.addEventListener('click',()=>window.open('about:blank','auth'));
 link.addEventListener('click',event=>{event.preventDefault();window.open(link.href,'_blank');});
+hiddenLink.addEventListener('click',event=>{event.preventDefault();window.open(hiddenLink.href,'_blank');});
+hiddenAuth.addEventListener('click',()=>window.open('about:blank','auth'));
 setTimeout(()=>window.open('https://unrelated.invalid/timer','_blank'),250);
 </script>`;
 (async()=>{
@@ -66,6 +70,15 @@ setTimeout(()=>window.open('https://unrelated.invalid/timer','_blank'),250);
     assert.equal(await page.locator('#trap').evaluate(a=>getComputedStyle(a).pointerEvents),'auto');
     await page.evaluate(()=>window.__minternetPopupOverlayGuard(true));
     await page.waitForFunction(()=>getComputedStyle(trap).pointerEvents==='none');
+    // A visually hidden control can still receive trusted pointer input;
+    // the browser must not authorize a popup on its behalf. Do not alter
+    // the hidden control or input dispatch itself.
+    const beforeHidden=await page.evaluate(()=>testOpens.length);
+    await page.locator('#hiddenLink').click();
+    await page.locator('#hiddenAuth').click();
+    assert.equal(await page.evaluate(()=>testMessages.length),0);
+    assert.equal(await page.evaluate(()=>testOpens.length),beforeHidden+2,'site handlers still receive their clicks');
+    assert.equal(await page.locator('#hiddenLink').evaluate(a=>getComputedStyle(a.parentElement).opacity),'0');
     await page.locator('#login').click();
     await page.locator('#link').click();
     const report=await page.evaluate(()=>({messages:testMessages.map(m=>({kind:m.k,target:m.t})),opens:testOpens.map(a=>a[0]),

@@ -156,3 +156,21 @@ test('the scam guard leaves ordinary software downloads, permissions, payment an
   assert.equal(h.opens.length,0);
   assert.equal(h.messages.length,0);
 });
+
+test('invisible popup controls cannot obtain deliberate proof, while visible consent and navigation still work',()=>{
+  const h=harness(),url='https://destination.example/';
+  const hidden=new h.Element('div',{opacity:'0'});
+  const fading=new h.Element('div',{opacity:'0.1'},'',new h.Element('div',{opacity:'0.2'}));
+  for(const parent of [hidden,fading]){
+    const link=new h.Element('a',{href:url,target:'_blank'},'Read article',parent);
+    const event=h.click(link);
+    assert.equal(event.prevented,undefined,'do not cancel or reroute the click');
+    h.window.open(url);
+    h.click(new h.Element('button',{},'Sign in',parent));
+    h.window.open('about:blank');
+  }
+  assert.equal(h.messages.length,0);
+  h.click(new h.Element('a',{href:url,target:'_blank'},'Read article'));
+  h.click(new h.Element('button',{},'Sign in'));h.window.open('about:blank');
+  assert.deepEqual(h.messages.map(m=>m.k),['link','auth']);
+});

@@ -509,6 +509,22 @@ jobs:
               }
             }
           }
+      - name: Verify trusted popup intent rejects visually hidden controls without changing clicks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $edge = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+            (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe')
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (!$edge) { throw 'No installed Edge renderer for synthetic popup proof' }
+          $env:MINTERNET_TEST_CHROMIUM = $edge
+          try {
+            node scripts/popup-blocker-browser-smoke.cjs
+          } finally {
+            Remove-Item Env:MINTERNET_TEST_CHROMIUM -ErrorAction SilentlyContinue
+          }
       - name: Test real website navigation INSIDE native WebView2 via chrome IPC
         shell: pwsh
         run: |
