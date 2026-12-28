@@ -4592,7 +4592,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                     media_devices::reset_tab(&for_load,id);
                 }
                 if matches!(event.event(), PageLoadEvent::Finished) {
-                    media_devices::apply(&for_load,id,event.url().as_str(),private);
+                    if !tor{media_devices::apply(&for_load,id,event.url().as_str(),private);}
                     popup_blocker::apply_overlay(&view,&popup_blocker::policy(&for_load),event.url().as_str());
                     #[cfg(any(windows,target_os="linux"))]
                     if tor && std::env::args().any(|a|a=="--minternet-tor-browser-smoke")
@@ -4717,7 +4717,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                         });
                     }
                     #[cfg(windows)]
-                    if event.url().scheme()=="https" || event.url().scheme()=="http"{
+                    if !tor && matches!(event.url().scheme(),"https"|"http"){
                         let task=for_load.clone();
                         let address=event.url().as_str().to_string();
                         std::thread::spawn(move||{
@@ -5247,20 +5247,24 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     // dynamic icons, custom paths and CDN icons). Subscribe to changes
     // instead of guessing /favicon.ico like the old toolbar did.
     #[cfg(windows)]
-    attach_browser_favicon(app,id,&created);
+    if !tor{attach_browser_favicon(app,id,&created);}
     popup_blocker::attach(&created,popup_gate);
     if !private&&!tor&&!secret{stream_frames::attach(&created);}
-    media_devices::attach(app,id,&created,private);
+    // The secondary WebView2 camera/mic permission handler must never
+    // override the Tor-only native permission denial or expose media state.
+    if !tor{media_devices::attach(app,id,&created,private);}
     site_fullscreen::attach(app,id,&created);
     #[cfg(windows)]
-    marmalade_watch::attach(app,id,&created);
+    if !tor{marmalade_watch::attach(app,id,&created);}
     site_video_resume::attach(app,id,&created,private);
     site_context_menu::attach(app,id,&created);
     #[cfg(windows)]
     render_health::attach(app,id,&created);
     #[cfg(windows)]
-    if let Ok(page)=created.url(){
-        media_devices::reset_old_denials(app,id,page.as_str());
+    if !tor{
+        if let Ok(page)=created.url(){
+            media_devices::reset_old_denials(app,id,page.as_str());
+        }
     }
     let state = app.state::<Mutex<Browser>>();
     let mut browser = state.lock().map_err(|e| e.to_string())?;
@@ -7292,6 +7296,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             let b=browser.lock().map_err(|e|e.to_string())?;
             let tab=b.tabs.iter().find(|t|t.id==b.active_id)
                 .ok_or("Select a website tab first")?;
+            if tab.tor{return Err("Media permissions are blocked in Tor tabs".into());}
             if tab.secret_id.is_some()&&!tab.secret_revealed{
                 return Err("Unlock the concealed tab first".into());
             }

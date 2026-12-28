@@ -88,7 +88,7 @@ mod windows_menu {
     }
 
     fn item_tree(items:&ICoreWebView2ContextMenuItemCollection,
-                 allowed:&mut HashSet<i32>,depth:u8)->Vec<Value>{
+                 allowed:&mut HashSet<i32>,depth:u8,tor:bool)->Vec<Value>{
         if depth>8{return vec![];}
         let mut count=0u32;
         if (unsafe{items.Count(&mut count)}).is_err(){return vec![];}
@@ -110,7 +110,7 @@ mod windows_menu {
             let _=unsafe{item.IsChecked(&mut checked)};
             if kind==COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU{
                 let children=unsafe{item.Children()}.ok()
-                    .map(|items|item_tree(&items,allowed,depth+1))
+                    .map(|items|item_tree(&items,allowed,depth+1,tor))
                     .unwrap_or_default();
                 if !children.is_empty(){
                     entries.push(json!({
@@ -119,6 +119,12 @@ mod windows_menu {
                     }));
                 }
             }else{
+                // Native context actions can open external browsers, launch
+                // search/translation or hand the address to another service.
+                // Tor permits only known local editor operations. All link
+                // navigation goes through the trusted Tor-aware route.
+                if tor&&!matches!(name.to_ascii_lowercase().as_str(),
+                    "copy"|"copymenu"|"copyselection"|"copylink"|"cut"|"paste"|"selectall"|"undo"|"redo"){continue;}
                 let mut command_id=-1i32;
                 if (unsafe{item.CommandId(&mut command_id)}).is_err(){continue;}
                 if command_id<0{continue;}
@@ -194,6 +200,9 @@ mod windows_menu {
 
     pub(super) fn attach(app:&AppHandle,id:u32,view:&tauri::Webview){
         let handle=app.clone();
+        let tor=app.state::<std::sync::Mutex<super::super::Browser>>().lock().ok()
+            .and_then(|browser|browser.tabs.iter().find(|tab|tab.id==id).map(|tab|tab.tor))
+            .unwrap_or(true);
         let _=view.with_webview(move |native|{
             let Ok(core)=(unsafe{native.controller().CoreWebView2()})else{return};
             let Ok(ext)=core.cast::<ICoreWebView2_11>()else{return};
@@ -205,7 +214,7 @@ mod windows_menu {
                 // which knows the suggestion text and keeps editor focus.
                 // Other context menus still use Minternet's custom surface.
                 clear();
-                if unsafe{args.MenuItems()}.ok()
+                if !tor && unsafe{args.MenuItems()}.ok()
                     .is_some_and(|items|has_generic_spellcheck(&items,0)){
                     // The stable SDK does not expose correction text. Let
                     // Chromium own this specific menu rather than claiming
@@ -251,7 +260,7 @@ mod windows_menu {
                 }
                 let mut allowed=HashSet::new();
                 let entries=unsafe{args.MenuItems()}.ok()
-                    .map(|items|item_tree(&items,&mut allowed,0))
+                    .map(|items|item_tree(&items,&mut allowed,0,tor))
                     .unwrap_or_default();
                 let Ok(deferral)=(unsafe{args.GetDeferral()})else{
                     // No deferral: don't emit a menu whose actions cannot run.
@@ -278,7 +287,7 @@ mod windows_menu {
                     "tabId":id,"requestId":request_id,
                     "x":(origin_x+point.x as f64/scale).max(0.0),
                     "y":(origin_y+point.y as f64/scale).max(0.0),
-                    "kind":target_kind,"nativeItems":entries,
+                    "kind":target_kind,"nativeItems":entries,"tor":tor,
                     "linkUrl":href.chars().take(4000).collect::<String>(),
                     "sourceUrl":source.chars().take(4000).collect::<String>(),
                     "selection":selection.chars().take(2048).collect::<String>(),

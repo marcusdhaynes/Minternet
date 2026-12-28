@@ -301,3 +301,15 @@ test('Tor has DNS resolver fail-closed policy, all native permission denial, and
  assert.match(source('.github/workflows/native-windows.yml'),/Require real Tor renderer safety proof/);
  assert.match(workflow,/synthetic loopback canary observed zero connections/);
 });
+
+test('Tor cannot obtain a secondary media permission, media telemetry, or external native context action',()=>{
+ assert.match(native,/if !tor\{media_devices::attach\(app,id,&created,private\);\}/);
+ assert.match(native,/if tab\.tor\{return Err\("Media permissions are blocked in Tor tabs"/);
+ assert.match(native,/if !tor\{media_devices::apply/);
+ assert.match(native,/if !tor\{marmalade_watch::attach/);
+ const menu=source('native/desktop/src-tauri/src/site_context_menu.rs');
+ assert.match(menu,/if tor&&!matches!\(name\.to_ascii_lowercase/);
+ assert.match(menu,/if !tor && unsafe\{args\.MenuItems/);
+ assert.match(menu,/"tor":tor/);
+ assert.match(source('ui/chrome-native-menu.js'),/!payload\.tor&&!hasNative\('openLinkInNewWindow'\)/);
+});

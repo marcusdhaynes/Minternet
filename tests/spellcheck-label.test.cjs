@@ -18,5 +18,5 @@ test('a generic "Spellcheck" is never passed to Minternet as a purported correct
 test('all other context commands retain original exact WebView2 command IDs',()=>{
  assert.match(src,/pending\.args\.SetSelectedCommandId\(id\)/);
  assert.match(src,/pending\.allowed\.contains\(id\)/);
- assert.match(src,/item_tree\(&items,&mut allowed,0\)/);
+ assert.match(src,/item_tree\(&items,&mut allowed,0,tor\)/);
 });

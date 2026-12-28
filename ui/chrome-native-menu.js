@@ -620,7 +620,7 @@
       const extras=[];
       if(href){
         if(!hasNative('openLinkInNewTab')&&!items.some(entry=>/open.*new tab/i.test(entry.text||'')))extras.push(item('↗  Open Link in New Tab',()=>window.minternet?.command('site-link-new-tab',{tabId:payload.tabId,url:href})));
-        if(!hasNative('openLinkInNewWindow'))extras.push(item('▣  Open Link in New Window',()=>window.minternet?.command('open-new-browser-window',{url:href,sourceTabId:payload.tabId})));
+        if(!payload.tor&&!hasNative('openLinkInNewWindow'))extras.push(item('▣  Open Link in New Window',()=>window.minternet?.command('open-new-browser-window',{url:href,sourceTabId:payload.tabId})));
         if(!hasNative('copyLink'))extras.push(item('⧉  Copy Link Address',()=>window.minternet?.command('site-context-copy',href)));
       }
       if(media&&items.length===0){
