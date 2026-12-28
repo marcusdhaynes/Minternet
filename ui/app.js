@@ -3,6 +3,19 @@ const byId = id => document.getElementById(id);
 const api = window.minternet;
 let snapshot = { tabs: [], activeId: null, extensionsCount: 0 };
 let lastUrl = 'about:blank';
+let pendingTorSite=null,torBoundaryTimeout=0;
+function paintTorBoundary(){
+  const button=byId('torBoundaryAction');
+  if(!button)return;
+  const pending=pendingTorSite;
+  button.hidden=!pending||pending.until<=performance.now()||snapshot.activeId!==pending.tabId||
+    !snapshot.tabs.some(t=>t.id===pending.tabId&&t.tor);
+  if(!button.hidden){
+    button.title='Open '+pending.host+' in a fresh isolated Tor tab';
+    button.setAttribute('aria-label',button.title);
+  }
+}
+
 let reloadFeedbackUntil=0,reloadFeedbackTimer=0,reloadFeedbackTab=null;
 function paintReload(active){
   const button=byId('reload');
@@ -285,6 +298,18 @@ window.minternetRenderSplitIcon=renderSiteIcon;
 // WebView2 supplies the actual favicon image bytes from its own browser cache.
 // There is no guessing or cross-site probe required for an opened Windows tab.
 if(window.__TAURI__?.event){
+  // A site cannot silently cross the tab's Tor circuit/profile boundary.
+  void window.__TAURI__.event.listen('minternet:tor-site-boundary',event=>{
+    const {tabId,token,host}=event.payload||{};
+    if(snapshot.activeId!==tabId||!snapshot.tabs.some(t=>t.id===tabId&&t.tor)||
+       typeof token!=='string'||!/^[a-f0-9]{32}$/.test(token)||
+       typeof host!=='string'||!host||host.length>253)return;
+    pendingTorSite={tabId,token,host,until:performance.now()+59000};
+    paintTorBoundary();
+    toast('Tor isolated this site. Use the arrow beside Tor to open '+host+' in a fresh tab.');
+    clearTimeout(torBoundaryTimeout);
+    torBoundaryTimeout=setTimeout(()=>{pendingTorSite=null;paintTorBoundary();},59000);
+  }).catch(()=>{});
   // Fixed browser-owned warning: never render text supplied by the page.
   void window.__TAURI__.event.listen('minternet:install-scam-warning',()=>{
     toast('Suspicious browser-install request blocked. Do not install from this page. Use Back or close the tab.');
@@ -422,6 +447,7 @@ function render(data) {
   document.documentElement.classList.toggle('private-active',Boolean(active?.private));
   document.documentElement.classList.toggle('tor-active',Boolean(active?.tor));
   byId('tor').classList.toggle('tor-selected',Boolean(active?.tor));
+  paintTorBoundary();
   byId('address').title=active?.tor?'Tor-routed tab; not equivalent to Tor Browser fingerprint protection':'';
   if(isNewTab){
     requestAnimationFrame(()=>{
@@ -473,6 +499,16 @@ for (const [id, name] of [
 ]) bind(id,name);
 // Tor button: left-click opens a Tor tab; right-click exposes privacy controls
 // in a browser-owned menu near the pointer, never an OS context menu.
+byId('torBoundaryAction')?.addEventListener('click',async event=>{
+  if(!event.isTrusted)return;
+  const pending=pendingTorSite;
+  if(!pending||pending.until<=performance.now()||snapshot.activeId!==pending.tabId)return;
+  pendingTorSite=null;paintTorBoundary();
+  try{
+    const result=await api.command('tor-open-blocked-site',{tabId:pending.tabId,token:pending.token});
+    if(result?.message)toast(result.message);
+  }catch{toast('Could not open the fresh Tor site. Retry the link.');}
+});
 const torButton=byId('tor');
 const torMenu=document.createElement('div');
 torMenu.className='tor-action-menu';

@@ -31,6 +31,69 @@ static CLIENT_POWER_GATE: Mutex<()> = Mutex::new(());
 static PREPARE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PROXIES: OnceLock<Mutex<HashMap<u32,TabProxy>>> = OnceLock::new();
 static SESSION_TAG: OnceLock<String> = OnceLock::new();
+// Each Tor tab is locked to one canonical top-level hostname. This map
+// outlives a failed SOCKS listener so reconnect cannot relax the boundary.
+// No site hostnames are persisted or included in status/log output.
+static SITES: OnceLock<Mutex<HashMap<u32,String>>> = OnceLock::new();
+fn sites()->&'static Mutex<HashMap<u32,String>>{
+    SITES.get_or_init(||Mutex::new(HashMap::new()))
+}
+struct PendingSite{target:tauri::Url,token:String,at:std::time::Instant}
+static BLOCKED_SITES:OnceLock<Mutex<HashMap<u32,PendingSite>>>=OnceLock::new();
+fn blocked_sites()->&'static Mutex<HashMap<u32,PendingSite>>{
+    BLOCKED_SITES.get_or_init(||Mutex::new(HashMap::new()))
+}
+const PENDING_SITE_LEASE:Duration=Duration::from_secs(60);
+// The renderer supplies no privileged command. Native navigation has already
+// denied the destination. Keep at most one exact candidate per tab for a
+// short lease; repeated redirects cannot replace the user's visible choice.
+pub fn note_blocked_site(id:u32,target:&tauri::Url)->Option<(String,String)>{
+    let host=site_key(target)?;
+    if target.as_str().len()>16_384||!needs_fresh_site(id,target).ok()?{return None;}
+    let mut state=blocked_sites().lock().ok()?;
+    let now=std::time::Instant::now();
+    state.retain(|_,pending|now.saturating_duration_since(pending.at)<PENDING_SITE_LEASE);
+    if state.contains_key(&id){return None;}
+    let mut bytes=[0u8;16];OsRng.fill_bytes(&mut bytes);
+    let token=bytes.iter().map(|byte|format!("{byte:02x}")).collect::<String>();
+    state.insert(id,PendingSite{target:target.clone(),token:token.clone(),at:now});
+    Some((token,host))
+}
+pub fn take_blocked_site(id:u32,token:&str)->Result<tauri::Url,String>{
+    if token.len()!=32||!token.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Invalid Tor navigation choice".into());}
+    let pending={
+        let mut state=blocked_sites().lock().map_err(|_|"Tor choice unavailable")?;
+        let candidate=state.get(&id).ok_or("Tor navigation choice expired")?;
+        if candidate.token!=token||candidate.at.elapsed()>=PENDING_SITE_LEASE{return Err("Tor navigation choice expired".into());}
+        state.remove(&id).ok_or("Tor navigation choice expired")?
+    };
+    if !needs_fresh_site(id,&pending.target)?{return Err("Tor navigation choice is no longer valid".into());}
+    Ok(pending.target)
+}
+fn site_key(url:&tauri::Url)->Option<String>{
+    if !safe_top_level(url){return None;}
+    url.host_str().map(str::to_ascii_lowercase)
+}
+// Only trusted native address-bar navigation can bind a previously blank tab.
+// A page navigation or redirect may match this boundary, but never assign it.
+pub fn bind_site(id:u32,url:&tauri::Url)->Result<(),String>{
+    let key=site_key(url).ok_or("Tor blocks invalid and local destinations")?;
+    let mut state=sites().lock().map_err(|_|"Tor site boundary unavailable")?;
+    match state.get(&id){
+        Some(current) if current==&key=>Ok(()),
+        Some(_)=>Err("Use a fresh Tor tab for a different site".into()),
+        None=>{state.insert(id,key);Ok(())}
+    }
+}
+pub fn allows_site_navigation(id:u32,url:&tauri::Url)->bool{
+    let Some(key)=site_key(url)else{return false;};
+    sites().lock().map(|state|state.get(&id)==Some(&key)).unwrap_or(false)
+}
+pub fn needs_fresh_site(id:u32,url:&tauri::Url)->Result<bool,String>{
+    let key=site_key(url).ok_or("Tor blocks invalid and local destinations")?;
+    sites().lock().map(|state|state.get(&id).is_some_and(|s|s!=&key))
+        .map_err(|_|"Tor site boundary unavailable".into())
+}
 
 fn session_tag()->&'static str{
     SESSION_TAG.get_or_init(||{
@@ -104,6 +167,10 @@ pub fn interrupt_listener_for_smoke(id:u32)->Result<(),String>{
 }
 
 pub fn release(app:&tauri::AppHandle,id:u32){
+    // Remove the binding only when this tab is actually closed/released.
+    // Replacing a failed listener in prepare() never erases the binding.
+    if let Ok(mut state)=sites().lock(){state.remove(&id);}
+    if let Ok(mut state)=blocked_sites().lock(){state.remove(&id);}
     let mut removed=false;
     if let Ok(mut state)=proxies().lock(){
         if let Some(proxy)=state.remove(&id){
@@ -354,6 +421,41 @@ fn valid_destination(s:&str)->bool{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn site_binding_is_exact_and_cannot_be_replaced_by_navigation(){
+        let id=4_294_966_998;
+        let left=tauri::Url::parse("https://example.org/path").unwrap();
+        let same=tauri::Url::parse("https://example.org/new").unwrap();
+        let sibling=tauri::Url::parse("https://accounts.example.org/").unwrap();
+        let different=tauri::Url::parse("https://example.net/").unwrap();
+        let local=tauri::Url::parse("https://127.0.0.1/").unwrap();
+        assert!(!allows_site_navigation(id,&left),"unbound renderer may not navigate");
+        assert!(!needs_fresh_site(id,&left).unwrap());
+        bind_site(id,&left).unwrap();
+        assert!(allows_site_navigation(id,&same));
+        assert!(!allows_site_navigation(id,&sibling));
+        assert!(!allows_site_navigation(id,&different));
+        assert!(needs_fresh_site(id,&different).unwrap());
+        assert!(bind_site(id,&different).is_err());
+        assert!(bind_site(id,&local).is_err());
+        assert!(allows_site_navigation(id,&same));
+        sites().lock().unwrap().remove(&id);
+        assert!(!allows_site_navigation(id,&left));
+    }
+    #[test] fn blocked_site_choice_is_exact_one_use_and_cannot_be_replaced(){
+        let id=4_294_966_997;
+        let source=tauri::Url::parse("https://example.org/").unwrap();
+        let target=tauri::Url::parse("https://different.example/path").unwrap();
+        let other=tauri::Url::parse("https://another.example/").unwrap();
+        bind_site(id,&source).unwrap();
+        let (token,host)=note_blocked_site(id,&target).unwrap();
+        assert_eq!(host,"different.example");
+        assert!(note_blocked_site(id,&other).is_none());
+        assert!(take_blocked_site(id,"00000000000000000000000000000000").is_err());
+        assert_eq!(take_blocked_site(id,&token).unwrap(),target);
+        assert!(take_blocked_site(id,&token).is_err());
+        assert!(!allows_site_navigation(id,&other));
+        sites().lock().unwrap().remove(&id);
+    }
     #[test] fn proxy_never_available_until_created(){
         let id=4_294_967_000;
         assert!(proxy_url(id).is_err());

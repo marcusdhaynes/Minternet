@@ -6,6 +6,11 @@ on:
       - 'native/desktop/src-tauri/Cargo.toml'
       - 'native/desktop/src-tauri/src/tor_transport.rs'
       - 'native/desktop/src-tauri/src/tor_live_probe.rs'
+      - 'native/desktop/src-tauri/src/tor_boundary_probe.rs'
+      - 'scripts/tor-boundary-qualified.ps1'
+      - 'scripts/tor-boundary-qualified.sh'
+      - 'ui/app.js'
+      - 'ui/index.html'
       - 'native/desktop/src-tauri/src/main.rs'
       - 'native/desktop/src-tauri/src/extensions.rs'
       - 'tests/tor-integration.test.cjs'
@@ -111,6 +116,11 @@ jobs:
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
             Remove-Item $passed,$failed -Force -ErrorAction SilentlyContinue
           }
+      - name: Verify actual isolated Tor tabs, blocked redirects, explicit fresh-site and identity reset
+        working-directory: native/desktop
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/scripts/tor-boundary-qualified.ps1" -Exe 'src-tauri/target/release/minternet_native.exe'
       - name: Record verification limits
         if: always()
         shell: pwsh
@@ -150,6 +160,7 @@ jobs:
         run: |
           set -euo pipefail
           bash ../../scripts/tor-webview-qualified.sh src-tauri/target/release/minternet_native
+          bash ../../scripts/tor-boundary-qualified.sh src-tauri/target/release/minternet_native
           echo "PASS: native Linux WebKitGTK Tor exit, sensitive API restrictions and zero local-canary connections." >> "$GITHUB_STEP_SUMMARY"
       - name: Record verification limits
         if: always()

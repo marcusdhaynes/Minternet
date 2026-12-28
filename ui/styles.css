@@ -2902,3 +2902,6 @@ html.minternet-startup-armed .startup-curtain{
 #mediaStreamTabs button{text-align:left}
 /* Native popup preferences share standard browser setting styling. */
 #popupBlockerAllowedHosts{width:100%;box-sizing:border-box;resize:vertical;min-height:50px;color:inherit;background:#192235;border:1px solid #53617d;border-radius:5px;padding:6px;font:inherit}
+
+.tor-boundary-action[hidden]{display:none!important}
+.tor-boundary-action:not([hidden]){color:#e7ddff;border:1px solid #a785e9;background:#442a64}

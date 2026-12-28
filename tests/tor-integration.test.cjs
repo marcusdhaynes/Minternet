@@ -313,3 +313,40 @@ test('Tor cannot obtain a secondary media permission, media telemetry, or extern
  assert.match(menu,/"tor":tor/);
  assert.match(source('ui/chrome-native-menu.js'),/!payload\.tor&&!hasNative\('openLinkInNewWindow'\)/);
 });
+
+test('Tor top-level site identity is bound before render and fresh tab required for address-bar cross-host navigation',()=>{
+ assert.match(transport,/static SITES:/);
+ assert.match(transport,/pub fn bind_site/);
+ assert.match(transport,/Some\(_\)=>Err\("Use a fresh Tor tab/);
+ assert.match(transport,/pub fn allows_site_navigation/);
+ assert.match(transport,/state\.get\(&id\)==Some\(&key\)/);
+ assert.match(native,/tor_transport::bind_site\(id,target\)\?/);
+ assert.match(native,/!tor_transport::allows_site_navigation\(id,&url\)/);
+ assert.match(native,/tor_transport::needs_fresh_site\(opener,target\)\?/);
+ assert.match(native,/Different site opened in a fresh isolated Tor tab/);
+ assert.match(app,/minternet:tor-site-boundary/);
+});
+
+test('blocked Tor redirect requires a deliberate one-use native choice; no automatic new tab',()=>{
+ assert.match(transport,/const PENDING_SITE_LEASE:Duration=Duration::from_secs\(60\)/);
+ assert.match(transport,/if state\.contains_key\(&id\)\{return None;\}/);
+ assert.match(transport,/candidate\.token!=token/);
+ assert.match(native,/if name=="tor-open-blocked-site"/);
+ assert.match(native,/b\.active_id!=source/);
+ assert.match(native,/tor_transport::take_blocked_site\(source,token\)\?/);
+ assert.match(app,/if\(!event\.isTrusted\)return/);
+ assert.match(html,/id="torBoundaryAction"/);
+});
+
+test('native release gates require real cookie/local/session isolation and deliberate fresh-site routes',()=>{
+ const probe=source('native/desktop/src-tauri/src/tor_boundary_probe.rs');
+ for(const text of ['cookie','localStorage','sessionStorage','distinct_ports','Cross-profile synthetic storage leak','A blocked redirect opened a tab without approval','New Identity retained an old Tor listener'])assert.ok(probe.includes(text));
+ assert.match(native,/tor-boundary-smoke-step/);
+ assert.match(native,/await step\('address-bar-fresh'\)/);
+ assert.match(native,/await call\('tor-open-blocked-site'/);
+ assert.match(source('.github/workflows/native-windows.yml'),/scripts\/tor-boundary-qualified\.ps1/);
+ assert.match(source('.github/workflows/native-unix.yml'),/scripts\/tor-deb-qualified\.sh/);
+ assert.match(source('scripts/tor-deb-qualified.sh'),/tor-webview-qualified\.sh "\$candidate"\nbash \.\.\/\.\.\/scripts\/tor-boundary-qualified\.sh "\$candidate"\n\[\[ "\$\(sha256sum "\$candidate"/);
+ assert.match(source('.github/workflows/tor-live-security.yml'),/scripts\/tor-boundary-qualified\.sh/);
+ assert.match(probe,/RUNNER_ENVIRONMENT/);
+});

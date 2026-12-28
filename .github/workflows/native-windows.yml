@@ -1356,6 +1356,15 @@ jobs:
             if(!$p.HasExited){Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue}
             Remove-Item $passed,$failed -Force -ErrorAction SilentlyContinue
           }
+      - name: Require actual Tor profile and site isolation before Windows distribution
+        shell: pwsh
+        env:
+          QUALIFIED_DOWNLOAD_SHA256: ${{ steps.native_download.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $exe=(Resolve-Path 'Minternet-Portable-x64.exe').Path
+          if((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:QUALIFIED_DOWNLOAD_SHA256){throw 'Tor boundary candidate hash mismatch'}
+          & "$env:GITHUB_WORKSPACE/scripts/tor-boundary-qualified.ps1" -Exe $exe
       # Publish only after the full node, Rust and native Windows smoke suites.
       - name: Package verified and versioned portable EXE
         id: package

@@ -38,6 +38,8 @@ mod passkey_support;
 #[cfg(any(windows,target_os="linux"))]
 mod tor_transport;
 #[cfg(any(windows,target_os="linux"))]
+mod tor_boundary_probe;
+#[cfg(any(windows,target_os="linux"))]
 mod tor_live_probe;
 use base64::Engine as _;
 use rand::{rngs::OsRng,RngCore};
@@ -4194,8 +4196,21 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
             }
             #[cfg(any(windows,target_os="linux"))]
             if tor && matches!(url.scheme(),"http"|"https") &&
-                !(url.host_str()==Some("tauri.localhost")&&url.path()=="/warmup.html") &&
-                !tor_transport::safe_top_level(&url){return false;}
+                !(url.host_str()==Some("tauri.localhost")&&url.path()=="/warmup.html") {
+                if !tor_transport::safe_top_level(&url){return false;}
+                // Site-controlled navigations/redirects must not carry the
+                // original tab's circuit or profile across a hostname.
+                if !tor_transport::allows_site_navigation(id,&url){
+                    let active=for_navigation.state::<Mutex<Browser>>().lock().map(|b|b.active_id==id).unwrap_or(false);
+                    if active{
+                        if let Some((token,host))=tor_transport::note_blocked_site(id,&url){
+                            let _=for_navigation.emit_to("chrome","minternet:tor-site-boundary",
+                                json!({"tabId":id,"token":token,"host":host}));
+                        }
+                    }
+                    return false;
+                }
+            }
             // CI probe endpoints never leave this process or send credentials.
             if std::env::args().any(|a|a=="--minternet-auth-popup-smoke") &&
                 url.as_str()=="https://minternet-auth-probe.invalid/__ok" {
@@ -6387,6 +6402,7 @@ fn navigate_tab(app: &tauri::AppHandle, id: u32, url: Option<tauri::Url>, append
         if let Some(ref target)=url{
             if !tor_transport::safe_top_level(target){return Err("Tor blocks local and numeric website destinations".into());}
             tor_transport::proxy_url(id)?;
+            tor_transport::bind_site(id,target)?;
         }
     }
     let (existing, private, warming, save_url) = {
@@ -7035,6 +7051,13 @@ fn browser_snapshot(app: tauri::AppHandle) -> Result<Snapshot,String> { snapshot
 async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: String, value: Value) -> Result<Value, String> {
     // Tor is deliberately opt-in. Never create a Tor WebView while bootstrapping,
     // and never replace a failed Tor connection with a direct network route.
+    if name=="tor-boundary-smoke-step"{
+        if webview.label()!="chrome"{return Err("Tor fixture requires trusted chrome".into());}
+        #[cfg(any(windows,target_os="linux"))]
+        {return tor_boundary_probe::step(&app,value.as_str().ok_or("Invalid Tor fixture step")?);}
+        #[cfg(not(any(windows,target_os="linux")))]
+        {return Err("Tor unsupported".into());}
+    }
     if name=="tor-browser-smoke-failure" {
         if !std::env::args().any(|a|a=="--minternet-tor-browser-smoke"){
             return Err("Tor WebView probe reporting is available in CI smoke only".into());
@@ -7077,6 +7100,34 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     }
     if matches!(name.as_str(),"tor"|"tor-status"|"tor-reconnect"|"tor-check"|"tor-new-identity")&&webview.label()!="chrome"{
         return Err("Tor controls belong to trusted browser chrome".into());
+    }
+    if name=="tor-open-blocked-site"{
+        if webview.label()!="chrome"{return Err("Tor controls belong to trusted browser chrome".into());}
+        #[cfg(not(any(windows,target_os="linux")))]
+        {return Err("Tor transport unavailable".into());}
+        #[cfg(any(windows,target_os="linux"))]
+        {
+            let source=value.get("tabId").and_then(Value::as_u64).and_then(|id|u32::try_from(id).ok())
+                .ok_or("Invalid source tab")?;
+            let token=value.get("token").and_then(Value::as_str).ok_or("Missing Tor choice")?;
+            let (id,target)={
+                let state=app.state::<Mutex<Browser>>();
+                let mut b=state.lock().map_err(|e|e.to_string())?;
+                if b.active_id!=source||!b.active().is_some_and(|tab|tab.tor){
+                    return Err("Select the source Tor tab first".into());
+                }
+                let target=tor_transport::take_blocked_site(source,token)?;
+                let id=b.add_after(true,source,false)?;
+                if let Some(tab)=b.tabs.iter_mut().find(|t|t.id==id){tab.tor=true;}
+                (id,target)
+            };
+            prepare_new_tor_tab(&app,id).await?;
+            confirm_tor_tab_exists(&app,id)?;
+            navigate_tab(&app,id,Some(target),true)?;
+            notify(&app);
+            return Ok(json!({"ok":true,"tor":true,"tabId":id,
+                "message":"Different site opened in a fresh isolated Tor tab."}));
+        }
     }
     if name=="tor-status" {
         #[cfg(any(windows,target_os="linux"))]
@@ -10145,6 +10196,34 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 }
                 target
             };
+            // Cross-site address-bar input opens a new private Tor tab,
+            // with a distinct SOCKS listener and profile. Keep the previous
+            // site open and never turn this navigation into a direct tab.
+            #[cfg(any(windows,target_os="linux"))]
+            let fresh_tor={
+                let state=app.state::<Mutex<Browser>>();
+                let mut b=state.lock().map_err(|e|e.to_string())?;
+                let opener=b.active().filter(|t|t.tor).map(|t|t.id);
+                match (opener,url.as_ref()){
+                    (Some(opener),Some(target)) if tor_transport::needs_fresh_site(opener,target)?=>{
+                        let id=b.add_after(true,opener,false)?;
+                        if let Some(tab)=b.tabs.iter_mut().find(|t|t.id==id){tab.tor=true;}
+                        Some(id)
+                    },
+                    _=>None,
+                }
+            };
+            #[cfg(any(windows,target_os="linux"))]
+            if let Some(id)=fresh_tor{
+                prepare_new_tor_tab(&app,id).await?;
+                confirm_tor_tab_exists(&app,id)?;
+                if let Some(tab)=app.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?
+                    .tabs.iter_mut().find(|t|t.id==id){tab.pending_chatgpt=pending;}
+                navigate_tab(&app,id,url,true)?;
+                notify(&app);
+                return Ok(json!({"ok":true,"tor":true,"tabId":id,
+                    "message":"Different site opened in a fresh isolated Tor tab."}));
+            }
             let id = {
                 let state=app.state::<Mutex<Browser>>();
                 let mut b=state.lock().map_err(|e|e.to_string())?;
@@ -10746,6 +10825,10 @@ fn main() {
             let smoke = std::env::args().any(|a| a == "--minternet-smoke");
             let turbo_smoke = std::env::args().any(|a| a == "--minternet-turbo-smoke");
             let tor_browser_smoke = std::env::args().any(|a| a == "--minternet-tor-browser-smoke");
+            #[cfg(any(windows,target_os="linux"))]
+            let tor_boundary_smoke=tor_boundary_probe::enabled();
+            #[cfg(not(any(windows,target_os="linux")))]
+            let tor_boundary_smoke=false;
             let auth_popup_smoke = std::env::args().any(|a| a == "--minternet-auth-popup-smoke");
             let autofill_smoke = std::env::args().any(|a| a == "--minternet-autofill-smoke");
             if autofill_smoke {
@@ -10871,6 +10954,54 @@ fn main() {
                                         name:"tor-browser-smoke-failure",value:String(error).slice(0,200)
                                       }).catch(()=>{});
                                     }
+                                  },800);
+                                "#);
+                            } else if tor_boundary_smoke{
+                                // Use the same trusted chrome command entry
+                                // points as real user actions. Only the exact
+                                // disposable hosted fixture can write proof.
+                                let _=view.eval(r#"
+                                  setTimeout(async()=>{
+                                    const invoke=window.__TAURI__.core.invoke;
+                                    const call=(name,value=null)=>invoke("browser_action",{name,value});
+                                    const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+                                    const source='https://example.com/?minternet-tor-isolation=1';
+                                    const step=async(stage)=>{
+                                      for(let i=0;i<180;i++){
+                                        const result=await call('tor-boundary-smoke-step',stage);
+                                        if(result?.ready)return result.tabId;
+                                        await pause(600);
+                                      }
+                                      throw Error('Tor fixture page did not become ready');
+                                    };
+                                    try{
+                                      await call('new');await call('navigate',source);
+                                      const regular=await step('regular-write');
+                                      await call('tor');await call('navigate',source);
+                                      const first=await step('first-write');
+                                      await call('tor');await call('navigate',source);
+                                      await step('second-write');
+                                      await call('activate',first);await step('first-read');
+                                      let choice;
+                                      const unsubscribe=await window.__TAURI__.event.listen('minternet:tor-site-boundary',event=>{
+                                        if(event.payload?.tabId===first)choice=event.payload;
+                                      });
+                                      await step('attempt-redirect');
+                                      for(let i=0;i<60&&!choice;i++)await pause(100);
+                                      unsubscribe();
+                                      if(!choice||choice.host!=='example.org')throw Error('Blocked site choice missing');
+                                      const button=document.getElementById('torBoundaryAction');
+                                      if(!button||button.hidden||!button.title.includes('example.org'))throw Error('Browser-owned choice is not visible');
+                                      await step('blocked');
+                                      // The button normally calls this exact
+                                      // native command after a trusted click.
+                                      await call('tor-open-blocked-site',{tabId:first,token:choice.token});
+                                      await step('fresh-site');
+                                      await call('navigate',source);await step('address-bar-fresh');
+                                      await call('tor-new-identity');await call('navigate',source);
+                                      await step('reset');await call('activate',regular);
+                                      await step('regular-read');
+                                    }catch{await call('tor-boundary-smoke-step','failure').catch(()=>{});}
                                   },800);
                                 "#);
                             } else if stability_smoke {

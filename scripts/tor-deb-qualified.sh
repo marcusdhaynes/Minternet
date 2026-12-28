@@ -50,6 +50,7 @@ marker="$work/tmp/minternet-version-$pid.txt"
 # The actual, exact package executable must pass every original Tor check.
 # Do not use the unbundled executable or any simulated probe.
 bash ../../scripts/tor-webview-qualified.sh "$candidate"
+bash ../../scripts/tor-boundary-qualified.sh "$candidate"
 [[ "$(sha256sum "$candidate" | cut -d' ' -f1)" = "$candidate_hash" ]] || { echo "Qualified launcher changed" >&2; exit 1; }
 [[ "$(sha256sum "$package" | cut -d' ' -f1)" = "$package_hash" ]] || { echo "Qualified archive changed" >&2; exit 1; }
 printf 'PASS: exact Debian archive %s and extracted launcher %s passed native Tor renderer qualification.\n' "$package_hash" "$candidate_hash" >> "$GITHUB_STEP_SUMMARY"
