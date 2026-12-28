@@ -326,20 +326,30 @@ fn reply(status:u8)->[u8;10]{[5,status,0,1,0,0,0,0,0,0]}
 pub fn safe_top_level(url:&tauri::Url)->bool{
     if !matches!(url.scheme(),"http"|"https")||url.host_str().is_none()||
        !url.username().is_empty()||url.password().is_some(){return false;}
-    let host=url.host_str().unwrap_or_default().trim_start_matches('[').trim_end_matches(']');
-    let lower=host.to_ascii_lowercase();
-    !host.parse::<std::net::IpAddr>().is_ok() &&
-    !lower.eq("localhost") && !lower.eq("loopback") &&
-    ![".localhost",".local",".lan",".internal",".home.arpa"].iter().any(|end|lower.ends_with(end))
+    valid_destination(url.host_str().unwrap_or_default())
 }
 
+// Use one validator at both the renderer boundary and SOCKS entry point.
+// Reject local/private names before Arti can disclose them to an exit, not
+// merely before a top-level navigation. Reject single-label, numeric and
+// malformed names including alternate IPv4 encodings (URL normalization).
 fn valid_destination(s:&str)->bool{
-    !s.is_empty() && s.len()<=253 && !s.contains('\0') && !s.contains('/')
-        && !s.chars().any(|c|c.is_whitespace())
-        && !s.starts_with('.') && !s.ends_with('.')
-        && !s.eq_ignore_ascii_case("localhost")
-        && !s.to_ascii_lowercase().ends_with(".localhost")
-        && !s.parse::<std::net::IpAddr>().is_ok()
+    if s.is_empty()||s.len()>253||!s.is_ascii()||s.ends_with('.')||
+        s.parse::<std::net::IpAddr>().is_ok(){return false;}
+    let lower=s.to_ascii_lowercase();
+    if !lower.contains('.')||[".localhost",".local",".lan",".internal",".home.arpa",
+        ".localdomain",".intranet",".corp",".home",".test",".invalid"].iter().any(|end|lower.ends_with(end)){
+        return false;
+    }
+    if lower.split('.').any(|label|label.is_empty()||label.len()>63||
+        label.starts_with('-')||label.ends_with('-')||
+        !label.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')){return false;}
+    // A hostname ending in a numeric label can be parsed as non-canonical
+    // IPv4 (e.g. decimal, hex, octal, or abbreviated address components).
+    let tail=lower.rsplit('.').next().unwrap_or_default();
+    if tail.bytes().all(|b|b.is_ascii_digit())||
+        (tail.starts_with("0x")&&tail[2..].bytes().all(|b|b.is_ascii_hexdigit())){return false;}
+    true
 }
 #[cfg(test)]
 mod tests {
@@ -356,13 +366,17 @@ mod tests {
         // Test complete pipelined IPv4, IPv6, invalid commands and numeric
         // textual domains without initializing Arti or making external calls.
         let mut ipv6=vec![5,1,0,4];ipv6.extend([0u8;15]);ipv6.push(1);ipv6.extend([0,80]);
-        let cases=vec![
+        let mut cases=vec![
             (vec![5,1,0,1,127,0,0,1,0,80],8),
             (ipv6,8),
             (vec![5,2,0,3,3,b'a',b'.',b'b',0,80],7),
             (vec![5,1,0,3,9,b'1',b'2',b'7',b'.',b'0',b'.',b'0',b'.',b'1',0,80],8),
             (vec![5,1,0,3,0,0,80],8),
         ];
+        for host in ["printer.local","router.home.arpa","intranet","0177.0.0.1","name..example"]{
+            let mut request=vec![5,1,0,3,host.len() as u8];
+            request.extend(host.as_bytes());request.extend([0,80]);cases.push((request,8));
+        }
         for (request,status) in cases{
             tokio::time::timeout(Duration::from_secs(5),async{
                 let listener=TcpListener::bind(("127.0.0.1",0)).await.unwrap();
@@ -385,14 +399,14 @@ mod tests {
     }
     #[test] fn reject_tor_local_or_numeric_top_level(){
         for input in ["https://localhost/","http://127.0.0.1:3000/","https://[::1]/",
-            "https://printer.local/","https://router.home.arpa/","https://loopback/"]{
+            "https://printer.local/","https://router.home.arpa/","https://loopback/","https://localhost./","https://0x7f.0.0.1/","https://intranet/","https://a.localdomain/"]{
             assert!(!safe_top_level(&tauri::Url::parse(input).unwrap()),"{input}");
         }
         assert!(safe_top_level(&tauri::Url::parse("https://example.org/").unwrap()));
         assert!(safe_top_level(&tauri::Url::parse("http://service.onion/").unwrap()));
     }
     #[test] fn reject_local_or_malformed_destinations(){
-        for host in ["localhost","secret.localhost","127.0.0.1","::1","", "example.org/other","host\nname",".invalid","invalid."]{
+        for host in ["localhost","secret.localhost","127.0.0.1","::1","", "example.org/other","host\nname",".invalid","invalid.","router.local","router.home.arpa","printer.lan","private.internal","node.localdomain","foo.intranet","foo.corp","foo.home","foo.invalid","foo.test","singlelabel","127.1","0x7f.0.0.1","0177.0.0.1","127.0.0.0x1","name..example","-bad.example","bad-.example","name:123.example"]{
             assert!(!valid_destination(host),"{host}");
         }
         for host in ["example.com","service.onion","xn--bcher-kva.example"]{

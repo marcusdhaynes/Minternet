@@ -39,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential \
-            curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+            curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth
       - name: Install local Tauri CLI
         working-directory: native/desktop
         run: npm install --no-fund --no-audit
@@ -71,6 +71,21 @@ jobs:
               exit 1
             fi
           done < files.txt
+      - name: Require Tor renderer proof before distributing Linux package
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: native/desktop
+        run: |
+          set -euo pipefail
+          package=$(find src-tauri/target/release/bundle/deb -type f -name '*.deb' -print -quit)
+          test -n "$package"
+          unpack="$RUNNER_TEMP/minternet-tor-candidate"
+          mkdir -p "$unpack"
+          dpkg-deb -x "$package" "$unpack"
+          candidate=$(find "$unpack/usr/bin" -type f -perm -u+x -print -quit)
+          test -n "$candidate"
+          test "$(sha256sum "$candidate" | cut -d" " -f1)" = "$(sha256sum src-tauri/target/release/minternet_native | cut -d" " -f1)"
+          bash ../../scripts/tor-webview-qualified.sh "$candidate"
       - uses: actions/upload-artifact@v4
         with:
           name: minternet-native-${{ matrix.label }}-${{ github.sha }}

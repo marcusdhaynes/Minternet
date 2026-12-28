@@ -4092,7 +4092,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
         // rejects IP-literal and localhost targets rather than forwarding.
         let proxy=tor_transport::proxy_url(id)?;
         builder.additional_browser_args(&format!(
-            "--proxy-server={} --proxy-bypass-list=<-loopback> --force-webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic --disable-background-networking --no-pings",proxy.as_str()))
+            "--proxy-server={} --proxy-bypass-list=<-loopback> --host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE 127.0.0.1\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic --disable-background-networking --no-pings",proxy.as_str()))
     }else{builder};
     let builder=if tor{
         builder.initialization_script_for_all_frames(include_str!("../../../../ui/tor-site-hardening.js"))
@@ -4296,6 +4296,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
             // prompt. A blanket Deny here permanently breaks getUserMedia.
             PermissionKind::Microphone | PermissionKind::Camera if tor =>
                 PermissionResponse::Deny,
+            _ if tor=>PermissionResponse::Deny,
             PermissionKind::Microphone | PermissionKind::Camera =>
                 PermissionResponse::Default,
             PermissionKind::Other => PermissionResponse::Default,
@@ -4593,7 +4594,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                 if matches!(event.event(), PageLoadEvent::Finished) {
                     media_devices::apply(&for_load,id,event.url().as_str(),private);
                     popup_blocker::apply_overlay(&view,&popup_blocker::policy(&for_load),event.url().as_str());
-                    #[cfg(windows)]
+                    #[cfg(any(windows,target_os="linux"))]
                     if tor && std::env::args().any(|a|a=="--minternet-tor-browser-smoke")
                         && event.url().scheme()=="https"
                         && event.url().host_str()==Some("check.torproject.org")
@@ -4613,10 +4614,10 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                             for attempt in 0..5{
                                 std::thread::sleep(Duration::from_millis(600));
                                 let handle=app.clone();
-                                let label=label.clone();
+                                let probe_label=label.clone();
                                 let (sender,reader)=std::sync::mpsc::sync_channel(1);
                                 let _=app.run_on_main_thread(move||{
-                                    if let Some(site)=handle.get_webview(&label){
+                                    if let Some(site)=handle.get_webview(&probe_label){
                                         let _=site.eval_with_callback(r#"(()=>{
                                             if(location.protocol!=='https:'||location.host!=='check.torproject.org'||location.pathname!=='/api/ip')return 12;
                                             const raw=(document.body?.innerText||document.documentElement?.textContent||'').trim();
@@ -4635,8 +4636,63 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                                 });
                                 let proof=reader.recv_timeout(Duration::from_secs(4)).unwrap_or(13);
                                 if proof==3{
+                                    // Synthetic CI-only loopback listener. A raw
+                                    // accepted TCP connection is failure even
+                                    // if TLS/HTTP/CORS would eventually reject.
+                                    // No user network or local service is used.
+                                    let canary=match std::net::TcpListener::bind(("127.0.0.1",0)){
+                                        Ok(l)=>l,Err(_)=>{
+                                            let _=std::fs::write(&failure,"Tor loopback fixture bind failed");return;
+                                        }
+                                    };
+                                    if canary.set_nonblocking(true).is_err(){
+                                        let _=std::fs::write(&failure,"Tor loopback fixture setup failed");return;
+                                    }
+                                    let port=match canary.local_addr(){Ok(a)=>a.port(),Err(_)=>return};
+                                    let script=r#"(()=>{
+                                        if(typeof navigator.mediaDevices!=='undefined'||typeof navigator.geolocation!=='undefined'||
+                                            typeof navigator.credentials!=='undefined'||typeof WebTransport!=='undefined')return false;
+                                        const port=__CANARY_PORT__;
+                                        // Initiate ordinary subresource, fetch and
+                                        // WebSocket connections; never use a
+                                        // person's saved files, data or services.
+                                        for(const host of ['127.0.0.1','localhost','127.1']){
+                                            const root='https://'+host+':'+port+'/';
+                                            const img=document.createElement('img');
+                                            img.src=root+'minternet-tor-image';document.body.append(img);
+                                            fetch(root+'minternet-tor-fetch',{mode:'no-cors'}).catch(()=>{});
+                                            try{new WebSocket('wss://'+host+':'+port+'/minternet-tor-websocket');}catch{}
+                                        }
+                                        return true;
+                                    })()"#.replace("__CANARY_PORT__",&port.to_string());
+                                    let handle=app.clone();
+                                    let view_label=label.clone();
+                                    let (sent,received)=std::sync::mpsc::sync_channel(1);
+                                    let _=app.run_on_main_thread(move||{
+                                        if let Some(site)=handle.get_webview(&view_label){
+                                            let _=site.eval_with_callback(&script,move|value|{
+                                                let _=sent.send(value.trim()=="true");
+                                            });
+                                        }
+                                    });
+                                    if received.recv_timeout(Duration::from_secs(5))!=Ok(true){
+                                        let _=std::fs::write(&failure,"Tor sensitive APIs or loopback fixture did not qualify");return;
+                                    }
+                                    for _ in 0..50{
+                                        match canary.accept(){
+                                            Ok((_socket,_peer))=>{
+                                                let _=std::fs::write(&failure,"Tor renderer connected directly to synthetic loopback canary");return;
+                                            }
+                                            Err(error) if error.kind()==std::io::ErrorKind::WouldBlock=>{},
+                                            Err(_)=>{
+                                                let _=std::fs::write(&failure,"Tor loopback canary observation failed");return;
+                                            }
+                                        }
+                                        std::thread::sleep(Duration::from_millis(100));
+                                    }
                                     let _=std::fs::write(&marker,
-                                        "PASS: real WebView2 Tor exit confirmed; WebRTC constructor blocked");
+                                        if cfg!(windows){"PASS: real WebView2 Tor exit confirmed; WebRTC constructor and sensitive APIs blocked; synthetic loopback canary observed zero connections"}
+                                        else{"PASS: real WebKitGTK Tor exit confirmed; WebRTC constructor and sensitive APIs blocked; synthetic loopback canary observed zero connections"});
                                     return;
                                 }
                                 // Retry only a missing/unparseable JSON body,

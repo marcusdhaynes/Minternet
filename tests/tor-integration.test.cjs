@@ -263,3 +263,41 @@ test('Explicit Tor browser verdict separates a missing body from a negative exit
  assert.equal(probe('{"IsTor":"true"}'),11);
  assert.equal(probe('{"IsTor":true}',false,'example.com'),12);
 });
+
+test('Tor blocks privileged navigator prototype getters and legacy methods without modifying other renderer contexts',async()=>{
+ const vm=require('node:vm');
+ const script=source('ui/tor-site-hardening.js');
+ const sandbox=vm.createContext({DOMException,Promise});
+ const proof=vm.runInContext(`(()=>{
+   class MediaDevices { getUserMedia(){return 'camera'} getDisplayMedia(){return 'screen'} enumerateDevices(){return ['device']} }
+   class Navigator { get mediaDevices(){return this.media} get geolocation(){return 'location'} get credentials(){return 'token'} get usb(){return 'device'} getUserMedia(){return 'legacy'} }
+   const navigator=new Navigator();navigator.media=new MediaDevices();
+   const context={navigator,window:{RTCPeerConnection:function(){},WebTransport:function(){}}};
+   return {context,Navigator,MediaDevices};
+ })()`,sandbox);
+ assert.equal(proof.context.navigator.geolocation,'location');
+ sandbox.navigator=proof.context.navigator;sandbox.window=proof.context.window;
+ vm.runInContext(script,sandbox);
+ assert.equal(sandbox.window.RTCPeerConnection,undefined);
+ assert.equal(sandbox.window.WebTransport,undefined);
+ for(const key of ['mediaDevices','geolocation','credentials','usb','getUserMedia']){
+   assert.equal(sandbox.navigator[key],undefined);
+   const descriptor=Object.getOwnPropertyDescriptor(proof.Navigator.prototype,key);
+   assert.equal(descriptor.value,undefined);
+   assert.equal(descriptor.configurable,false);
+ }
+ await assert.rejects(proof.MediaDevices.prototype.getUserMedia(),e=>e.name==='NotAllowedError');
+});
+test('Tor has DNS resolver fail-closed policy, all native permission denial, and independent actual renderer canaries',()=>{
+ assert.match(native,/--host-resolver-rules=.*MAP \* ~NOTFOUND, EXCLUDE 127\.0\.0\.1/);
+ assert.match(native,/_ if tor=>PermissionResponse::Deny/);
+ assert.match(transport,/valid_destination\(url\.host_str\(\)\.unwrap_or_default\(\)\)/);
+ assert.match(transport,/\.home\.arpa/);
+ assert.match(native,/Tor renderer connected directly to synthetic loopback canary/);
+ const workflow=source('.github/workflows/tor-live-security.yml');
+ assert.match(source('scripts/tor-webview-qualified.sh'),/real WebKitGTK Tor exit confirmed/);
+ assert.match(workflow,/tor-webview-qualified\.sh/);
+ assert.match(source('.github/workflows/native-unix.yml'),/Require Tor renderer proof/);
+ assert.match(source('.github/workflows/native-windows.yml'),/Require real Tor renderer safety proof/);
+ assert.match(workflow,/synthetic loopback canary observed zero connections/);
+});
