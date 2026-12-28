@@ -181,7 +181,7 @@ pub fn proxy_url(id:u32)->Result<tauri::Url,String>{
 // For opt-in live security CI only: deliberately kill a SOCKS listener so
 // the subsequent recovery can be tested against an actual Tor client.
 pub fn interrupt_listener_for_smoke(id:u32)->Result<(),String>{
-    if !std::env::args().any(|arg|arg=="--minternet-tor-transport-smoke"){
+    if std::env::var("RUNNER_ENVIRONMENT").ok().as_deref()!=Some("github-hosted") || (!std::env::args().any(|arg|arg=="--minternet-tor-transport-smoke") && !super::tor_loss_probe::enabled()){
         return Err("Tor listener fault injection is restricted to CI smoke".into());
     }
     let proxy=proxies().lock().map_err(|e|e.to_string())?

@@ -43,6 +43,8 @@ mod tor_boundary_probe;
 mod tor_profile_cleanup;
 #[cfg(any(windows,target_os="linux"))]
 mod tor_live_probe;
+#[cfg(any(windows,target_os="linux"))]
+mod tor_loss_probe;
 use base64::Engine as _;
 use rand::{rngs::OsRng,RngCore};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -4612,7 +4614,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                     if !tor{media_devices::apply(&for_load,id,event.url().as_str(),private);}
                     popup_blocker::apply_overlay(&view,&popup_blocker::policy(&for_load),event.url().as_str());
                     #[cfg(any(windows,target_os="linux"))]
-                    if tor && std::env::args().any(|a|a=="--minternet-tor-browser-smoke")
+                    if tor && tor_loss_probe::enabled()
                         && event.url().scheme()=="https"
                         && event.url().host_str()==Some("check.torproject.org")
                         && event.url().path()=="/api/ip"
@@ -4707,9 +4709,14 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
                                         }
                                         std::thread::sleep(Duration::from_millis(100));
                                     }
+                                    match tor_loss_probe::proof(&app,&label,id){
+                                        Ok(false)=>return,
+                                        Err(error)=>{let _=std::fs::write(&failure,error);return;},
+                                        Ok(true)=>{}
+                                    }
                                     let _=std::fs::write(&marker,
-                                        if cfg!(windows){"PASS: real WebView2 Tor exit confirmed; WebRTC constructor and sensitive APIs blocked; synthetic loopback canary observed zero connections"}
-                                        else{"PASS: real WebKitGTK Tor exit confirmed; WebRTC constructor and sensitive APIs blocked; synthetic loopback canary observed zero connections"});
+                                        if cfg!(windows){"PASS: real WebView2 Tor exit confirmed; WebRTC constructor and sensitive APIs blocked; synthetic loopback canary observed zero connections; disconnected renderer rejected fresh fetch and zero canary connections; explicit reconnect authenticated Tor exit"}
+                                        else{"PASS: real WebKitGTK Tor exit confirmed; WebRTC constructor and sensitive APIs blocked; synthetic loopback canary observed zero connections; disconnected renderer rejected fresh fetch and zero canary connections; explicit reconnect authenticated Tor exit"});
                                     return;
                                 }
                                 // Retry only a missing/unparseable JSON body,
@@ -7061,8 +7068,8 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         {return Err("Tor unsupported".into());}
     }
     if name=="tor-browser-smoke-failure" {
-        if !std::env::args().any(|a|a=="--minternet-tor-browser-smoke"){
-            return Err("Tor WebView probe reporting is available in CI smoke only".into());
+        if webview.label()!="chrome" || std::env::var("RUNNER_ENVIRONMENT").ok().as_deref()!=Some("github-hosted") || !std::env::args().any(|a|a=="--minternet-tor-browser-smoke"){
+            return Err("Tor WebView probe reporting is available in hosted trusted-chrome smoke only".into());
         }
         let marker=std::env::temp_dir().join(format!(
             "minternet-tor-browser-{}.failed",std::process::id()));

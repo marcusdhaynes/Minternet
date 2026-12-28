@@ -372,3 +372,18 @@ test('Tor profile cleanup is app-owned, pid-scoped, conservative and never delet
  assert.match(close,/filter\(\|tab\|tab\.tor\)/);
  assert.match(close,/tor_transport::release\(&handle,id\)/);
 });
+
+test('actual packaged Tor browser must prove renderer fail-closed on listener loss then reconnect',()=>{
+ const loss=source('native/desktop/src-tauri/src/tor_loss_probe.rs');
+ assert.match(loss,/RUNNER_ENVIRONMENT/);
+ assert.match(loss,/ConnectionRefused/);
+ assert.match(loss,/cache:'no-store'/);
+ assert.match(loss,/redirect:'manual'/);
+ assert.match(loss,/timeout is not proof/);
+ assert.match(loss,/verdict!=\(if expect_online\{1\}else\{3\}\)/);
+ assert.match(loss,/canary.accept|l.accept/);
+ assert.match(loss,/name:'tor-reconnect'/);
+ for(const path of ['.github/workflows/native-windows.yml','.github/workflows/tor-live-security.yml','scripts/tor-webview-qualified.sh']){
+  assert.match(source(path),/disconnected renderer rejected fresh fetch and zero canary connections; explicit reconnect authenticated Tor exit/);
+ }
+});

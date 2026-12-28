@@ -7,6 +7,7 @@ on:
       - 'native/desktop/src-tauri/src/tor_transport.rs'
       - 'native/desktop/src-tauri/src/tor_profile_cleanup.rs'
       - 'native/desktop/src-tauri/src/tor_live_probe.rs'
+      - 'native/desktop/src-tauri/src/tor_loss_probe.rs'
       - 'native/desktop/src-tauri/src/tor_boundary_probe.rs'
       - 'scripts/tor-boundary-qualified.ps1'
       - 'scripts/tor-boundary-qualified.sh'
@@ -108,7 +109,7 @@ jobs:
             }
             if (!$ok) { throw "WebView2 did not prove its Tor exit and blocked WebRTC" }
             $proof=Get-Content $passed -Raw
-            if ($proof -notmatch "PASS: real WebView2 Tor exit confirmed" -or $proof -notmatch "synthetic loopback canary observed zero connections") {throw "Invalid Tor browser proof"}
+            if ($proof -notmatch "PASS: real WebView2 Tor exit confirmed" -or $proof -notmatch "synthetic loopback canary observed zero connections" -or $proof -notmatch "disconnected renderer rejected fresh fetch and zero canary connections; explicit reconnect authenticated Tor exit") {throw "Invalid Tor browser proof"}
             $dns=@(Get-DnsClientCache -ErrorAction Stop | Where-Object {$_.Entry -match '(^|\.)check\.torproject\.org$'})
             if ($dns.Count -gt 0) { throw "Tor check hostname appeared in Windows DNS cache: potential leak" }
             "PASS: Native WebView2 loaded IsTor=true; WebRTC and sensitive APIs absent; no check host in Windows DNS cache; synthetic loopback canary observed zero direct connections." >> $env:GITHUB_STEP_SUMMARY

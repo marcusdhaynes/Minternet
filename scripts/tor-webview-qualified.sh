@@ -18,6 +18,7 @@ timeout 330s xvfb-run -a bash -euc '
     if test -f "$passed"; then
       grep -F "PASS: real WebKitGTK Tor exit confirmed" "$passed"
       grep -F "synthetic loopback canary observed zero connections" "$passed"
+      grep -F "disconnected renderer rejected fresh fetch and zero canary connections; explicit reconnect authenticated Tor exit" "$passed"
       exit 0
     fi
     kill -0 "$pid" 2>/dev/null || { tail -n 30 "$RUNNER_TEMP/tor-linux-webview.log"; exit 1; }
