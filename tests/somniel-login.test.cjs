@@ -42,3 +42,18 @@ test('OAuth returns through the portal relay; native chrome never navigates away
   assert.match(login,/command\('new-url',CALLBACK\)/);
   assert.match(login,/exchangeCode\(code,pending\.verifier\)/);
 });
+
+
+test('owner consent is strictly hosted and opt-in, without modifying native auth or CSP',()=>{
+  assert.match(login,/const OWNER_CALLBACK='https:\/\/marcusdhaynes\.github\.io\/Minternet\/'/);
+  assert.match(login,/location.origin\+location.pathname===OWNER_CALLBACK&&window.top===window/);
+  assert.match(login,/if\(!ownerHere\(\)\)return Promise.resolve\(null\)/);
+  assert.match(login,/takeIntent\(provider,event\)===true/);
+  assert.match(login,/capture\(\{requested,provider,challenge\}\)===true/);
+  assert.match(login,/if\(captured&&provider==='custom:telegram'\)params.set\('owner_consent','1'\)/);
+  assert.ok(login.indexOf('await account.exchangeCode(code,pending.verifier)')<login.indexOf('await owner.afterPkce'));
+  assert.match(login,/await owner\?\.completeOwnerReturn\(incoming\)/);
+  assert.match(login,/if\(!config\)return null/);
+  assert.match(html,/form-action 'none'/);
+  assert.match(read('.github/workflows/pages.yml'),/form-action https:\/\/shellagram\.somniel\.com\/sso\/owner-from-app\/start/);
+});

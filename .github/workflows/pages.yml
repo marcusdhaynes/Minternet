@@ -46,6 +46,9 @@ jobs:
           s = s.replace(needle, '<script src="./preview-bridge.js" defer></script>\n  ' + needle)
           assert "frame-src 'none'" in s
           s = s.replace("frame-src 'none'", 'frame-src https:')
+          # Hosted preview only. Keep all native Chrome CSPs form-action 'none'.
+          assert "form-action 'none'" in s
+          s = s.replace("form-action 'none'", "form-action https://shellagram.somniel.com/sso/owner-from-app/start")
           s = s.replace('<link rel="stylesheet" href="./styles.css">', '<link rel="stylesheet" href="./styles.css">\n  <link rel="stylesheet" href="./preview.css">')
           p.write_text(s)
           PY
