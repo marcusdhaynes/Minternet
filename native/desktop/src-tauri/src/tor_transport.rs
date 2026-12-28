@@ -180,7 +180,7 @@ pub fn proxy_url(id:u32)->Result<tauri::Url,String>{
 
 // For opt-in live security CI only: deliberately kill a SOCKS listener so
 // the subsequent recovery can be tested against an actual Tor client.
-pub fn interrupt_listener_for_smoke(id:u32)->Result<(),String>{
+pub async fn interrupt_listener_for_smoke(id:u32)->Result<(),String>{
     if std::env::var("RUNNER_ENVIRONMENT").ok().as_deref()!=Some("github-hosted") || (!std::env::args().any(|arg|arg=="--minternet-tor-transport-smoke") && !super::tor_loss_probe::enabled()){
         return Err("Tor listener fault injection is restricted to CI smoke".into());
     }
@@ -188,7 +188,14 @@ pub fn interrupt_listener_for_smoke(id:u32)->Result<(),String>{
         .remove(&id).ok_or("No Tor listener to interrupt")?;
     let _=proxy.shutdown.send(true);
     proxy.task.abort();
-    Ok(())
+    // abort() schedules cancellation but does not synchronously drop a task's
+    // listener. Join it before claiming the injected loss actually occurred.
+    match tokio::time::timeout(Duration::from_secs(10),proxy.task).await{
+        Ok(Ok(()))=>Ok(()),
+        Ok(Err(error)) if error.is_cancelled()=>Ok(()),
+        Ok(Err(_))=>Err("Interrupted Tor listener task failed".into()),
+        Err(_)=>Err("Interrupted Tor listener task did not terminate".into()),
+    }
 }
 
 pub fn release(app:&tauri::AppHandle,id:u32){

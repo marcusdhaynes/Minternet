@@ -85,7 +85,7 @@ pub fn run()->Result<(),String>{
         }
         // Prove that an interrupted listener does not permanently strand
         // future Tor navigation; only the authenticated Arti transport returns.
-        super::tor_transport::interrupt_listener_for_smoke(SMOKE_ID)?;
+        super::tor_transport::interrupt_listener_for_smoke(SMOKE_ID).await?;
         if super::tor_transport::proxy_url(SMOKE_ID).is_ok(){
             return Err("Interrupted Tor listener unexpectedly remained available".into());
         }

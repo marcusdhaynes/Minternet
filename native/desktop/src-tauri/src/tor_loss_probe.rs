@@ -78,19 +78,24 @@ pub fn proof(app:&tauri::AppHandle,label:&str,id:u32)->Result<bool,String>{
         authenticated_fetch(app,label,true,None)?;
         let old=super::tor_transport::proxy_url(id)?;
         let port=old.port().ok_or("Missing old SOCKS port")?;
-        super::tor_transport::interrupt_listener_for_smoke(id)?;
+        tauri::async_runtime::block_on(super::tor_transport::interrupt_listener_for_smoke(id))?;
         if super::tor_transport::proxy_url(id).is_ok(){return Err("Interrupted SOCKS listener still registered".into());}
         // Confirm old TCP listener is actually gone, not merely removed
         // from the app map. No connection to any person's service is made.
         let addr=std::net::SocketAddr::from(([127,0,0,1],port));
         let mut refused=false;
-        for _ in 0..20{
-            match std::net::TcpStream::connect_timeout(&addr,Duration::from_millis(100)){
+        let mut last_error=String::new();
+        // Windows may report loopback refusal after a delay longer than
+        // 100 ms. Wait for an explicit refusal, never count a timeout.
+        for _ in 0..5{
+            match std::net::TcpStream::connect_timeout(&addr,Duration::from_secs(3)){
                 Err(e) if e.kind()==std::io::ErrorKind::ConnectionRefused=>{refused=true;break;},
-                _=>std::thread::sleep(Duration::from_millis(100))
+                Ok(_)=>return Err("Old Tor port accepted TCP after listener task terminated".into()),
+                Err(e)=>{last_error=format!("{:?} (OS {:?})",e.kind(),e.raw_os_error());}
             }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        if !refused{return Err("Actual old Tor listener did not stop".into());}
+        if !refused{return Err(format!("Actual old Tor listener did not prove TCP refusal; last error: {last_error}"));}
         let canary=std::net::TcpListener::bind(("127.0.0.1",0)).map_err(|_|"Loss fixture canary bind failed")?;
         canary.set_nonblocking(true).map_err(|_|"Loss fixture canary setup failed")?;
         authenticated_fetch(app,label,false,Some(&canary))?;
