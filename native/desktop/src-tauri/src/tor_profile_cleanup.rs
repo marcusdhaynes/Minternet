@@ -230,10 +230,18 @@ mod tests{
         let root=test_root();let other=test_root();let sentinel=other.join("must-survive");
         fs::write(&sentinel,b"keep").unwrap();
         let session=make(&root,1001);
-        let link=session.join("tab-1/junction");
-        let status=std::process::Command::new("cmd.exe").args(["/C","mklink","/J"])
-            .arg(&link).arg(&other).status().unwrap();
-        assert!(status.success(),"disposable junction fixture creation failed");
+        let link=session.join("tab-1").join("junction");
+        // Use PowerShell's structured Junction operation instead of cmd.exe
+        // parsing mixed separators as mklink switches. Only generated paths
+        // are supplied through environment variables; no path interpolation.
+        let output=std::process::Command::new("powershell.exe")
+            .args(["-NoProfile","-NonInteractive","-Command",
+                "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:MINTERNET_TEST_JUNCTION -Target $env:MINTERNET_TEST_TARGET | Out-Null"])
+            .env("MINTERNET_TEST_JUNCTION",&link).env("MINTERNET_TEST_TARGET",&other)
+            .output().unwrap();
+        assert!(output.status.success(),"disposable junction fixture creation failed: {}",String::from_utf8_lossy(&output.stderr));
+        assert!(!no_reparse(&fs::symlink_metadata(&link).unwrap()),"fixture must be a real Windows reparse point");
+        assert_eq!(fs::read(link.join("must-survive")).unwrap(),b"keep","junction must actually resolve to the external sentinel");
         assert!(cleanup_session(&session,1001,TAG).is_err());
         assert!(own_marker(&session,1001,TAG));assert!(sentinel.exists());
         fs::remove_dir(&link).unwrap();
