@@ -65,7 +65,7 @@ test('three independent pixel widths apply immediately and survive a restart',()
     ['--minternet-pinned-tab-padding','2px'],
     ['--minternet-supertab-gap','0px'],
     ['--minternet-supertab-padding','1px'],
-    ['--minternet-bookmark-item-gap','2px']
+    ['--minternet-bookmark-item-gap','0px']
   ]);
   const saved=JSON.parse(h.backing.get('minternet.tab-layout.v1'));
   assert.equal(saved.group,92);assert.equal(saved.regular,120);assert.equal(saved.pinned,42);
@@ -197,4 +197,55 @@ test('supertab gap and side padding persist and reset independently',()=>{
  assert.equal(fresh.values.get('--minternet-supertab-padding'),'1px');
 });
 
-test('bookmark item spacing applies live, persists, clamps, and resets',()=>{const h=harness();assert.equal(h.values.get('--minternet-bookmark-item-gap'),'2px');h.elements.bookmarkItemSpacing.value='12';h.elements.bookmarkItemSpacing.fire('input');assert.equal(h.values.get('--minternet-bookmark-item-gap'),'12px');const fresh=harness(h.backing);assert.equal(fresh.elements.bookmarkItemSpacing.value,'12');fresh.elements.bookmarkItemSpacing.value='100';fresh.elements.bookmarkItemSpacing.fire('change');assert.equal(fresh.values.get('--minternet-bookmark-item-gap'),'32px');fresh.elements.resetTabWidths.fire('click');assert.equal(fresh.values.get('--minternet-bookmark-item-gap'),'2px');assert.match(css,/bookmark-items\s*\{[^}]*gap:var\(--minternet-bookmark-item-gap,2px\)/);});
+test('bookmark item spacing defaults to touching, applies live, persists, clamps, and resets',()=>{
+ const h=harness();
+ assert.equal(h.elements.bookmarkItemSpacing.value,'0');
+ assert.equal(h.values.get('--minternet-bookmark-item-gap'),'0px');
+ h.elements.bookmarkItemSpacing.value='12';h.elements.bookmarkItemSpacing.fire('input');
+ assert.equal(h.values.get('--minternet-bookmark-item-gap'),'12px');
+ const fresh=harness(h.backing);
+ assert.equal(fresh.elements.bookmarkItemSpacing.value,'12');
+ fresh.elements.bookmarkItemSpacing.value='100';fresh.elements.bookmarkItemSpacing.fire('change');
+ assert.equal(fresh.values.get('--minternet-bookmark-item-gap'),'32px');
+ fresh.elements.bookmarkItemSpacing.value='0';fresh.elements.bookmarkItemSpacing.fire('input');
+ assert.equal(harness(h.backing).elements.bookmarkItemSpacing.value,'0');
+ fresh.elements.bookmarkItemSpacing.value='2';fresh.elements.bookmarkItemSpacing.fire('input');
+ assert.equal(harness(h.backing).elements.bookmarkItemSpacing.value,'2');
+ fresh.elements.resetTabWidths.fire('click');
+ assert.equal(fresh.values.get('--minternet-bookmark-item-gap'),'0px');
+ assert.equal(harness(h.backing).elements.bookmarkItemSpacing.value,'0');
+});
+
+test('old ineffective 2px default migrates without losing tab preferences or non-default bookmark gaps',()=>{
+ const key='minternet.tab-layout.v1';
+ const backing=new Map([[key,JSON.stringify({group:70,bookmarkGap:2,showAppIcon:false})]]);
+ const first=harness(backing);
+ assert.equal(first.elements.bookmarkItemSpacing.value,'0');
+ assert.equal(first.elements.groupTabWidth.value,'70');
+ assert.equal(first.elements.showTabBarAppIcon.checked,false);
+ backing.set(key,JSON.stringify({bookmarkGap:11}));
+ assert.equal(harness(backing).elements.bookmarkItemSpacing.value,'11');
+ backing.set(key,JSON.stringify({bookmarkGap:2,bookmarkSpacingVersion:2}));
+ assert.equal(harness(backing).elements.bookmarkItemSpacing.value,'2');
+});
+
+test('the winning bookmark shelf cascade respects spacing and has no hidden horizontal item padding',()=>{
+ const shelfRules=[...css.matchAll(/\.bookmark-bar \.bookmark-items\s*\{([^}]+)\}/g)];
+ assert.ok(shelfRules.length>=2);
+ for(const [,rule] of shelfRules)assert.match(rule,/gap:var\(--minternet-bookmark-item-gap,0px\)/);
+ assert.match(shelfRules.at(-1)[1],/gap:var\(--minternet-bookmark-item-gap,0px\)!important/);
+ assert.match(css,/\.bookmark-bar \.bookmark-item \{gap:2px;padding:0;/);
+ assert.match(css,/\.bookmark-bar \.bookmark-item\[data-bookmark-kind="folder"\]\{[^}]*padding:0;/);
+ assert.match(html,/id="bookmarkItemSpacing"[^>]*min="0"[^>]*value="0"/);
+});
+
+test('spacing changes synchronize between already-open windows',()=>{
+ const first=harness(),second=harness(first.backing);
+ first.elements.bookmarkItemSpacing.value='8';first.elements.bookmarkItemSpacing.fire('input');
+ second.listeners.storage({key:'minternet.tab-layout.v1'});
+ assert.equal(second.elements.bookmarkItemSpacing.value,'8');
+ assert.equal(second.values.get('--minternet-bookmark-item-gap'),'8px');
+ first.elements.bookmarkItemSpacing.value='0';first.elements.bookmarkItemSpacing.fire('input');
+ second.listeners.storage({key:'minternet.tab-layout.v1'});
+ assert.equal(second.values.get('--minternet-bookmark-item-gap'),'0px');
+});

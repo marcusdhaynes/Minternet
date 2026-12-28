@@ -9761,6 +9761,13 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                 if value.get("reorderVerified").and_then(Value::as_bool)!=Some(true){
                     return Err("Bookmark Bar folder drag reorder did not persist original folders".into());
                 }
+                if value.get("zeroSpacingVerified").and_then(Value::as_bool)!=Some(true)
+                    || value.get("positiveSpacingVerified").and_then(Value::as_bool)!=Some(true) {
+                    return Err("Live bookmark geometry did not match zero and positive Settings spacing".into());
+                }
+            } else if value.get("reopenedSpacingVerified").and_then(Value::as_bool)!=Some(true)
+                || value.get("reopenedZeroVerified").and_then(Value::as_bool)!=Some(true) {
+                return Err("Bookmark spacing did not survive portable app restart or restore touching mode".into());
             }
             let folders=value.get("items").and_then(Value::as_array).ok_or("Bookmark data missing")?;
             let bar=folders.iter().find(|x|
@@ -9800,7 +9807,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             }
             let marker = std::env::temp_dir()
                 .join(format!("minternet-bookmarks-{}.ok", std::process::id()));
-            std::fs::write(marker, "Bookmark Bar and nested unnamed folders saved")
+            std::fs::write(marker, "Bookmark Bar, nested unnamed folders and rendered spacing verified")
                 .map_err(|e| e.to_string())?;
             return Ok(json!({"ok":true}));
         }
@@ -11212,7 +11219,33 @@ fn main() {
                                         && !!window.MinternetBookmarks.find(after,root.id)
                                           ?.children?.find(n=>n.icon==='🪐');
                                     }
+                                    // Measure actual rendered bookmark button bounds; a CSS
+                                    // variable alone does not prove the winning cascade.
+                                    const spacing=$('bookmarkItemSpacing');
+                                    const matchesGap=px=>{
+                                      const items=[...$('bookmarkItems').querySelectorAll(':scope > .bookmark-item')];
+                                      return items.length>=2&&getComputedStyle($('bookmarkItems')).columnGap===px+'px'&&
+                                        items.every((item,i)=>{
+                                          const rect=item.getBoundingClientRect(),style=getComputedStyle(item);
+                                          return rect.width>0&&style.paddingLeft==='0px'&&style.paddingRight==='0px'&&
+                                            (!i||Math.abs(rect.left-items[i-1].getBoundingClientRect().right-px)<0.5);
+                                        });
+                                    };
+                                    const setSpacing=value=>{
+                                      spacing.value=String(value);
+                                      spacing.dispatchEvent(new Event('input',{bubbles:true}));
+                                      spacing.dispatchEvent(new Event('change',{bubbles:true}));
+                                    };
+                                    const defaultSpacingVerified=spacing.value==='0'&&matchesGap(0);
+                                    setSpacing(7);
+                                    const positiveSpacingVerified=matchesGap(7);
+                                    setSpacing(0);
+                                    const zeroSpacingVerified=defaultSpacingVerified&&matchesGap(0);
+                                    // Persist a nonzero choice to prove hydration after restart.
+                                    setSpacing(7);
                                     const state = JSON.parse(localStorage.getItem('minternet.bookmark-tree.v1'));
+                                    state.zeroSpacingVerified=zeroSpacingVerified;
+                                    state.positiveSpacingVerified=positiveSpacingVerified;
                                     state.reorderVerified=reorderVerified;
                                     state.settingsKeepBookmarks=settingsKeepBookmarks;
                                     state.secretOnlyInManager=secretOnlyInManager;
@@ -11224,7 +11257,24 @@ fn main() {
                                   setTimeout(async () => {
                                     const saved = localStorage.getItem('minternet.bookmark-tree.v1');
                                     if (!saved) return;
-                                    await window.minternet?.command('bookmarks-smoke-proof', JSON.parse(saved));
+                                    const $=id=>document.getElementById(id);
+                                    const spacing=$('bookmarkItemSpacing');
+                                    const matchesGap=px=>{
+                                      const items=[...$('bookmarkItems').querySelectorAll(':scope > .bookmark-item')];
+                                      return items.length>=2&&getComputedStyle($('bookmarkItems')).columnGap===px+'px'&&
+                                        items.every((item,i)=>{
+                                          const rect=item.getBoundingClientRect(),style=getComputedStyle(item);
+                                          return rect.width>0&&style.paddingLeft==='0px'&&style.paddingRight==='0px'&&
+                                            (!i||Math.abs(rect.left-items[i-1].getBoundingClientRect().right-px)<0.5);
+                                        });
+                                    };
+                                    const state=JSON.parse(saved);
+                                    state.reopenedSpacingVerified=spacing.value==='7'&&matchesGap(7);
+                                    spacing.value='0';
+                                    spacing.dispatchEvent(new Event('input',{bubbles:true}));
+                                    spacing.dispatchEvent(new Event('change',{bubbles:true}));
+                                    state.reopenedZeroVerified=matchesGap(0);
+                                    await window.minternet?.command('bookmarks-smoke-proof', state);
                                   }, 550);
                                 "#);
                             } else if pin_smoke {
@@ -11288,7 +11338,7 @@ fn main() {
                                       torOnly:visible($('tor'))&&!$('private')&&!document.querySelector('.mode-text'),
                                       footerRemoved:!document.querySelector('.statusbar'),
                                       folderSaveRemoved:!$('bookmarkFolderPage'),
-                                      compactBookmarks:getComputedStyle($('bookmarkItems')).columnGap==='0px',
+                                      compactBookmarks:getComputedStyle($('bookmarkItems')).columnGap===window.minternetTabLayout?.get().bookmarkGap+'px',
                                       searchSetting:$('defaultSearchEngine')?.value==='google'&&!!window.minternetSearch
                                     };
                                     // Regression: double-click the empty RIGHT side of the

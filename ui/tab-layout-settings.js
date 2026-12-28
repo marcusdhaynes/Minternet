@@ -4,7 +4,7 @@
 (() => {
   const root=document.documentElement;
   const key='minternet.tab-layout.v1';
-  const defaults={group:56,regular:38,pinned:27,groupPadding:5,regularPadding:2,pinnedPadding:2,supertabGap:0,supertabPadding:1,bookmarkGap:2,showAppIcon:true};
+  const defaults={group:56,regular:38,pinned:27,groupPadding:5,regularPadding:2,pinnedPadding:2,supertabGap:0,supertabPadding:1,bookmarkGap:0,showAppIcon:true};
   const specs=[
     {id:'groupTabWidth',key:'group',css:'--minternet-group-tab-width',min:32,max:320},
     {id:'regularTabWidth',key:'regular',css:'--minternet-regular-tab-width',min:32,max:320},
@@ -26,6 +26,11 @@
     for(const spec of specs){
       if(usable(saved[spec.key],spec))result[spec.key]=saved[spec.key];
     }
+    // Older builds seeded an ineffective 2px bookmark default (the CSS
+    // overrode it). Migrate that legacy value to the new touching default,
+    // but preserve a deliberately chosen non-default spacing. The marker
+    // distinguishes future deliberate 2px settings from old seeded values.
+    if(saved.bookmarkSpacingVersion!==2&&saved.bookmarkGap===2)result.bookmarkGap=defaults.bookmarkGap;
     if(typeof saved.showAppIcon==='boolean')result.showAppIcon=saved.showAppIcon;
     return result;
   }
@@ -36,7 +41,7 @@
     root.classList.toggle('minternet-app-icon-hidden',!current.showAppIcon);
   }
   function save(){
-    try{localStorage.setItem(key,JSON.stringify(current));}catch{
+    try{localStorage.setItem(key,JSON.stringify({...current,bookmarkSpacingVersion:2}));}catch{
       // Still apply this session's settings when storage is unavailable.
     }
   }

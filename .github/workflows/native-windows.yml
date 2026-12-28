@@ -920,7 +920,7 @@ jobs:
             if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
             Remove-Item $warm,$site -ErrorAction SilentlyContinue
           }
-      - name: Verify Bookmark Bar, Settings and nested folder persistence through UI
+      - name: Verify Bookmark Bar, Settings spacing and nested folder persistence through UI
         shell: pwsh
         run: |
           $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
@@ -934,8 +934,8 @@ jobs:
               if ($p.HasExited) { throw "Minternet exited during bookmark UI smoke test" }
               if (Test-Path $proof) { $ok = $true; break }
             }
-            if (!$ok) { throw "Nested bookmark folders or toolbar visibility failed" }
-            "PASS: bookmark settings, unnamed emoji folders, nested folders and local persistence." >> $env:GITHUB_STEP_SUMMARY
+            if (!$ok) { throw "Nested bookmark folders, toolbar visibility or actual zero/nonzero bookmark spacing failed" }
+            "PASS: bookmark settings, actual touching and 7px geometry, unnamed emoji folders, nested folders and local persistence." >> $env:GITHUB_STEP_SUMMARY
           } finally {
             if (!$p.HasExited) {
               $null = $p.CloseMainWindow()
@@ -944,7 +944,7 @@ jobs:
             }
             Remove-Item $proof -Force -ErrorAction SilentlyContinue
           }
-      - name: Verify bookmark tree survives restarting portable Minternet
+      - name: Verify bookmark tree and spacing survive restarting portable Minternet
         shell: pwsh
         run: |
           $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
@@ -958,10 +958,14 @@ jobs:
               if ($p.HasExited) { throw "Minternet exited during bookmark persistence check" }
               if (Test-Path $proof) { $ok = $true; break }
             }
-            if (!$ok) { throw "Bookmark data was not retained after application restart" }
-            "PASS: bookmark tree survives portable EXE restart." >> $env:GITHUB_STEP_SUMMARY
+            if (!$ok) { throw "Bookmark data or selected spacing was not retained after application restart" }
+            "PASS: bookmark tree and actual 7px spacing survive portable EXE restart; 0px restored." >> $env:GITHUB_STEP_SUMMARY
           } finally {
-            if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
+            if (!$p.HasExited) {
+              $null = $p.CloseMainWindow()
+              $null = $p.WaitForExit(6000)
+              if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
+            }
             Remove-Item $proof -Force -ErrorAction SilentlyContinue
           }
       - name: Verify native anchored folders, cascading submenus and group eye toggles
