@@ -107,13 +107,15 @@ test('16. The WebView2 Tor proxy explicitly removes Chromium implicit loopback b
 test('17. Tor tabs use process-specific ephemeral WebView profiles',()=>{
  assert.match(transport,/static SESSION_TAG:/);
  assert.match(transport,/OsRng\.fill_bytes\(&mut random\)/);
- assert.match(transport,/join\(format!\("session-\{\}",session_tag\(\)\)\)/);
+ assert.match(transport,/ensure_profile\(&root,std::process::id\(\),session_tag\(\),id\)/);
+ assert.match(source('native/desktop/src-tauri/src/tor_profile_cleanup.rs'),/session-\{pid\}-\{tag\}/);
  assert.match(transport,/cleanup_profile\(app,id\)/);
 });
 test('18. Closing Tor tab disconnects streams and best-effort cleans the profile',()=>{
  assert.match(transport,/proxy\.shutdown\.send\(true\)/);
  assert.match(transport,/session_shutdown\.changed\(\)\.await/);
- assert.match(transport,/remove_dir_all\(&path\)/);
+ assert.match(transport,/tor_profile_cleanup::cleanup_tab\(&root,pid,&tag,id\)/);
+ assert.match(source('native/desktop/src-tauri/src/tor_profile_cleanup.rs'),/fs::remove_dir_all\(path\)/);
 });
 test('19. Tor document-start script disables potentially identifying WebRTC and privileged APIs',()=>{
  assert.match(native,/tor-site-hardening\.js/);
@@ -349,4 +351,24 @@ test('native release gates require real cookie/local/session isolation and delib
  assert.match(source('scripts/tor-deb-qualified.sh'),/tor-webview-qualified\.sh "\$candidate"\nbash \.\.\/\.\.\/scripts\/tor-boundary-qualified\.sh "\$candidate"\n\[\[ "\$\(sha256sum "\$candidate"/);
  assert.match(source('.github/workflows/tor-live-security.yml'),/scripts\/tor-boundary-qualified\.sh/);
  assert.match(probe,/RUNNER_ENVIRONMENT/);
+});
+
+test('Tor profile cleanup is app-owned, pid-scoped, conservative and never deletes legacy or normal profiles',()=>{
+ const cleanup=source('native/desktop/src-tauri/src/tor_profile_cleanup.rs');
+ assert.match(cleanup,/const MARKER:&str="\.minternet-tor-ephemeral-v1"/);
+ assert.match(cleanup,/session-\{pid\}-\{tag\}/);
+ assert.match(cleanup,/if pid==current\|\|live\(pid\)/);
+ assert.match(cleanup,/metadata\.file_type\(\)\.is_file\(\)/);
+ assert.match(cleanup,/if !tab_name\(name\)\|\|!directory/);
+ assert.match(cleanup,/metadata\.file_attributes\(\)&0x400==0/);
+ assert.match(cleanup,/windows_junction_is_not_followed_or_deleted_as_owned_profile/);
+ assert.ok(cleanup.indexOf('for tab in tabs{remove(&tab)?;}')<cleanup.indexOf('fs::remove_file(session.join(MARKER))'));
+ assert.match(cleanup,/actual_process_exit_and_crash_recovery_leave_ordinary_data_intact/);
+ assert.match(cleanup,/actual_windows_file_lock_keeps_owner_marker_until_unlocked/);
+ assert.match(cleanup,/top_level_symlink_is_retained_and_nested_symlink_never_deletes_target/);
+ assert.match(transport,/try_exists\(\)\.unwrap_or\(true\)/);
+ assert.match(native,/tor_transport::cleanup_dead_profiles\(app.handle\(\)\)/);
+ const close=native.slice(native.indexOf('tauri::WindowEvent::CloseRequested { .. }'),native.indexOf('tauri::WindowEvent::Focused(true)',native.indexOf('tauri::WindowEvent::CloseRequested { .. }')));
+ assert.match(close,/filter\(\|tab\|tab\.tor\)/);
+ assert.match(close,/tor_transport::release\(&handle,id\)/);
 });

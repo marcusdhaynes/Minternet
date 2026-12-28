@@ -40,6 +40,8 @@ mod tor_transport;
 #[cfg(any(windows,target_os="linux"))]
 mod tor_boundary_probe;
 #[cfg(any(windows,target_os="linux"))]
+mod tor_profile_cleanup;
+#[cfg(any(windows,target_os="linux"))]
 mod tor_live_probe;
 use base64::Engine as _;
 use rand::{rngs::OsRng,RngCore};
@@ -10738,6 +10740,11 @@ fn main() {
             if let Ok(folder)=app.path().app_data_dir(){
                 let _=std::fs::remove_file(folder.join("privacy-shield.v1.json"));
             }
+            // Recover only app-owned Tor ephemeral sessions from certainly
+            // dead prior processes. Never touch ordinary or unidentified
+            // legacy profiles; run once before native WebViews are created.
+            #[cfg(any(windows,target_os="linux"))]
+            tor_transport::cleanup_dead_profiles(app.handle());
             media_devices::load(app.handle());
             popup_blocker::load(app.handle());
             let preferences=load_preferences(app.handle());
@@ -11433,6 +11440,15 @@ fn main() {
                         SESSION_CLOSING.store(true,Ordering::Release);
                         refresh_session_urls(&handle);
                         let _=save_session(&handle);
+                        // Explicitly terminate the private Tor transport on
+                        // graceful application close. Profile removal retries
+                        // after WebView2 unlocks files or on the next launch.
+                        #[cfg(any(windows,target_os="linux"))]
+                        {
+                            let ids=handle.state::<Mutex<Browser>>().lock().map(|b|b.tabs.iter()
+                                .filter(|tab|tab.tor).map(|tab|tab.id).collect::<Vec<_>>()).unwrap_or_default();
+                            for id in ids{tor_transport::release(&handle,id);}
+                        }
                         if !is_spawned_browser_window(){
                             clear_crash_guard(&handle);
                         }

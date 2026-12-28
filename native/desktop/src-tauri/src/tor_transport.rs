@@ -31,6 +31,7 @@ static CLIENT_POWER_GATE: Mutex<()> = Mutex::new(());
 static PREPARE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PROXIES: OnceLock<Mutex<HashMap<u32,TabProxy>>> = OnceLock::new();
 static SESSION_TAG: OnceLock<String> = OnceLock::new();
+static PROFILE_GATE:Mutex<()>=Mutex::new(());
 // Each Tor tab is locked to one canonical top-level hostname. This map
 // outlives a failed SOCKS listener so reconnect cannot relax the boundary.
 // No site hostnames are persisted or included in status/log output.
@@ -104,27 +105,51 @@ fn session_tag()->&'static str{
 }
 
 /// Separate browser-profile storage for every Tor tab AND application instance.
-/// An unrelated Minternet process must never reuse another process's cache.
-pub fn profile_dir(app:&tauri::AppHandle,id:u32)->Result<PathBuf,String>{
-    Ok(app.path().app_local_data_dir().map_err(|e|e.to_string())?
-        .join("tor-ephemeral-profiles")
-        .join(format!("session-{}",session_tag()))
-        .join(format!("tab-{id}")))
+/// Ownership is recorded before giving any path to the native renderer.
+fn profile_root(app:&tauri::AppHandle)->Result<PathBuf,String>{
+    Ok(app.path().app_local_data_dir().map_err(|e|e.to_string())?.join("tor-ephemeral-profiles"))
 }
-
+fn profile_path(app:&tauri::AppHandle,id:u32)->Result<PathBuf,String>{
+    let root=profile_root(app)?;
+    Ok(super::tor_profile_cleanup::profile_path(&root,std::process::id(),session_tag(),id))
+}
+pub fn profile_dir(app:&tauri::AppHandle,id:u32)->Result<PathBuf,String>{
+    let root=profile_root(app)?;
+    let _gate=PROFILE_GATE.lock().map_err(|_|"Tor profile ownership unavailable")?;
+    super::tor_profile_cleanup::ensure_profile(&root,std::process::id(),session_tag(),id)
+        .map_err(|_|"Could not establish isolated Tor profile ownership".into())
+}
+pub fn cleanup_dead_profiles(app:&tauri::AppHandle){
+    let Ok(root)=profile_root(app)else{return;};
+    // PID reuse or an unqueryable process means retain. On Linux use
+    // try_exists to distinguish inaccessible owner process state from death.
+    let owner_alive=|pid:u32|{
+        #[cfg(windows)]
+        {super::session_lifecycle::is_running(pid)}
+        #[cfg(target_os="linux")]
+        {std::path::Path::new(&format!("/proc/{pid}")).try_exists().unwrap_or(true)}
+    };
+    let pid=std::process::id();
+    // Potentially large, locked renderer caches must not block the browser's
+    // first paint. Session paths are process-isolated, so this worker never
+    // touches the new instance's profile.
+    std::thread::spawn(move||{let _=super::tor_profile_cleanup::cleanup_dead(&root,pid,owner_alive);});
+}
 fn cleanup_profile(app:&tauri::AppHandle,id:u32){
-    let Ok(path)=profile_dir(app,id) else{return};
-    // WebView2 may still be releasing profile files. Best-effort deletion,
-    // not an anti-forensic guarantee, never touches ordinary browser storage.
+    let Ok(root)=profile_root(app)else{return;};
+    let pid=std::process::id();
+    let tag=session_tag().to_owned();
+    if !std::fs::symlink_metadata(super::tor_profile_cleanup::profile_path(&root,pid,&tag,id))
+        .ok().is_some_and(|m|m.file_type().is_dir()){return;}
+    // WebView2 may still be releasing profile files. The owner marker remains
+    // even when deletion fails; no ordinary browser data is ever removed.
     std::thread::spawn(move||{
         for _ in 0..8{
-            if !path.exists(){break;}
-            if std::fs::remove_dir_all(&path).is_ok(){break;}
+            if super::tor_profile_cleanup::cleanup_tab(&root,pid,&tag,id).is_ok(){break;}
             std::thread::sleep(Duration::from_millis(350));
         }
     });
 }
-
 
 fn proxies() -> &'static Mutex<HashMap<u32,TabProxy>> {
     PROXIES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -180,7 +205,7 @@ pub fn release(app:&tauri::AppHandle,id:u32){
         }
     }
     if removed{cleanup_profile(app,id);}
-    else if SESSION_TAG.get().is_some()&&profile_dir(app,id).is_ok_and(|path|path.exists()){cleanup_profile(app,id);}
+    else if SESSION_TAG.get().is_some()&&profile_path(app,id).is_ok_and(|path|path.exists()){cleanup_profile(app,id);}
     sleep_if_idle();
 }
 
