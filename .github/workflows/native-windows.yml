@@ -511,6 +511,7 @@ jobs:
           }
       - name: Verify trusted popup intent rejects visually hidden controls without changing clicks
         shell: pwsh
+        working-directory: .
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
