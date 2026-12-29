@@ -1,0 +1,121 @@
+import os,pathlib,tempfile,hashlib,json,zipfile,subprocess,time
+if os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted" or os.environ.get("GITHUB_REF")!="refs/heads/muse-exact-cws-install-proof-20261229":raise SystemExit("disposable test only")
+ROOT=pathlib.Path(tempfile.mkdtemp(prefix="muse-cws-exact-",dir=os.environ["RUNNER_TEMP"]))
+art=pathlib.Path(os.environ["RUNNER_TEMP"])/"muse-candidate-artifact"
+mext=art/"MuseWorkspace-candidate.mext";componentzip=art/"MuseWorkspace-engine-156.0.35-candidate.zip"
+def sha256(file):
+    with open(file,"rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+assert sha256(mext)=="f5de6e4b9bc2915c8cea554dc5864fc852eef44a896d5f86cbb15dc1deba4f31"
+assert sha256(componentzip)=="9d6818d0365ae8a18f4abae7da6d11a31209dbbd4aeeea5720da7c47186eed00"
+print("Verified exact candidate artifact digest from successful lifecycle qualification",flush=True)
+# Exercise exactly the packaged launcher, never the user's installed browser.
+extract=ROOT/"mext";extract.mkdir()
+with zipfile.ZipFile(mext) as z:z.extractall(extract)
+lp=extract/"native/muse_workspace_launcher.exe"
+manifest=json.loads((extract/"manifest.json").read_text());assert sha256(lp)==manifest["minternet"]["nativeCompanion"]["sha256"]
+import ctypes, ctypes.wintypes as wt, winreg
+user32=ctypes.WinDLL("user32",use_last_error=True)
+kernel32=ctypes.WinDLL("kernel32",use_last_error=True)
+user32.EnumWindows.argtypes=[ctypes.WINFUNCTYPE(wt.BOOL,wt.HWND,wt.LPARAM),wt.LPARAM]
+user32.GetWindowThreadProcessId.argtypes=[wt.HWND,ctypes.POINTER(wt.DWORD)]
+user32.IsWindowVisible.argtypes=[wt.HWND]
+kernel32.OpenProcess.argtypes=[wt.DWORD,wt.BOOL,wt.DWORD];kernel32.OpenProcess.restype=wt.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes=[wt.HANDLE,wt.DWORD,wt.LPWSTR,ctypes.POINTER(wt.DWORD)]
+kernel32.CloseHandle.argtypes=[wt.HANDLE]
+def workspace_windows():
+    results=[]
+    @ctypes.WINFUNCTYPE(wt.BOOL,wt.HWND,wt.LPARAM)
+    def cb(w,_):
+        if not user32.IsWindowVisible(w):return True
+        pid=wt.DWORD();user32.GetWindowThreadProcessId(w,ctypes.byref(pid))
+        h=kernel32.OpenProcess(0x1000,False,pid.value)
+        if h:
+            try:
+                s=ctypes.create_unicode_buffer(4096);n=wt.DWORD(len(s))
+                if kernel32.QueryFullProcessImageNameW(h,0,s,ctypes.byref(n)) and s.value.lower().endswith("\\minternet_muse_workspace.exe"):results.append((w,pid.value,s.value))
+            finally:kernel32.CloseHandle(h)
+        return True
+    user32.EnumWindows(cb,0);return results
+def until(cb,seconds=30):
+    stop=time.monotonic()+seconds
+    while time.monotonic()<stop:
+        r=cb()
+        if r:return r
+        time.sleep(.3)
+    raise RuntimeError("Timed out waiting for workspace lifecycle")
+base=pathlib.Path(os.environ["LOCALAPPDATA"])/"Minternet-Muse-Workspace"
+if base.exists():raise RuntimeError("Refuse to alter an existing workspace directory")
+policy=r"SOFTWARE\Policies\Somniel\MinternetMuseWorkspace"
+try:
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER,policy):raise RuntimeError("Refuse to alter existing policy")
+except FileNotFoundError:pass
+base.mkdir()
+p=subprocess.Popen([str(lp),"--extension-host-v1"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+def call(op):
+    p.stdin.write(json.dumps({"op":op},separators=(",",":"))+"\n");p.stdin.flush()
+    line=p.stdout.readline()
+    if not line:raise RuntimeError("Launcher exited before response")
+    return json.loads(line)
+from pywinauto import Desktop
+try:
+    with zipfile.ZipFile(componentzip) as z:z.extractall(base)
+    runtime=base/"engine-156.0.35"
+    subprocess.run(["icacls",str(runtime),"/grant","*S-1-15-2-2:(OI)(CI)(RX)"],check=True)
+    assert call("start")["state"]["enabled"] is False
+    assert call("connect")["state"]["enabled"] is True
+    wins=until(workspace_windows,45)
+    desktop=Desktop(backend="uia")
+    def elems():
+        elements=[]
+        for hwnd,_,_ in workspace_windows():
+            try:
+                root=desktop.window(handle=hwnd)
+                elements+=root.descendants()
+            except Exception:pass
+        return elements
+    def button(names):
+        for e in elems():
+            try:
+                if e.element_info.name.strip().lower() in names and e.is_visible() and e.is_enabled():return e
+            except Exception:pass
+        return None
+    try:
+        b=until(lambda:button({"add to chrome","add to chromium","install"}),60)
+    except RuntimeError:
+        names=[]
+        for e in elems():
+            try:
+                n=e.element_info.name
+                if n and any(x in n.lower() for x in ("chrome","muse","install","extension","supported","not available","add to","error")):names.append(n[:180])
+            except Exception:pass
+        print("Filtered public CWS page labels:",list(dict.fromkeys(names))[:35],flush=True)
+        raise RuntimeError("No enabled official Web Store install control in exact candidate")
+    print("Official web store install control found:",b.element_info.name,flush=True)
+    b.click_input()
+    confirm=until(lambda:button({"add extension","add"}),30)
+    confirm.click_input()
+    eid="jnakhhjmpmoohbjgfccbccfoifnmbdjd"
+    def installed():
+        for d in (base/"profile").rglob(eid):
+            if d.is_dir() and d.parent.name.lower()=="extensions":
+                for mf in d.rglob("manifest.json"):
+                    try:
+                        m=json.loads(mf.read_text(encoding="utf-8"))
+                        if m.get("side_panel",{}).get("default_path")=="panel/index.html":return (d,m["version"])
+                    except Exception:pass
+    location,version=until(installed,60)
+    print("PASS: genuine official Chrome Web Store installed ID "+eid+" version "+version+" in exact separate workspace, with official consent UI, no account sign-in",flush=True)
+    # Verify extension is retained across launcher close/restart in same isolated profile.
+    assert call("pause")["state"]["enabled"] is False
+    until(lambda:not workspace_windows(),10)
+    assert call("connect")["state"]["enabled"] is True
+    until(workspace_windows,45)
+    assert installed()
+    print("PASS: installed official extension retained across exact workspace relaunch",flush=True)
+finally:
+    if p.poll() is None:
+        try:call("disconnect")
+        except Exception:pass
+        p.stdin.close()
+        try:p.wait(timeout=10)
+        except subprocess.TimeoutExpired:p.kill();p.wait()
