@@ -1,0 +1,30 @@
+name: Disposable app-owned CEF Views workspace qualification
+on:
+  push:
+    branches: [muse-cef-views-workspace-qualification-20261229-r2]
+permissions:
+  contents: read
+concurrency:
+  group: disposable-cef-views-workspace-qualification-20261229-r2
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/muse-cef-views-workspace-qualification-20261229-r2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Ensure virtual display tools
+        run: |
+          set -euo pipefail
+          if ! command -v Xvfb >/dev/null || ! command -v xdotool >/dev/null || ! command -v ninja >/dev/null || ! pkg-config --exists x11; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends xvfb xdotool ninja-build libx11-dev x11-utils
+          fi
+      - name: Exact official Chrome-style CEF capability proof
+        run: |
+          set -euo pipefail
+          xvfb-run --auto-servernum --server-args='-screen 0 1280x800x24 -nolisten tcp' python3 tests/cef-views-workspace-probe.py
