@@ -11,6 +11,8 @@
   // Focus alone never opens the history dropdown, including when a URL is prefilled.
   let typedThisFocus=false;
   let historyShown=0,historyRevision=0;
+  let dismissTimer=null,fadeTimer=null,pointerInForm=false,pointerInDropdown=false,activeTabId;
+  const OUTSIDE_DELAY=5000,FADE_DURATION=150;
   const safe=url=>{try{const parsed=new URL(url);return parsed.protocol==='https:'&&!parsed.username&&!parsed.password;}catch{return false;}};
   const privateActive=()=>{
     const data=window.minternetGroups?.getLatest();
@@ -29,12 +31,28 @@
     visit(state?.items);
     return result;
   };
+  function cancelDismiss(){
+    if(dismissTimer!==null)clearTimeout(dismissTimer);dismissTimer=null;
+    if(fadeTimer!==null)clearTimeout(fadeTimer);fadeTimer=null;
+    dropdown?.classList.remove('history-fading');
+  }
+  function deferDismiss(){
+    if(!dropdown||pointerInForm||pointerInDropdown){cancelDismiss();return;}
+    if(dismissTimer!==null||fadeTimer!==null)return;
+    dismissTimer=setTimeout(()=>{
+      dismissTimer=null;
+      if(!dropdown||pointerInForm||pointerInDropdown)return;
+      dropdown.classList.add('history-fading');
+      fadeTimer=setTimeout(()=>{fadeTimer=null;if(!pointerInForm&&!pointerInDropdown){hidden=true;hideSuggestions();}},FADE_DURATION);
+    },OUTSIDE_DELAY);
+  }
   function hideSuggestions(){
-    revision++;selected=-1;entries=[];
-    dropdown?.remove();dropdown=null;
+    const hadDropdown=Boolean(dropdown);
+    cancelDismiss();revision++;selected=-1;entries=[];
+    dropdown?.remove();dropdown=null;pointerInDropdown=false;
     address.setAttribute('aria-expanded','false');
     address.removeAttribute('aria-activedescendant');
-    if(!manager&&window.__TAURI__)void command('chrome-overlay',false);
+    if(hadDropdown&&window.__TAURI__)void command('address-suggestions-overlay',false);
   }
   function suggestionHost(){
     if(dropdown)return dropdown;
@@ -43,9 +61,11 @@
     host.className='system-popup-root minternet-context-menu address-suggestions';
     host.setAttribute('role','listbox');
     host.setAttribute('aria-label','Address suggestions');
+    host.addEventListener('pointerenter',()=>{pointerInDropdown=true;cancelDismiss();});
+    host.addEventListener('pointerleave',()=>{pointerInDropdown=false;deferDismiss();});
     document.body.append(host);dropdown=host;
     address.setAttribute('aria-expanded','true');
-    if(window.__TAURI__)void command('chrome-overlay',true);
+    if(window.__TAURI__)void command('address-suggestions-overlay',true);
     return host;
   }
   function positionSuggestions(){
@@ -103,21 +123,21 @@
           if(result?.ok){
             entries=entries.filter(item=>item.url!==entry.url);
             if(document.activeElement===address)void updateSuggestions();
-            else hideSuggestions();
+            else if(dropdown)show(entries);
           }
         });
         row.append(remove);
       }
       host.append(row);
     }
-    positionSuggestions();
+    positionSuggestions();deferDismiss();
   }
   async function updateSuggestions(){
     const token=++revision,query=address.value.trim().toLowerCase();
     if(!typedThisFocus||!query){hideSuggestions();return;}
     if(document.activeElement!==address||manager||hidden)return;
     const recent=privateActive()?[]:await command('history-search',query);
-    if(token!==revision||document.activeElement!==address||manager)return;
+    if(token!==revision||document.activeElement!==address||manager||hidden)return;
     const filteredBookmarks=bookmarks().filter(entry=>!query||
       entry.url.toLowerCase().includes(query)||entry.title.toLowerCase().includes(query));
     const seen=new Set(),merged=[];
@@ -134,7 +154,7 @@
     hideSuggestions();
   });
   address.addEventListener('input',()=>{
-    hidden=false;typedThisFocus=Boolean(address.value.trim());
+    hidden=false;typedThisFocus=Boolean(address.value.trim());cancelDismiss();
     void updateSuggestions();
   });
   address.addEventListener('keydown',event=>{
@@ -144,15 +164,26 @@
       event.preventDefault();
       selected=event.key==='ArrowDown'?(selected+1)%entries.length:
         selected<0?entries.length-1:(selected-1+entries.length)%entries.length;
-      highlight();
+      highlight();cancelDismiss();deferDismiss();
     }else if(event.key==='Enter'&&selected>=0&&entries[selected]){
       event.preventDefault();event.stopPropagation();
       choose(entries[selected].url);
     }
   });
-  address.addEventListener('blur',()=>setTimeout(()=>{
-    if(document.activeElement!==address){typedThisFocus=false;hideSuggestions();}
-  },110));
+  form.addEventListener('pointerenter',()=>{pointerInForm=true;cancelDismiss();});
+  form.addEventListener('pointerleave',()=>{pointerInForm=false;deferDismiss();});
+  address.addEventListener('blur',()=>{
+    // Focus loss alone must not dismiss a hovered history result.
+    if(document.activeElement!==address)typedThisFocus=false;
+    if(dismissTimer===null&&fadeTimer===null)deferDismiss();
+  });
+  // Close immediately on a real tab switch (especially Private/Tor) or
+  // explicit navigation, rather than showing previous-tab history.
+  api.onState?.(state=>{
+    const id=state?.activeId;
+    if(activeTabId!==undefined&&id!==activeTabId){typedThisFocus=false;hidden=true;hideSuggestions();}
+    activeTabId=id;
+  });
   form.addEventListener('submit',hideSuggestions);
   window.addEventListener('resize',positionSuggestions);
   function closeHistory(){
@@ -247,7 +278,7 @@
     document.addEventListener('keydown',escape,true);
     await renderHistory();
   }
-  window.addEventListener?.('blur',()=>{if(manager)closeHistory();});
+  window.addEventListener?.('blur',()=>{if(manager)closeHistory();pointerInForm=false;pointerInDropdown=false;deferDismiss();});
   historyButton.addEventListener('click',()=>void openHistory());
   window.addEventListener('keydown',event=>{
     if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='h'){

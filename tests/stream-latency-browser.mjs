@@ -127,6 +127,7 @@ try{
      await source.waitForFunction(()=>{const v=document.querySelector('video');return v&&!v.paused&&v.readyState>=2&&v.seekable.length>0;});
      const call=(op,command)=>source.evaluate(({capture,key,op,command})=>
        (0,eval)('('+capture+')')(op,key,location.href,false,command),{capture,key,op,command});
+     assert.equal((await call('probe')).playing,true);
      const selection=await call('start');assert.ok(selection.mime);
      await receiver.goto(base+'/player');await receiver.bringToFront();
      await receiver.exposeFunction('bridge',async(name,value)=>{

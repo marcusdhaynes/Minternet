@@ -457,7 +457,9 @@ function render(data) {
       focusNewTabAddress();
     });
   }
-    byId('back').disabled = !active?.canBack;
+  // Hold remains available for Undo even with no back navigation.
+  byId('back').disabled = false;
+  byId('back').dataset.navigationAvailable=String(Boolean(active?.canBack));
   byId('forward').disabled = !active?.canForward;
   byId('reload').disabled = !active || active.secretTab || active.url === 'about:blank';
   paintReload(active);

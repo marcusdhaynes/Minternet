@@ -25,8 +25,7 @@
   $('zoomLevel')?.setAttribute('title','Click to restore 100% zoom');
   display();
   if(window.__TAURI__)void setZoom(zoom);
-  const undo=$('undo');
-  undo?.addEventListener('click',async()=>{
+  async function undoLast(){
     if(window.minternetSyncV2?.active){
       try{await window.minternetSyncV2.undo();}catch(err){
         window.minternetToast?.('Shared Undo unavailable: '+String(err.message||err));
@@ -43,7 +42,8 @@
       if(!window.minternetBookmarks?.restoreUndoBookmark?.(result.ui.patch))
         window.minternetToast?.('Could not restore that bookmark change.');
     }
-  });
+  }
+  window.minternetUndoLast=undoLast;
   window.addEventListener('keydown',event=>{
     if(!(event.ctrlKey||event.metaKey)||event.altKey)return;
     if(event.key==='+'||event.key==='='||event.code==='NumpadAdd'){

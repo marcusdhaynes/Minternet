@@ -216,7 +216,7 @@
   // ads, login/payment screens, or media access checks. Restore its exact
   // inline pointer behavior when the precise condition no longer holds.
   if(window!==window.top)return;
-  const changed=new Map();
+  const changed=new Map(),encrypted=new WeakSet();
   let enabled=false, observer=null, pending=false, activeVideos=[];
   function restore(link){
     const previous=changed.get(link);
@@ -238,7 +238,7 @@
     try{rect=link.getBoundingClientRect();style=getComputedStyle(link);}catch{return false;}
     if(!['absolute','fixed'].includes(style.position)||rect.width<120||rect.height<90)return false;
     for(const video of videos){
-      if(video.readyState<2||video.videoWidth<1||video.videoHeight<1)continue;
+      if(video.mediaKeys||encrypted.has(video)||video.readyState<2||video.videoWidth<1||video.videoHeight<1)continue;
       const r=video.getBoundingClientRect();
       if(r.width<120||r.height<90||rect.width>r.width*1.25||rect.height>r.height*1.25)continue;
       const area=Math.max(0,Math.min(r.right,rect.right)-Math.max(r.left,rect.left))*
@@ -256,11 +256,12 @@
   }
   function readyVideos(){
     return Array.from(document.querySelectorAll('video')).slice(0,24)
-      .filter(video=>video.isConnected&&video.readyState>=2&&video.videoWidth>0&&video.videoHeight>0);
+      .filter(video=>video.isConnected&&!video.mediaKeys&&!encrypted.has(video)&&video.readyState>=2&&video.videoWidth>0&&video.videoHeight>0);
   }
   function stopWatching(){
     observer?.disconnect();observer=null;
     window.removeEventListener('resize',schedule,true);
+    window.removeEventListener('scroll',schedule,true);
     activeVideos=[];
     for(const link of changed.keys())restore(link);
   }
@@ -311,17 +312,22 @@
       observer.observe(document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,
         attributeFilter:['target','href','style','class','title','aria-label','aria-controls','role']});
       window.addEventListener('resize',schedule,true);
+      // Revalidate geometry on scroll; never leave a previously guarded
+      // transparent link suppressed when it no longer overlaps real media.
+      window.addEventListener('scroll',schedule,true);
     }
     schedule();
   }
   function videoState(event){
-    if(event.target?.tagName==='VIDEO')watchReadyVideo();
+    if(event.target?.tagName!=='VIDEO')return;
+    if(event.type==='encrypted')encrypted.add(event.target);
+    watchReadyVideo();
   }
   Object.defineProperty(window,'__minternetPopupOverlayGuard',{configurable:false,writable:false,value:on=>{
     const wanted=on===true;
     if(wanted===enabled)return;
     enabled=wanted;
-    for(const event of ['loadeddata','play','emptied']){
+    for(const event of ['loadeddata','play','emptied','encrypted']){
       if(enabled)document.addEventListener(event,videoState,true);
       else document.removeEventListener(event,videoState,true);
     }

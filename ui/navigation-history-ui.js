@@ -44,10 +44,10 @@
     const token=++request;
     const trigger=side==='back'?back:forward;
     let data;
-    try{data=await api.command('navigation-history-list',side);}catch{return;}
-    if(token!==request||!Array.isArray(data))return;
-    entries=data.slice(0,50);shown=0;
-    if(!entries.length)return;
+    try{data=await api.command('navigation-history-list',side);}catch{data=[];}
+    if(token!==request)return;
+    entries=Array.isArray(data)?data.slice(0,50):[];shown=0;
+    if(!entries.length&&side!=='back')return;
     panel=document.createElement('section');panel.className='navigation-history-popup system-popup-root minternet-context-menu';
     panel.setAttribute('role','dialog');panel.setAttribute('aria-label',(side==='back'?'Back':'Forward')+' History');
     const title=document.createElement('strong');title.className='navigation-history-title';
@@ -57,6 +57,14 @@
       if(list.scrollTop+list.clientHeight>=list.scrollHeight-48)nextTen();
     });
     panel.append(title,list);
+    if(side==='back'){
+      const undo=document.createElement('button');
+      undo.type='button';undo.className='navigation-history-entry navigation-history-undo';
+      undo.textContent='Undo last change';undo.setAttribute('aria-label','Undo last change');
+      undo.addEventListener('click',()=>{close();void Promise.resolve(window.minternetUndoLast?.()).catch(()=>{});});
+      // Undo is the first actionable option, even when no Back history exists.
+      list.append(undo);
+    }
     document.body.append(panel);
     const rect=trigger.getBoundingClientRect();
     panel.style.left=Math.max(4,Math.min(rect.left,innerWidth-304))+'px';
@@ -114,6 +122,7 @@
       }
       cancel();
       close();
+      if(side==='back'&&button.dataset.navigationAvailable==='false')return;
       void api.command(side).catch(()=>{});
     });
     // Native browser convention: right-click shows the same history list.

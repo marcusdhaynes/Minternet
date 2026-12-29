@@ -40,23 +40,22 @@ fn script(s:&Source,operation:&str,control:Option<&Value>)->String{
 fn frame_probe_script(key:&str)->String{
     format!("({CAPTURE})({}, {},null,true)",json!("probe"),json!(key))
 }
-fn frame_playing(view:&Webview)->Option<stream_frames::FrameRef>{
-    frame_choice(stream_frames::probe(view,frame_probe_script("")),
-        std::time::Instant::now()+Duration::from_millis(1300))
+fn visible_area(v:&Value)->u64{
+    if v.get("playing").and_then(Value::as_bool)!=Some(true){return 0;}
+    v.get("area").and_then(Value::as_u64).filter(|a|*a>0&&*a<=16384u64*16384).unwrap_or(0)
 }
-fn frame_choice(rx:mpsc::Receiver<stream_frames::Reply>,deadline:std::time::Instant)->Option<stream_frames::FrameRef>{
+fn frame_choice(rx:mpsc::Receiver<stream_frames::Reply>,deadline:std::time::Instant)->Option<(stream_frames::FrameRef,u64)>{
     let mut best=None;
     while let Ok((handle,raw))=rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())){
         if raw.len()<1024{
             if let Ok(v)=parse(&raw){
-                let valid=v.get("playing").and_then(Value::as_bool)==Some(true);
-                let area=v.get("area").and_then(Value::as_u64).filter(|a|*a>0&&*a<=16384u64*16384).unwrap_or(0);
-                if valid&&area>0&&best.as_ref().is_none_or(|(_,old)|area>*old){best=Some((handle,area));}
+                let area=visible_area(&v);
+                if area>0&&best.as_ref().is_none_or(|(_,old)|area>*old){best=Some((handle,area));}
             }
         }
         if std::time::Instant::now()>=deadline{break;}
     }
-    best.map(|(id,_)|id)
+    best
 }
 fn parse(raw:&str)->Result<Value,String>{
     if raw.len()>MAX_REPLY{return Err("Live preview batch exceeded its buffer limit.".into());}
@@ -195,9 +194,10 @@ pub(super) fn list(app:&AppHandle)->Result<Value,String>{
     let mut result=Vec::new();
     for (s,title,rx,frames) in probes{
         let raw=rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).ok();
-        let playing=raw.as_ref().and_then(|x|parse(x).ok()).and_then(|x|x.get("playing").and_then(Value::as_bool))==Some(true);
+        let area=raw.as_ref().and_then(|x|parse(x).ok()).as_ref().map(visible_area).unwrap_or(0);
+        let playing=area>0;
         if is_smoke(&s){smoke_stage(&format!("native-source-probe replied={} playing={playing}",raw.is_some()));}
-        let embedded=!playing&&frame_choice(frames,until).is_some();
+        let embedded=frame_choice(frames,until).is_some_and(|(_,frame_area)|frame_area>area);
         if (playing||embedded)&&checked_view(app,&s).is_ok(){
             result.push(json!({"id":s.id,"title":title,"embedded":embedded}));
         }
@@ -212,12 +212,15 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
     let mut random=[0u8;24];OsRng.fill_bytes(&mut random);
     source.key=base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
     stop(app,None);
-    // Evaluate only the selected regular tab. Top-level browser playback has
-    // priority. For an embedded player, choose the largest currently playing
-    // accessible video frame, then bind a one-use probe to that document.
-    if request(app,&source,"probe",None).ok().and_then(|v|v.get("playing").and_then(Value::as_bool))!=Some(true){
-        let view=checked_view(app,&source)?;
-        let handle=frame_playing(&view).ok_or("No supported playing video found in this tab or its embedded frames.")?;
+    // Probe only the selected normal tab. Compare actual visible area of the
+    // top-level player and eligible embedded players; a small incidental video
+    // cannot preempt a larger embedded player. Ties prefer the top document.
+    let view=checked_view(app,&source)?;
+    let frames=stream_frames::probe(&view,frame_probe_script(""));
+    let deadline=std::time::Instant::now()+Duration::from_millis(1300);
+    let top_area=request(app,&source,"probe",None).ok().as_ref().map(visible_area).unwrap_or(0);
+    let best=frame_choice(frames,deadline);
+    if let Some((handle,_))=best.filter(|(_,area)|*area>top_area){
         let grant=stream_frames::execute(&view,handle,frame_probe_script(&source.key)).recv_timeout(Duration::from_millis(1500))
             .map_err(|_|"Embedded video frame did not respond.")?;
         let grant=parse(&grant.1)?;
@@ -227,7 +230,7 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
         if !matches!(parsed.scheme(),"http"|"https"){return Err("Unsupported embedded video document.".into());}
         source.frame=Some(FrameSource{handle,url:url.to_owned()});
         if is_smoke(&source){smoke_stage("native-embedded-frame-selected");}
-    }
+    }else if top_area==0{return Err("No supported playing video found in this tab or its embedded frames.".into());}
     let data=match request(app,&source,"start",None){Ok(data)=>data,Err(e)=>{stop_source(app,&source);return Err(e);}};
     let metadata=(||{
         let mime=data.get("mime").and_then(Value::as_str).filter(|s|matches!(*s,"video/webm;codecs=vp8"|"video/webm;codecs=vp9"))
@@ -324,6 +327,15 @@ mod tests{
    let safe=media_state(&json!({"state":{"duration":20,"seekStart":5,"seekEnd":10,"url":"private"}}));
    assert_eq!(safe["seekStart"],5.0);assert!(safe.get("url").is_none());
    assert!(media_state(&json!({"state":{"duration":20,"seekStart":5,"seekEnd":30}}))["seekEnd"].is_null());
+ }
+ #[test]fn chooses_largest_visible_embedded_frame_without_accepting_invalid_bounds(){
+   let (tx,rx)=mpsc::channel();
+   let a=stream_frames::FrameRef{id:1,generation:0};let b=stream_frames::FrameRef{id:2,generation:0};let c=stream_frames::FrameRef{id:3,generation:0};
+   tx.send((a,json!({"playing":true,"area":20}).to_string())).unwrap();
+   tx.send((b,json!({"playing":true,"area":640*360}).to_string())).unwrap();
+   tx.send((c,json!({"playing":true,"area":u64::MAX}).to_string())).unwrap();
+   drop(tx);assert_eq!(frame_choice(rx,std::time::Instant::now()+Duration::from_millis(100)),Some((b,640*360)));
+   assert_eq!(visible_area(&json!({"playing":false,"area":100})),0);
  }
  #[test]fn bounds_and_format(){
    assert!(validate_batch(json!({"chunks":["YWJj"]})).is_ok());

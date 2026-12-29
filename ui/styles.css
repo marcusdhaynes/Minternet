@@ -886,7 +886,11 @@ body.tab-dragging .tab-drag-source {opacity:.48;box-shadow:inset 0 0 0 1px #aab5
 .zoom-setting-row button:hover{background:#7766a155;}
 .zoom-setting-row output{min-width:36px;cursor:pointer;text-align:center;
   font-size:11px;font-variant-numeric:tabular-nums;color:#faf7ff;}
-#undo{font-size:19px;}
+#back[data-navigation-available="false"]{opacity:.55;}
+.navigation-history-undo{font-weight:600;border-bottom:1px solid #a68cc83d!important;}
+.address-suggestions{transition:opacity 150ms ease;}
+.address-suggestions.history-fading{opacity:0;}
+@media(prefers-reduced-motion:reduce){.address-suggestions{transition:none;}}
 
 /* Tab context actions use the same square icon language as group colors. */
 .tab-context-quick{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:3px 0 7px;border-bottom:1px solid #bfa6ff2b;margin-bottom:4px;}

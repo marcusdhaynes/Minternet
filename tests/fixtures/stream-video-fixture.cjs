@@ -5,6 +5,11 @@ const http=require('node:http');
 const fs=require('node:fs');
 const marker=process.argv[2];
 if(!marker||process.env.RUNNER_ENVIRONMENT!=='github-hosted')throw Error('Hosted CI synthetic fixture only');
+const decoy=`<video id="decoy" muted autoplay playsinline width="32" height="24"></video><script>
+const d=document.createElement("canvas");d.width=640;d.height=360;const p=d.getContext("2d");p.fillStyle="green";p.fillRect(0,0,640,360);
+const tiny=document.getElementById("decoy");tiny.srcObject=d.captureStream(10);tiny.play().catch(()=>{});
+setInterval(()=>{p.fillStyle="green";p.fillRect(0,0,640,360)},120);
+</script>`;
 const html=`<!doctype html><title>Minternet synthetic moving stream</title>
 <video id="source" muted autoplay playsinline width="320" height="180" controls></video>
 <script>
@@ -51,8 +56,8 @@ const server=http.createServer((req,res)=>{
   }
   if(req.url!=='/'){res.writeHead(404);return res.end();}
   res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
-  if(embedded)return res.end('<!doctype html><title>Minternet cross-origin embedded stream</title><iframe allow="autoplay" src="'+frameUrl+'" width="400" height="240"></iframe>');
-  res.end(html);
+  if(embedded)return res.end('<!doctype html><title>Minternet cross-origin embedded stream</title>'+decoy+'<iframe allow="autoplay" src="'+frameUrl+'" width="400" height="240"></iframe>');
+  res.end(html+decoy);
 });
 function listenMain(){server.listen(0,'127.0.0.1',()=>fs.writeFileSync(marker,'http://127.0.0.1:'+server.address().port+'/'));}
 if(embedded){
