@@ -1,0 +1,90 @@
+name: Isolated native mailbox renderer qualification
+on:
+  push:
+    branches: [fix/gmail-compositor-20261229]
+permissions:
+  contents: read
+jobs:
+  native-mailbox:
+    if: github.ref == 'refs/heads/fix/gmail-compositor-20261229'
+    runs-on: windows-latest
+    timeout-minutes: 65
+    defaults:
+      run:
+        working-directory: native/desktop
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+          cache-on-failure: true
+      - name: Install Tauri CLI
+        run: npm install --no-fund --no-audit
+      - name: Verify isolated mailbox and render scheduling contracts
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node --test ../../tests/history-control-interactions.test.cjs ../../tests/render-health.test.cjs ../../tests/last-active-render-recovery.test.cjs ../../tests/native-surface-transitions.test.cjs ../../tests/native-surface-continuous-repair.test.cjs ../../tests/native-compositor-geometry.test.cjs
+      - name: Generate icons
+        run: |
+          python -m pip install --disable-pip-version-check --quiet pillow
+          python scripts/generate_icons.py
+      - name: Preflight compile
+        run: cargo check --release --manifest-path src-tauri/Cargo.toml
+      - name: Build exact native portable EXE without publishing
+        env:
+          MINTERNET_BUILD_RUN_ID: ${{ github.run_number }}
+          MINTERNET_BUILD_SHA: ${{ github.sha }}
+        run: npm run build
+      - name: Verify Rust tests
+        run: cargo test --release --manifest-path src-tauri/Cargo.toml
+      - name: Qualify dark mailbox pixels, retained draft and bounded native history on real WebView2
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted runner only' }
+          $exe = (Resolve-Path 'src-tauri/target/release/minternet_native.exe').Path
+          Get-FileHash $exe -Algorithm SHA256 | Format-Table
+          $p = Start-Process -FilePath $exe -ArgumentList '--minternet-address-history-smoke' -PassThru
+          $marker = Join-Path $env:TEMP "minternet-address-history-$($p.Id).ok"
+          try {
+            for ($i=0; $i -lt 94 -and !(Test-Path $marker); $i++) {
+              Start-Sleep -Seconds 2
+              $p.Refresh()
+              if ($p.HasExited) { throw 'Native mailbox fixture exited before proof' }
+            }
+            if (!(Test-Path -LiteralPath $marker)) { throw 'Native mailbox/overlay test failed' }
+            Get-Content -LiteralPath $marker | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          } finally {
+            if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
+            Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+          }
+      - name: Verify previously supported white compositor recovery
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'src-tauri/target/release/minternet_native.exe').Path
+          $p = Start-Process -FilePath $exe -ArgumentList '--minternet-white-surface-smoke' -PassThru
+          $marker = Join-Path $env:TEMP "minternet-visual-white-$($p.Id).ok"
+          try {
+            for ($i=0; $i -lt 70 -and !(Test-Path $marker); $i++) {
+              Start-Sleep -Seconds 1
+              $p.Refresh()
+              if ($p.HasExited) { throw 'White-render fixture exited before proof' }
+            }
+            if (!(Test-Path -LiteralPath $marker)) { throw 'Existing native white recovery regressed' }
+            Get-Content -LiteralPath $marker | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          } finally {
+            if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
+            Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+          }
