@@ -1,0 +1,30 @@
+name: Disposable CEF Chrome style side-panel qualification
+on:
+  push:
+    branches: [muse-cef-qualification-20261229-r4]
+permissions:
+  contents: read
+concurrency:
+  group: disposable-cef-qualification-20261229-r4
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/muse-cef-qualification-20261229-r4'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Ensure virtual display tools
+        run: |
+          set -euo pipefail
+          if ! command -v Xvfb >/dev/null || ! command -v xdotool >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends xvfb xdotool
+          fi
+      - name: Exact official Chrome-style CEF capability proof
+        run: |
+          set -euo pipefail
+          xvfb-run --auto-servernum --server-args='-screen 0 1280x800x24 -nolisten tcp' python3 tests/cef-chrome-style-probe.py
