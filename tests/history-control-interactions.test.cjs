@@ -18,7 +18,7 @@ class Element{
  fire(n,extra={}){let event={target:this,button:0,clientX:0,clientY:0,preventDefault(){this.prevented=true},stopPropagation(){},...extra};for(const f of this.listeners[n]||[])f(event);return event}
 }
 const tick=async()=>{for(let i=0;i<10;i++)await Promise.resolve();};
-function fixture(){
+function fixture(overlayCommand){
  let now=0,id=0,clock=new Map(),calls=[],stateCb;
  const winEvents={};const body=new Element('body'),nodes=Object.fromEntries(['back','forward','address','addressForm','historyManagerOpen'].map(id=>[id,new Element(id)]));
  const document={body,activeElement:nodes.address,getElementById:id=>nodes[id],createElement:tag=>new Element(tag),addEventListener(){},removeEventListener(){}};
@@ -26,8 +26,10 @@ function fixture(){
    calls.push([n,v]);if(n==='navigation-history-list')return [];
    if(n==='history-search')return [{url:'https://example.test/',title:'Example'}];
    if(n==='undo')return {undone:true};
+   if(n==='address-suggestions-overlay'&&overlayCommand)return overlayCommand(v);
    return {ok:true};
  }}};
+ if(overlayCommand){const create=document.createElement;document.createElement=tag=>{const el=create(tag);el.getBoundingClientRect=()=>({left:30,bottom:350,right:400,width:380});return el;};}
  const context={window,document,URL,innerWidth:900,localStorage:{getItem:()=>null},setTimeout:(f,d)=>{clock.set(++id,{f,at:now+d});return id;},clearTimeout:i=>clock.delete(i),setInterval(){}};
  const advance=ms=>{
   const stop=now+ms;
@@ -67,4 +69,20 @@ test('tab switch removes stale prior-tab history immediately, independent of del
  const h=fixture();h.run('ui/history-ui.js');
  h.nodes.address.fire('focus');h.nodes.addressForm.fire('pointerenter');h.nodes.address.value='exam';h.nodes.address.fire('input');await tick();
  assert.ok(h.body.querySelector('.address-suggestions'));h.tab(2);assert.equal(h.body.querySelector('.address-suggestions'),null);
+});
+
+test('delayed native open cannot overwrite a newer close or keep a stale site overlay',async()=>{
+ let physicalHeight=0;const pending=[];
+ const h=fixture(height=>new Promise(resolve=>pending.push(()=>{physicalHeight=height;resolve({ok:true});})));
+ h.run('ui/history-ui.js');h.nodes.address.fire('focus');h.nodes.addressForm.fire('pointerenter');
+ h.nodes.address.value='exam';h.nodes.address.fire('input');await tick();
+ assert.equal(pending.length,1);assert.ok(h.body.querySelector('.address-suggestions'));
+ h.tab(2);assert.equal(h.body.querySelector('.address-suggestions'),null);
+ // Delay the original open beyond a newer close, as unsequenced async
+ // native IPC may complete on different worker threads. The renderer
+ // should serialize these transactions rather than applying stale heights.
+ if(pending.length===2){pending.pop()();await tick();}
+ pending.shift()();await tick();
+ while(pending.length){pending.shift()();await tick();}
+ assert.equal(physicalHeight,0,'late native open left chrome covering the site');
 });

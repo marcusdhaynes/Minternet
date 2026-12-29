@@ -2743,9 +2743,19 @@ fn refresh_layout(app: &tauri::AppHandle) {
 
     let mut applied = true;
     if let Some(chrome) = app.get_webview("chrome") {
-        let height_for_chrome = chrome_height;
-        if chrome.set_size(LogicalSize::new(width, height_for_chrome)).is_err() {
-            applied = false;
+        // A toolbar-only lease can change layout signatures without changing
+        // the actual native chrome rectangle. Do not invalidate and resize an
+        // already-correct transparent WebView2 surface unnecessarily.
+        let scale=window.scale_factor().unwrap_or(1.0).max(0.1);
+        let same=chrome.size().is_ok_and(|s|
+            (s.width as f64-width*scale).abs()<=2.0 &&
+            (s.height as f64-chrome_height*scale).abs()<=2.0);
+        if !same {
+            if chrome.set_size(LogicalSize::new(width, chrome_height)).is_err() {
+                applied = false;
+            } else {
+                notify_native_compositor(&chrome);
+            }
         }
     } else {
         applied = false;
@@ -3425,7 +3435,7 @@ fn schedule_startup_bounds_reconciliation(app:&tauri::AppHandle){
                         // Stagger sibling captures to avoid a burst of simultaneous
                         // WebView2 PNG encoding and compositor work.
                         let delay=800+index as u64*350;
-                        render_visual::schedule(&task,id,url,delay);
+                        render_visual::schedule_idle(&task,id,url,delay);
                     }
                 }
             });
@@ -9855,7 +9865,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             display_active(&app);
             return Ok(json!({"ok":true}));
         }
-        "address-history-smoke-bounds" | "address-history-smoke-proof" => {
+        "address-history-smoke-bounds" | "address-history-smoke-proof" | "address-history-smoke-mailbox-install" | "address-history-smoke-mailbox-verify" => {
             if webview.label()!="chrome"||!std::env::args().any(|a|a=="--minternet-address-history-smoke")||
                std::env::var("RUNNER_ENVIRONMENT").ok().as_deref()!=Some("github-hosted"){
                 return Err("Unavailable outside disposable native address-history smoke".into());
@@ -9866,6 +9876,52 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             let label=app.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?
                 .active().filter(|t|t.url.starts_with("https://example.com/")).and_then(|t|t.view.clone()).ok_or("Missing synthetic site view")?;
             let site=app.get_webview(&label).ok_or("Missing native fixture site")?;
+            #[cfg(windows)]
+            if name=="address-history-smoke-mailbox-install"||name=="address-history-smoke-mailbox-verify"{
+                let (tx,rx)=std::sync::mpsc::sync_channel(1);
+                let install=name=="address-history-smoke-mailbox-install";
+                let script=if install{r#"(()=>{
+                    if(location.hostname!=='example.com')return false;
+                    const root=document.createElement('main');
+                    root.id='minternet-ci-dark-mailbox';
+                    root.style.cssText='position:fixed;inset:0;z-index:100000;background:#202124;color:#f5f5f5;font:600 clamp(16px,2.6vh,24px) Arial,sans-serif;';
+                    function area(id,x,y,content){
+                        const node=document.createElement('section');node.id=id;
+                        node.style.cssText='position:absolute;left:'+x+'%;top:'+y+'%;line-height:2.3';
+                        for(const text of content){const row=document.createElement('div');row.textContent=text;node.append(row);}
+                        root.append(node);
+                    }
+                    area('mail-head',3,3,['MAILBOX SEARCH']);
+                    area('mail-avatar',90,3,['●']);
+                    area('mail-folder',3,20,['Inbox','Sent','Drafts','Archive']);
+                    area('mail-labels',25,20,['Synthetic sender','Synthetic subject','Visible row three','Visible row four']);
+                    area('mail-times',82,20,['09:15','08:45','07:30','06:05']);
+                    const draft=document.createElement('input');draft.id='mail-draft';
+                    draft.style.cssText='position:absolute;left:25%;top:86%;width:50%;background:#303134;color:white;';
+                    draft.value='unsaved synthetic draft';root.append(draft);document.body.append(root);
+                    return true;
+                })()"#}else{r#"Boolean(
+                    location.hostname==='example.com' &&
+                    document.getElementById('mail-draft')?.value==='unsaved synthetic draft' &&
+                    ['mail-head','mail-avatar','mail-folder','mail-labels','mail-times'].every(id=>{
+                      const node=document.getElementById(id);
+                      return node&&node.textContent.length>0&&getComputedStyle(node).visibility==='visible';
+                    }))"#};
+                site.eval_with_callback(script,move|response|{let _=tx.send(response.trim()=="true");})
+                    .map_err(|e|e.to_string())?;
+                let valid=tauri::async_runtime::spawn_blocking(move||rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false))
+                    .await.map_err(|e|e.to_string())?;
+                if !valid{return Err("Synthetic dark mailbox DOM or draft not preserved".into());}
+                if !install{
+                    let (tx,rx)=std::sync::mpsc::sync_channel(1);
+                    render_visual::dark_mailbox_smoke_capture(&site,tx);
+                    if !tauri::async_runtime::spawn_blocking(move||rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false))
+                        .await.map_err(|e|e.to_string())?{
+                        return Err("Synthetic dark mailbox lost rendered glyphs or dark background".into());
+                    }
+                }
+                return Ok(json!({"ok":true}));
+            }
             let pos=site.position().map_err(|e|e.to_string())?;
             let size=site.size().map_err(|e|e.to_string())?;
             let scale=window.scale_factor().unwrap_or(1.0).max(0.1);
@@ -9875,7 +9931,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                     return Err("Native address history lease did not return to chrome-only bounds".into());
                 }
                 let marker=std::env::temp_dir().join(format!("minternet-address-history-{}.ok",std::process::id()));
-                std::fs::write(marker,"PASS exact native chrome: click selection, hover over focus loss, five-second dismissal, bounded overlay, unchanged site bounds").map_err(|e|e.to_string())?;
+                std::fs::write(marker,"PASS exact native chrome: click selection, hover over focus loss, five-second dismissal, bounded overlay, unchanged site bounds, five dark-mailbox glyph regions and draft retained before/during/after overlay").map_err(|e|e.to_string())?;
             }
             return Ok(json!({"ok":true,"chromeHeight":chrome.height as f64/scale,"windowHeight":parent.height as f64/scale,
                 "site":[pos.x,pos.y,size.width as i64,size.height as i64]}));
@@ -9883,11 +9939,40 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         "address-suggestions-overlay" => {
             if webview.label()!="chrome"{return Err("Address suggestions belong to trusted browser chrome".into());}
             let height=value.as_u64().filter(|v|*v<=768).ok_or("Expected bounded address overlay height")? as u32;
-            let changed={let cache=app.state::<Mutex<LayoutCache>>();let mut state=cache.lock().map_err(|e|e.to_string())?;
-                if state.address_overlay_height==height{false}else{state.address_overlay_height=height;state.size_and_home=None;true}};
-            if changed{display_active(&app);}
-            let viewport_height=app.get_window("main").and_then(|w|dimensions(&w).ok()).map(|(_,h)|h);
-            return Ok(json!({"ok":true,"viewportHeight":viewport_height}));
+            // Apply this lease and its native layout on the same UI thread.
+            // Address typing changes only browser chrome, not the active
+            // site's visibility, DOM, navigation, or tab snapshot. Running
+            // display_active() for every result used to unnecessarily touch
+            // site controllers and re-render the entire toolbar.
+            let (tx,rx)=std::sync::mpsc::sync_channel::<Result<Value,String>>(1);
+            let task=app.clone();
+            app.run_on_main_thread(move||{
+                let result=(||{
+                    let (changed,closed)={
+                        let cache=task.state::<Mutex<LayoutCache>>();
+                        let mut state=cache.lock().map_err(|e|e.to_string())?;
+                        let old=state.address_overlay_height;
+                        if old==height{(false,false)}else{
+                            state.address_overlay_height=height;
+                            state.size_and_home=None;
+                            (true,old>0&&height==0)
+                        }
+                    };
+                    if changed{refresh_layout(&task);}
+                    // One non-destructive native composition notification
+                    // after the sibling overlay is removed. Do not nudge
+                    // bounds, toggle visibility, or reload healthy pages.
+                    if closed{schedule_surface_restore(&task);}
+                    let viewport_height=task.get_window("main")
+                        .and_then(|w|dimensions(&w).ok()).map(|(_,h)|h);
+                    Ok(json!({"ok":true,"viewportHeight":viewport_height}))
+                })();
+                let _=tx.send(result);
+            }).map_err(|e|e.to_string())?;
+            return tauri::async_runtime::spawn_blocking(move||
+                rx.recv_timeout(Duration::from_secs(5))
+                    .map_err(|_|"Native address overlay layout timed out".to_string())?
+            ).await.map_err(|e|e.to_string())?;
         }
         "chrome-overlay" | "downloads-overlay" => {
             if name=="downloads-overlay" && webview.label()!="chrome"{
@@ -11191,6 +11276,9 @@ fn main() {
                                         return visits.some(v=>v.url.startsWith('https://example.com/'))&&document.getElementById('address').value.startsWith('https://example.com/');});
                                       await sleep(5600);
                                       const baseline=await call('address-history-smoke-bounds');
+                                      await call('address-history-smoke-mailbox-install');
+                                      await sleep(600);
+                                      await call('address-history-smoke-mailbox-verify');
                                       const address=document.getElementById('address'),form=document.getElementById('addressForm');
                                       address.focus();address.setSelectionRange(1,1);
                                       const rect=address.getBoundingClientRect(),coords={bubbles:true,button:0,clientX:rect.left+20,clientY:rect.top+10};
@@ -11207,6 +11295,7 @@ fn main() {
                                       const bottom=popup.getBoundingClientRect().bottom;
                                       if(opened.chromeHeight<bottom-2||opened.chromeHeight>=opened.windowHeight-10||
                                          JSON.stringify(opened.site)!==JSON.stringify(baseline.site))throw Error('Address overlay must cover only its top band without resizing site');
+                                      await call('address-history-smoke-mailbox-verify');
                                       address.blur();window.dispatchEvent(new Event('blur'));
                                       await sleep(6100);
                                       if(!popup.isConnected)throw Error('History vanished while hovered across window blur');
@@ -11218,6 +11307,7 @@ fn main() {
                                       const closed=await call('address-history-smoke-bounds');
                                       if(Math.abs(closed.chromeHeight-baseline.chromeHeight)>2||
                                          JSON.stringify(closed.site)!==JSON.stringify(baseline.site))throw Error('Native history surface did not restore cleanly');
+                                      await call('address-history-smoke-mailbox-verify');
                                       await call('address-history-smoke-proof',true);
                                     }catch(e){window.minternetToast?.('Address history smoke failed: '+String(e));}
                                   },500);

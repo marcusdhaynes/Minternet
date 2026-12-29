@@ -42,7 +42,7 @@ test('never writes private or secret tab locations to the persisted session',()=
 test('visual white-surface check is independent of DOM health and survives blank navigation',()=>{
  assert.match(main,/mod render_visual/);
  assert.match(main,/render_visual::schedule\(&for_load,id/);
- assert.match(main,/let delay=800\+index as u64\*350;\s*render_visual::schedule\(&task,id,url,delay\)/);
+ assert.match(main,/let delay=800\+index as u64\*350;\s*render_visual::schedule_idle\(&task,id,url,delay\)/);
  assert.match(visual,/CapturePreviewCompletedHandler::create/);
  assert.match(visual,/COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG/);
  assert.match(visual,/let Some\(white\)=classify_preview\(&pixels\)else\{split_trace\(id,"invalid-preview"\);return;\}/);

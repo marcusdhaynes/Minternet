@@ -86,7 +86,7 @@ test('active page is checked beyond startup and completed navigations',()=>{
  assert.match(watchdog,/reconcile_visible_child_bounds\(&task\)/);
  assert.match(watchdog,/render_health::schedule_blank_probe\(&task,id,url\.clone\(\)\)/);
  assert.match(watchdog,/let delay=800\+index as u64\*350/);
- assert.match(watchdog,/render_visual::schedule\(&task,id,url,delay\)/);
+ assert.match(watchdog,/render_visual::schedule_idle\(&task,id,url,delay\)/);
  assert.match(watchdog,/!tab\.loading && is_real_page_url\(&tab\.url\)/);
 });
 test('real GPU process loss rebinds the compositor without discarding user data',()=>{
@@ -123,4 +123,14 @@ test('foreground split members receive independent render recovery',()=>{
  assert.match(main,/cache\.shown\.remove\(created\.label\(\)\)/);
  assert.match(health,/!super::is_foreground_tab\(&task,id\)/);
  assert.match(visual,/!super::is_foreground_tab\(app,id\)/);
+});
+
+test('periodic visual capture waits for quiet native input and does not compete with an overlay or geometry changes',()=>{
+ const visual=read('native/desktop/src-tauri/src/render_visual.rs');
+ const native=read('native/desktop/src-tauri/src/native_surface.rs');
+ assert.match(visual,/schedule_inner\(app,id,url,delay_ms,true\)/);
+ assert.match(visual,/overlay\|\|super::geometry_pending\(&worker\)\|\|!super::native_surface::input_idle\(\)/);
+ assert.match(visual,/idle_only&&!entries\.is_empty\(\)/);
+ assert.match(native,/GetLastInputInfo\(&mut info\)/);
+ assert.match(native,/idle_elapsed\(unsafe\{GetTickCount\(\)\},info\.dwTime\)/);
 });

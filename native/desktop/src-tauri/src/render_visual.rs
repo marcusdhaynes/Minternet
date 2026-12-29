@@ -32,12 +32,12 @@ static WHITE:OnceLock<Mutex<HashMap<u32,(String,Instant,u8)>>>=OnceLock::new();
 fn pending()->&'static Mutex<HashMap<u32,(Instant,u64)>>{
     BUSY.get_or_init(||Mutex::new(HashMap::new()))
 }
-fn begin_capture(id:u32)->Option<u64>{
+fn begin_capture(id:u32,idle_only:bool)->Option<u64>{
     let Ok(mut entries)=pending().lock() else{return None};
     // WebView2 can return S_OK without a completion callback if its surface
     // becomes hidden. Expire such probes, but never replace an active one.
     entries.retain(|_,(when,_)|when.elapsed()<Duration::from_secs(18));
-    if entries.contains_key(&id){return None;}
+    if entries.contains_key(&id)||(idle_only&&!entries.is_empty()){return None;}
     let token=CAPTURE_SEQ.fetch_add(1,Ordering::Relaxed);
     entries.insert(id,(Instant::now(),token));
     Some(token)
@@ -238,6 +238,14 @@ fn handle_visual_result(app:tauri::AppHandle,id:u32,url:String,white:bool){
     }
 }
 pub fn schedule(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
+    schedule_inner(app,id,url,delay_ms,false);
+}
+/// Routine periodic snapshots are low-priority, unlike first-paint checks,
+/// explicit recovery and follow-up checks on a proven white surface.
+pub fn schedule_idle(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
+    schedule_inner(app,id,url,delay_ms,true);
+}
+fn schedule_inner(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64,idle_only:bool){
     if !super::is_real_page_url(&url){return;}
     super::white_smoke_stage("preview-scheduled");
     let task=app.clone();
@@ -249,7 +257,15 @@ pub fn schedule(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
                 split_trace(id,"ineligible");
                 super::white_smoke_stage("preview-inactive");return;
             };
-            let Some(token)=begin_capture(id) else{
+            if idle_only{
+                let overlay=worker.state::<Mutex<super::LayoutCache>>().lock()
+                    .map(|cache|cache.any_overlay_open()).unwrap_or(true);
+                // Check eligibility immediately before the native capture,
+                // not when the delayed task was queued. A user may have
+                // returned to the keyboard or opened a transparent menu.
+                if overlay||super::geometry_pending(&worker)||!super::native_surface::input_idle(){return;}
+            }
+            let Some(token)=begin_capture(id,idle_only) else{
                 super::white_smoke_stage("preview-pending");return;
             };
             let Some(view)=worker.get_webview(&label) else{
@@ -309,6 +325,67 @@ pub fn schedule(app:&tauri::AppHandle,id:u32,url:String,delay_ms:u64){
             }
         });
     });
+}
+// Real native CI checks actual light glyph/icon pixels in five independent
+// regions of an intentionally dark, synthetic mailbox. The production
+// visual-health classifier is intentionally not expanded to infer private
+// page content from screenshot pixels. This fixture is never used on user
+// pages, and no screenshot or text is persisted.
+fn dark_mailbox_pixels(png:&[u8])->bool{
+    if png.len()<32||png.len()>MAX_CAPTURE_BYTES{return false;}
+    let mut decoder=png::Decoder::new(Cursor::new(png));
+    decoder.set_transformations(png::Transformations::EXPAND|png::Transformations::STRIP_16);
+    let Ok(mut reader)=decoder.read_info() else{return false};
+    let required=reader.output_buffer_size();
+    if required>64*1024*1024{return false;}
+    let mut pixels=vec![0u8;required];
+    let Ok(info)=reader.next_frame(&mut pixels)else{return false};
+    let channels=match info.color_type{
+        png::ColorType::Rgb=>3,png::ColorType::Rgba=>4,
+        _=>return false,
+    };
+    let (width,height)=(info.width as usize,info.height as usize);
+    if width<320||height<200{return false;}
+    // Percent rectangles: toolbar text, avatar, folder names, message
+    // labels and timestamps. The dark background must still be visible.
+    [(2usize,2usize,55usize,13usize),(86,2,98,13),(2,18,20,82),
+        (24,18,72,86),(80,18,98,86)].iter().all(|&(x1,y1,x2,y2)|{
+        let (mut bright,mut dark,mut total)=(0usize,0usize,0usize);
+        for y in height*y1/100..height*y2/100{
+            for x in width*x1/100..width*x2/100{
+                let i=y*info.line_size+x*channels;
+                if i+3>info.buffer_size(){return false;}
+                let c=&pixels[i..i+3];
+                if c.iter().all(|&v|v>190){bright+=1;}
+                if c.iter().all(|&v|v<75){dark+=1;}
+                total+=1;
+            }
+        }
+        bright>=20&&dark*100>total*50
+    })
+}
+pub fn dark_mailbox_smoke_capture(view:&tauri::Webview,tx:std::sync::mpsc::SyncSender<bool>){
+    // Only the exact hosted runner's synthetic example.com page is eligible.
+    if std::env::var("RUNNER_ENVIRONMENT").ok().as_deref()!=Some("github-hosted")||
+       !std::env::args().any(|a|a=="--minternet-address-history-smoke")||
+       !view.url().ok().is_some_and(|u|u.as_str().starts_with("https://example.com/")){
+        let _=tx.send(false);return;
+    }
+    let failed=tx.clone();
+    if view.with_webview(move|native|{
+        let Ok(core)=(unsafe{native.controller().CoreWebView2()})else{let _=tx.send(false);return;};
+        let Ok(stream)=(unsafe{CreateStreamOnHGlobal(HGLOBAL::default(),true)})else{let _=tx.send(false);return;};
+        let callback_stream=stream.clone();
+        let reply=tx.clone();
+        let callback=CapturePreviewCompletedHandler::create(Box::new(move|status|{
+            let pixels=if status.is_ok(){read_preview(&callback_stream)}else{None};
+            let _=reply.send(pixels.is_some_and(|p|dark_mailbox_pixels(&p)));
+            Ok(())
+        }));
+        if unsafe{core.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,&stream,&callback)}.is_err(){
+            let _=tx.send(false);
+        }
+    }).is_err(){let _=failed.send(false);}
 }
 // Real four-pane startup fixture: require each distinct restored HTTPS
 // document to produce a nonwhite captured frame with verified page DOM.

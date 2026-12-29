@@ -10,6 +10,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
 
+// Use only the operating system's elapsed-input clock. No keys, pointer
+// positions, text, or site data are inspected. Chromium CapturePreview
+// can force expensive raster/compositor synchronization, so background
+// health probes must not compete with active typing, clicking or scrolling.
+const PROBE_IDLE_MS:u32=2500;
+fn idle_elapsed(now:u32,last:u32)->bool{
+    let elapsed=now.wrapping_sub(last);
+    // GetLastInputInfo's timestamp can be non-monotonic. Reject ambiguous
+    // backward/future times, while allowing normal 32-bit tick rollover.
+    elapsed>=PROBE_IDLE_MS&&elapsed<u32::MAX/2
+}
+pub fn input_idle()->bool{
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo,LASTINPUTINFO};
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    let mut info=LASTINPUTINFO{cbSize:std::mem::size_of::<LASTINPUTINFO>() as u32,dwTime:0};
+    if !unsafe{GetLastInputInfo(&mut info)}.as_bool(){return false;}
+    idle_elapsed(unsafe{GetTickCount()},info.dwTime)
+}
 // [parent-client x, parent-client y, physical width, physical height]
 type Bounds=[i32;4];
 
@@ -290,6 +308,13 @@ pub fn watchdog_check(view:&tauri::Webview,parent:isize,wanted:Bounds){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn periodic_capture_requires_quiet_input_and_sane_wrapped_ticks(){
+        assert!(!idle_elapsed(3499,1000));
+        assert!(idle_elapsed(3500,1000));
+        assert!(!idle_elapsed(1000,1100));
+        assert!(idle_elapsed(2000,u32::MAX-2000));
+    }
     #[test]
     fn detects_displaced_and_undersized_compositor_without_false_positives(){
         assert!(different([192,192,1200,800],[0,80,1600,1000]));

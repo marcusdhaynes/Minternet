@@ -11,7 +11,7 @@
   // Focus alone never opens the history dropdown, including when a URL is prefilled.
   let typedThisFocus=false;
   let historyShown=0,historyRevision=0;
-  let dismissTimer=null,fadeTimer=null,pointerInForm=false,pointerInDropdown=false,activeTabId,nativeHeight=0;
+  let dismissTimer=null,fadeTimer=null,pointerInForm=false,pointerInDropdown=false,activeTabId,nativeHeight=0,nativeHeightPending=false;
   const OUTSIDE_DELAY=5000,FADE_DURATION=150;
   const safe=url=>{try{const parsed=new URL(url);return parsed.protocol==='https:'&&!parsed.username&&!parsed.password;}catch{return false;}};
   const privateActive=()=>{
@@ -52,7 +52,7 @@
     dropdown?.remove();dropdown=null;pointerInDropdown=false;
     address.setAttribute('aria-expanded','false');
     address.removeAttribute('aria-activedescendant');
-    if(hadDropdown&&window.__TAURI__){nativeHeight=0;void command('address-suggestions-overlay',0);}
+    if(hadDropdown&&window.__TAURI__)requestNativeHeight(0);
   }
   function suggestionHost(){
     if(dropdown)return dropdown;
@@ -67,6 +67,30 @@
     address.setAttribute('aria-expanded','true');
     return host;
   }
+  // A rapid tab switch, typing, or native resize can change the requested
+  // overlay height while the previous asynchronous IPC is still pending.
+  // Never let a late OPEN overwrite a newer CLOSE at the native compositor.
+  // Send only one transaction at a time, coalescing to the latest height.
+  function requestNativeHeight(height){
+    if(height===nativeHeight)return;
+    nativeHeight=height;
+    if(!nativeHeightPending)void commitNativeHeight();
+  }
+  async function commitNativeHeight(){
+    nativeHeightPending=true;
+    const height=nativeHeight,host=dropdown;
+    try{
+      const result=await command('address-suggestions-overlay',height);
+      if(height>0&&dropdown===host&&host&&height===nativeHeight&&Number.isFinite(result?.viewportHeight)){
+        const box=form.getBoundingClientRect();
+        const limit=Math.max(1,Math.min(335,Math.floor(result.viewportHeight*.56),Math.floor(result.viewportHeight-box.bottom-7)))+'px';
+        if(host.style.maxHeight!==limit){host.style.maxHeight=limit;positionSuggestions();}
+      }
+    }catch{}finally{
+      nativeHeightPending=false;
+      if(height!==nativeHeight)void commitNativeHeight();
+    }
+  }
   function positionSuggestions(){
     if(!dropdown)return;
     const box=form.getBoundingClientRect();
@@ -79,14 +103,7 @@
     // on unrelated website/video controls until the history lifetime expires.
     if(window.__TAURI__){
       const height=Math.ceil((dropdown.getBoundingClientRect().bottom||box.bottom+338)+4);
-      if(height!==nativeHeight){
-        nativeHeight=height;const host=dropdown;
-        void command('address-suggestions-overlay',height).then(result=>{
-          if(dropdown!==host||height!==nativeHeight||!Number.isFinite(result?.viewportHeight))return;
-          const limit=Math.max(1,Math.min(335,Math.floor(result.viewportHeight*.56),Math.floor(result.viewportHeight-box.bottom-7)))+'px';
-          if(host.style.maxHeight!==limit){host.style.maxHeight=limit;positionSuggestions();}
-        }).catch(()=>{});
-      }
+      requestNativeHeight(height);
     }
   }
   function highlight(){
