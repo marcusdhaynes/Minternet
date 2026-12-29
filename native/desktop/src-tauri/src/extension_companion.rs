@@ -19,7 +19,7 @@ use windows::{core::PCWSTR,Win32::{Foundation::{HANDLE,CloseHandle},System::JobO
 pub struct Companions(Mutex<HashMap<String,Running>>,Mutex<HashMap<String,Instant>>);
 #[derive(Clone)]
 struct Descriptor{
-    id:String,name:String,exe:PathBuf,sha:String,scope:tauri::Url,presence:String,link_event:String
+    id:String,name:String,exe:PathBuf,sha:String,scope:tauri::Url,presence:String,link_event:String,workspace:bool
 }
 fn valid_id(id:&str)->bool{id.len()==24&&id.bytes().all(|b|b.is_ascii_hexdigit())}
 fn event_name(s:&str)->bool{!s.is_empty()&&s.len()<=80&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b':')}
@@ -28,10 +28,16 @@ fn in_scope(url:&tauri::Url,scope:&tauri::Url)->bool{
 }
 fn descriptor(app:&AppHandle,source:&str,id:&str)->Result<Descriptor,String>{
     if source!="minternet"||!valid_id(id){return Err("Native companions require an installed Minternet extension package".into());}
-    let dir=super::super::extensions::active_dir(app)?.join(format!("{source}-{id}"));
+    let folder=format!("{source}-{id}");
+    let ordinary=super::super::extensions::active_dir(app)?.join(&folder);
+    let separate=super::super::extensions::workspace_active_dir(app)?.join(&folder);
+    let workspace=separate.join("manifest.json").is_file();
+    if workspace&&ordinary.join("manifest.json").is_file(){return Err("Ambiguous native extension identity".into());}
+    let dir=if workspace{separate}else{ordinary};
     let root=dir.canonicalize().map_err(|_|"Enable the installed extension first")?;
     let manifest:Value=serde_json::from_slice(&fs::read(root.join("manifest.json")).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
     let spec=manifest.pointer("/minternet/nativeCompanion").ok_or("No native companion in this package")?;
+    if workspace!=(spec.get("workspace").and_then(Value::as_bool)==Some(true)){return Err("Workspace descriptor is stored in the wrong extension directory".into());}
     let file=spec.get("file").and_then(Value::as_str).ok_or("Missing companion executable")?;
     let relative=Path::new(file);
     if !file.starts_with("native/")||file.contains('\\')||file.contains(':')||
@@ -49,7 +55,7 @@ fn descriptor(app:&AppHandle,source:&str,id:&str)->Result<Descriptor,String>{
     let presence=spec.get("presenceEvent").and_then(Value::as_str).filter(|s|event_name(s)).ok_or("Invalid extension presence event")?.to_owned();
     let link_event=spec.get("linkEvent").and_then(Value::as_str).filter(|s|event_name(s)).ok_or("Invalid extension link event")?.to_owned();
     let name=manifest.get("name").and_then(Value::as_str).unwrap_or("Native extension").chars().take(100).collect();
-    Ok(Descriptor{id:id.to_owned(),name,exe,sha,scope,presence,link_event})
+    Ok(Descriptor{id:id.to_owned(),name,exe,sha,scope,presence,link_event,workspace})
 }
 fn verify_file(d:&Descriptor)->Result<(),String>{
     let mut file=fs::File::open(&d.exe).map_err(|e|e.to_string())?;
@@ -134,6 +140,8 @@ impl Running{
     }
 }
 fn dispatch_presence(app:&AppHandle,d:&Descriptor,available:bool){
+    // The workspace launcher never communicates with any existing site tab.
+    if d.workspace{return;}
     let script=format!("window.dispatchEvent(new CustomEvent({},{{detail:{{available:{available}}}}}))",json!(d.presence));
     let labels=app.state::<Mutex<super::super::Browser>>().lock().map(|b|
         b.tabs.iter().filter(|t|!t.private&&!t.tor&&t.secret_id.is_none()).filter_map(|t|t.view.clone()).collect::<Vec<_>>()).unwrap_or_default();
@@ -143,6 +151,7 @@ fn close_probe(app:&AppHandle,id:&str){
     if let Some(view)=app.get_webview(&format!("extension-probe-{id}")){let _=view.close();}
 }
 fn dispatch_web(app:&AppHandle,d:&Descriptor,web:&Value){
+    if d.workspace{return;}
     let mode=web.get("mode").and_then(Value::as_str).unwrap_or("");
     if mode=="close"{close_probe(app,&d.id);return;}
     if !matches!(mode,"probe"|"open"){return;}

@@ -20,6 +20,13 @@ fn disabled_dir(app:&AppHandle)->Result<PathBuf,String>{
     Ok(app.path().app_data_dir().map_err(|e|e.to_string())?
         .join("extensions").join("disabled"))
 }
+// Workspace-only launchers are never passed to WebView2's extension loader.
+pub fn workspace_active_dir(app:&AppHandle)->Result<PathBuf,String>{
+    Ok(app.path().app_data_dir().map_err(|e|e.to_string())?.join("extensions").join("workspace-installed"))
+}
+fn workspace_disabled_dir(app:&AppHandle)->Result<PathBuf,String>{
+    Ok(app.path().app_data_dir().map_err(|e|e.to_string())?.join("extensions").join("workspace-disabled"))
+}
 pub fn any_enabled(app:&AppHandle)->bool{
     let Ok(dir)=active_dir(app) else{return false};
     fs::read_dir(dir).map(|entries|entries.flatten().any(|e|
@@ -32,7 +39,7 @@ pub fn isolated_site_dir(app:&AppHandle)->Result<PathBuf,String>{
 }
 fn source_ok(source:&str)->bool{matches!(source,"minternet"|"firefox"|"chrome")}
 fn extension_id_ok(id:&str)->bool{id.len()==24 && id.bytes().all(|b|b.is_ascii_hexdigit())}
-fn metadata(dir:&Path,source:&str,enabled:bool,id:String)->Option<Value>{
+fn metadata(dir:&Path,source:&str,enabled:bool,id:String,workspace:bool)->Option<Value>{
     let manifest:Value=serde_json::from_slice(&fs::read(dir.join("manifest.json")).ok()?).ok()?;
     let name=manifest.get("name")?.as_str()?.chars().take(120).collect::<String>();
     let version=manifest.get("version")?.as_str()?.chars().take(50).collect::<String>();
@@ -45,18 +52,19 @@ fn metadata(dir:&Path,source:&str,enabled:bool,id:String)->Option<Value>{
     Some(json!({"id":id,"source":source,"name":name,"version":version,
         "nativeMediaServer":native_media,"marmaladeToolbar":marmalade_toolbar,
         "nativeCompanion":source=="minternet"&&manifest.pointer("/minternet/nativeCompanion").is_some(),
+        "nativeWorkspace":workspace&&source=="minternet"&&manifest.pointer("/minternet/nativeCompanion/workspace").and_then(Value::as_bool)==Some(true),
         "settingsGroup":manifest.pointer("/minternet/settingsGroup").and_then(Value::as_str)
             .unwrap_or("").chars().take(60).collect::<String>(),
         "settingsSection":manifest.pointer("/minternet/settingsSection").and_then(Value::as_str)
             .unwrap_or("").chars().take(60).collect::<String>(),
-        "enabled":enabled,"restartRequired":true,
+        "enabled":enabled,"restartRequired":!workspace,
         "permissions":manifest.get("permissions").and_then(Value::as_array)
             .map(|v|v.iter().filter_map(Value::as_str)
                  .take(20).collect::<Vec<_>>()).unwrap_or_default()}))
 }
 pub fn list(app:&AppHandle)->Result<Value,String>{
     let mut entries=Vec::new();
-    for (root,enabled) in [(active_dir(app)?,true),(disabled_dir(app)?,false)]{
+    for (root,enabled,workspace) in [(active_dir(app)?,true,false),(disabled_dir(app)?,false,false),(workspace_active_dir(app)?,true,true),(workspace_disabled_dir(app)?,false,true)]{
         if !root.is_dir(){continue;}
         for entry in fs::read_dir(root).map_err(|e|e.to_string())?.flatten(){
             let Ok(kind)=entry.file_type() else{continue};
@@ -66,7 +74,7 @@ pub fn list(app:&AppHandle)->Result<Value,String>{
             let source=parts.next().unwrap_or("");
             let id=parts.next().unwrap_or("");
             if !source_ok(source)||!extension_id_ok(id){continue;}
-            if let Some(record)=metadata(&entry.path(),source,enabled,id.into()){
+            if let Some(record)=metadata(&entry.path(),source,enabled,id.into(),workspace){
                 entries.push(record);
             }
         }
@@ -168,6 +176,7 @@ fn import_package(app:&AppHandle,source:&str,path:&Path)->Result<Value,String>{
         };
         let manifest:Value=serde_json::from_slice(&fs::read(root.join("manifest.json"))
             .map_err(|e|e.to_string())?).map_err(|_|"Invalid manifest.json")?;
+        if manifest.pointer("/minternet/nativeCompanion/workspace").and_then(Value::as_bool)==Some(true){return Err("Use the verified workspace-only .mext importer".into());}
         let version=manifest.get("manifest_version").and_then(Value::as_u64).unwrap_or(0);
         if !matches!(version,2|3){return Err("Manifest V2 or V3 required".into());}
         if manifest.get("name").and_then(Value::as_str).filter(|n|!n.is_empty()).is_none()
@@ -180,7 +189,7 @@ fn import_package(app:&AppHandle,source:&str,path:&Path)->Result<Value,String>{
         }else{
             fs::rename(&root,&final_dir).map_err(|e|e.to_string())?;
         }
-        metadata(&final_dir,source,true,id).ok_or("Extension metadata missing".into())
+        metadata(&final_dir,source,true,id,false).ok_or("Extension metadata missing".into())
     })();
     let _=fs::remove_dir_all(&staging);
     result
@@ -192,24 +201,30 @@ pub fn import(app:&AppHandle,source:&str,path:&Path)->Result<Value,String>{
 pub fn set_enabled(app:&AppHandle,source:&str,id:&str,enabled:bool)->Result<Value,String>{
     if !source_ok(source)||!extension_id_ok(id){return Err("Invalid extension identifier".into());}
     let folder=format!("{source}-{id}");
-    let from=if enabled{disabled_dir(app)?}else{active_dir(app)?};
-    let to=if enabled{active_dir(app)?}else{disabled_dir(app)?};
+    let normal_from=if enabled{disabled_dir(app)?}else{active_dir(app)?};
+    let workspace_from=if enabled{workspace_disabled_dir(app)?}else{workspace_active_dir(app)?};
+    let workspace=workspace_from.join(&folder).join("manifest.json").is_file();
+    if workspace&&normal_from.join(&folder).join("manifest.json").is_file(){return Err("Ambiguous extension identity".into());}
+    let from=if workspace{workspace_from}else{normal_from};
+    let to=if workspace{if enabled{workspace_active_dir(app)?}else{workspace_disabled_dir(app)?}}
+        else{if enabled{active_dir(app)?}else{disabled_dir(app)?}};
     let path=from.join(&folder);
     if !path.join("manifest.json").is_file(){return Err("Extension not found".into());}
     fs::create_dir_all(&to).map_err(|e|e.to_string())?;
     if to.join(&folder).exists(){return Err("Extension already exists".into());}
     fs::rename(path,to.join(folder)).map_err(|e|e.to_string())?;
-    Ok(json!({"ok":true,"restartRequired":true}))
+    Ok(json!({"ok":true,"restartRequired":!workspace}))
 }
 pub fn remove(app:&AppHandle,source:&str,id:&str)->Result<Value,String>{
     if !source_ok(source)||!extension_id_ok(id){return Err("Invalid extension identifier".into());}
     let folder=format!("{source}-{id}");
-    let dir=[active_dir(app)?,disabled_dir(app)?].into_iter()
-        .map(|root|root.join(&folder))
-        .find(|path|path.join("manifest.json").is_file())
-        .ok_or("Extension not found")?;
+    let mut matches=[(active_dir(app)?,false),(disabled_dir(app)?,false),(workspace_active_dir(app)?,true),(workspace_disabled_dir(app)?,true)].into_iter()
+        .map(|(root,workspace)|(root.join(&folder),workspace))
+        .filter(|(path,_)|path.join("manifest.json").is_file());
+    let (dir,workspace)=matches.next().ok_or("Extension not found")?;
+    if matches.next().is_some(){return Err("Ambiguous extension identity".into());}
     fs::remove_dir_all(dir).map_err(|e|e.to_string())?;
-    Ok(json!({"ok":true,"restartRequired":true}))
+    Ok(json!({"ok":true,"restartRequired":!workspace}))
 }
 #[cfg(test)]
 mod tests{

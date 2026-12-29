@@ -1,0 +1,21 @@
+Minternet optional Chromium extension workspace
+
+This component uses Chromium Embedded Framework (CEF) 156.0.35+gee5e2fa,
+based on Chromium 156.0.8078.149, in its official Windows x64 minimal
+distribution. The original CEF LICENSE.txt and README.txt are included
+unmodified. Chrome/Chromium and component third-party notices are available
+through chrome://credits/ and about:license within the workspace.
+
+CEF source and build documentation: https://github.com/chromiumembedded/cef
+CEF official binaries: https://cef-builds.spotifycdn.com/index.html
+CEF upstream SDK SHA-256: 4220c0606d745d0b1e2f0e268dedb98843137e22466efde4e190094d9ea89699
+
+Muse from Meta is NOT bundled or redistributed here. It is a separate vendor
+WebExtension installed through the official Chrome Web Store with its own
+permission prompt, license and account authorization. Neither CEF, Chromium
+nor Meta endorses this independent Minternet integration.
+
+This optional workspace is separate from existing Minternet WebView2 tabs,
+profiles, credentials, history, private pages and Tor. It hosts real Chromium
+extension side panels within its own browser window. It is not a replacement
+for the standard Minternet engine.

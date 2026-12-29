@@ -1,0 +1,20 @@
+'use strict';
+const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const read=p=>fs.readFileSync(path.join(__dirname,'..',p),'utf8');
+test('workspace-only native launchers stay outside all WebView2 extension paths and tab profile activation',()=>{
+ const native=read('native/desktop/src-tauri/src/extensions.rs'),archive=read('native/desktop/src-tauri/src/extension_archive.rs'),main=read('native/desktop/src-tauri/src/main.rs'),host=read('native/desktop/src-tauri/src/extension_companion.rs');
+ assert.match(native,/join\("workspace-installed"\)/);
+ assert.match(native,/join\("workspace-disabled"\)/);
+ const any=native.slice(native.indexOf('pub fn any_enabled'),native.indexOf('pub fn isolated_site_dir'));
+ assert.match(any,/active_dir\(app\)/);
+ assert.doesNotMatch(any,/workspace/);
+ assert.match(archive,/verify_workspace_shape\(candidate,source,&file,&scan\)/);
+ assert.match(archive,/destination=if workspace\{&workspace_active\}else\{&active\}/);
+ const activation=main.slice(main.indexOf('async fn activate_imported_extensions'),main.indexOf('// Only the trusted chrome Connect action'));
+ assert.match(activation,/filter\(\|entry\|entry\.get\("nativeWorkspace"\)/);
+ assert.ok(activation.indexOf('if entries.is_empty(){return Ok(0);}')<activation.indexOf('let regular='));
+ assert.match(host,/workspace_active_dir\(app\)/);
+ assert.match(host,/fn dispatch_presence[^\n]*\{\n\s*\/\/[^\n]*\n\s*if d\.workspace\{return;\}/);
+ assert.match(host,/fn dispatch_web[^\n]*\{\n\s*if d\.workspace\{return;\}/);
+ assert.match(host,/verify_file\(d\)/);
+});
