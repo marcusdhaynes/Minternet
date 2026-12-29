@@ -48,7 +48,7 @@
     const detail=make('div','extensions-installed-detail');
     const title=make('strong','',entry.name||'Unnamed extension');
     const meta=make('small','',entry.source+' · v'+(entry.version||'?')+
-      ' · '+(entry.enabled?'Enabled after restart':'Disabled after restart'));
+      ' · '+(entry.nativeWorkspace?(entry.enabled?'Enabled · separate workspace':'Disabled · workspace closed'):(entry.enabled?'Enabled after restart':'Disabled after restart')));
     detail.append(title,meta);
     if(Array.isArray(entry.permissions)&&entry.permissions.length){
       detail.append(make('small','extensions-permissions',
