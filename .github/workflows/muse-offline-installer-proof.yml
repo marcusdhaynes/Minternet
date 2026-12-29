@@ -1,0 +1,32 @@
+name: Final exact optional Muse installer and release sums (no publish)
+on:
+  push:
+    branches: [muse-final-offline-installer-proof-20261229]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: muse-workspace-manager-candidate
+          run-id: 52581085917
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/workspace-helper-artifact
+      - name: Pinned offline installer final exact component and sandbox qualification
+        run: python tests/muse-offline-installer-proof.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse-final-explicit-installer-and-checksums
+          path: ${{ env.MUSE_HELPER_ARTIFACT }}
+          retention-days: 3
