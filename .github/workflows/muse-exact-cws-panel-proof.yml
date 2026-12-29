@@ -1,0 +1,28 @@
+name: Exact official Muse native panel visual proof (no publish)
+on:
+  push:
+    branches: [muse-exact-cws-panel-proof-20261229]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: muse-workspace-unsigned-candidate
+          run-id: 52577672461
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/muse-candidate-artifact
+      - run: python -m pip install pywinauto==0.6.9
+      - name: Official Muse installation and real native side-panel controls
+        run: python tests/muse-exact-cws-panel-proof.py
