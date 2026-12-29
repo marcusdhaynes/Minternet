@@ -1,0 +1,24 @@
+name: Disposable Muse app-specific native messaging policy proof
+on:
+  push:
+    branches: [muse-workspace-policy-proof-20261229]
+permissions:
+  contents: read
+concurrency:
+  group: disposable-cef-win-owned-workspace-qualification-20261229
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/muse-workspace-policy-proof-20261229'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact CEF sandbox bootstrap app-owned workspace proof
+        run: python tests/cef-policy-proof.py
