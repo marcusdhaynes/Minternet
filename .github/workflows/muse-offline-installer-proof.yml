@@ -1,0 +1,27 @@
+name: Optional Muse offline installer qualification (no publish)
+on:
+  push:
+    branches: [muse-offline-installer-proof-20261229]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: muse-workspace-manager-candidate
+          run-id: 52580025834
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/workspace-helper-artifact
+      - name: Pinned offline component installer negative and exact sandbox launch tests
+        run: python tests/muse-offline-installer-proof.py
