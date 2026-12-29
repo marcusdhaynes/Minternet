@@ -1,0 +1,28 @@
+name: Optional Muse stable distribution qualification (no publish)
+on:
+  push:
+    branches: [muse-stable-distribution-qualification-20261229]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      MINTERNET_MUSE_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact upstream SDK digest, licensing, component and launcher lifecycle
+        run: python tools/muse-workspace/build_and_qualify.py
+      - name: Keep qualified distribution candidates (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-workspace-stable-unsigned-candidate
+          path: ${{ env.MUSE_CANDIDATE_DIR }}
+          retention-days: 3
