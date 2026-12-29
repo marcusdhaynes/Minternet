@@ -623,6 +623,21 @@ byId('address').addEventListener('input',event=>{
   // Do not instantiate a background WebView2 controller while the user is
   // typing: controller creation can transfer OS keyboard focus mid-keystroke.
 });
+// A normal mouse click places the caret *after* the focus handler runs.
+// Select a committed address on its first simple click instead of on focus
+// alone; keep drafts, double-clicks and deliberate drag-selection editable.
+let addressPress=null;
+byId('address').addEventListener('pointerdown',event=>{
+  if(event.button!==0||event.detail>1){addressPress=null;return;}
+  const field=event.currentTarget;
+  addressPress={x:event.clientX,y:event.clientY,select:field.dataset.minternetTyped!=='true'};
+});
+byId('address').addEventListener('pointercancel',()=>{addressPress=null;});
+byId('address').addEventListener('click',event=>{
+  const press=addressPress;addressPress=null;
+  if(!press?.select||event.detail>1||Math.hypot(event.clientX-press.x,event.clientY-press.y)>4)return;
+  if(event.currentTarget.dataset.minternetTyped!=='true')event.currentTarget.select();
+});
 byId('address').addEventListener('focus', event => {
   addressFocused = true;
   if(event.target.dataset.minternetTyped!=='true')event.target.select();
@@ -640,7 +655,7 @@ byId('address').addEventListener('blur', () => {
 });
 window.addEventListener('keydown', event => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'l') {
-    event.preventDefault(); byId('address').focus();
+    event.preventDefault(); byId('address').focus(); byId('address').select();
   }
 });
 

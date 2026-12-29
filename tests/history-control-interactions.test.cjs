@@ -20,9 +20,9 @@ class Element{
 const tick=async()=>{for(let i=0;i<10;i++)await Promise.resolve();};
 function fixture(){
  let now=0,id=0,clock=new Map(),calls=[],stateCb;
- const body=new Element('body'),nodes=Object.fromEntries(['back','forward','address','addressForm','historyManagerOpen'].map(id=>[id,new Element(id)]));
+ const winEvents={};const body=new Element('body'),nodes=Object.fromEntries(['back','forward','address','addressForm','historyManagerOpen'].map(id=>[id,new Element(id)]));
  const document={body,activeElement:nodes.address,getElementById:id=>nodes[id],createElement:tag=>new Element(tag),addEventListener(){},removeEventListener(){}};
- const window={addEventListener(){},minternetToast(){},__TAURI__:{},minternet:{onState:cb=>{stateCb=cb;cb({activeId:1})},command:async(n,v)=>{
+ const window={addEventListener(n,f){(winEvents[n]??=[]).push(f)},minternetToast(){},__TAURI__:{},minternet:{onState:cb=>{stateCb=cb;cb({activeId:1})},command:async(n,v)=>{
    calls.push([n,v]);if(n==='navigation-history-list')return [];
    if(n==='history-search')return [{url:'https://example.test/',title:'Example'}];
    if(n==='undo')return {undone:true};
@@ -35,7 +35,7 @@ function fixture(){
   now=stop;
  };
  const run=f=>vm.runInNewContext(read(f),context);
- return {body,nodes,document,window,calls,advance,run,tab:id=>stateCb({activeId:id})};
+ return {body,nodes,document,window,calls,advance,run,tab:id=>stateCb({activeId:id}),windowBlur:()=>winEvents.blur.forEach(f=>f())};
 }
 test('Back hold offers Undo first even with no previous page; click remains Back only when available',async()=>{
  const h=fixture();h.run('ui/chrome-tools.js');h.run('ui/navigation-history-ui.js');
@@ -55,13 +55,13 @@ test('address history remains while hovered despite blur, cancels old deadline o
  h.nodes.address.value='exam';h.nodes.address.fire('input');await tick();
  const popup=h.body.querySelector('.address-suggestions');assert.ok(popup);assert.equal(h.calls.at(-1)[0],'address-suggestions-overlay');
  h.nodes.addressForm.fire('pointerleave');popup.fire('pointerenter');
- h.document.activeElement=null;h.nodes.address.fire('blur');h.advance(20000);assert.ok(h.body.querySelector('.address-suggestions'));
+ h.document.activeElement=null;h.nodes.address.fire('blur');h.windowBlur();h.advance(20000);assert.ok(h.body.querySelector('.address-suggestions'));
  popup.fire('pointerleave');h.advance(4999);assert.equal(popup.classList.contains('history-fading'),false);
  popup.fire('pointerenter');h.advance(20000);assert.ok(h.body.querySelector('.address-suggestions'));
  popup.fire('pointerleave');h.advance(5000);assert.equal(popup.classList.contains('history-fading'),true);
  popup.fire('pointerenter');h.advance(500);assert.equal(popup.classList.contains('history-fading'),false);assert.ok(h.body.querySelector('.address-suggestions'));
  popup.fire('pointerleave');h.advance(5000+150);assert.equal(h.body.querySelector('.address-suggestions'),null);
- assert.deepEqual(h.calls.filter(x=>x[0]==='address-suggestions-overlay'),[['address-suggestions-overlay',true],['address-suggestions-overlay',false]]);
+ assert.deepEqual(h.calls.filter(x=>x[0]==='address-suggestions-overlay'),[['address-suggestions-overlay',64],['address-suggestions-overlay',0]]);
 });
 test('tab switch removes stale prior-tab history immediately, independent of delayed hover dismissal',async()=>{
  const h=fixture();h.run('ui/history-ui.js');

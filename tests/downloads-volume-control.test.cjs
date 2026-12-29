@@ -153,7 +153,7 @@ test('both native layout paths and trusted drag release share download lease sem
   assert.match(refresh,/state\.any_overlay_open\(\)/);
   assert.match(refresh,/state\.any_overlay_open\(\) == overlay_open/);
   assert.match(periodic,/value\.any_overlay_open\(\)/);
-  assert.match(periodic,/if home\|\|overlay_open \{height\}else\{top\.min\(height\)\}/);
+  assert.match(periodic,/LayoutCache::chrome_height\(home,full_overlay,address_height,top,height\)/);
   const command=source.slice(source.indexOf('"chrome-overlay" | "downloads-overlay" =>'),source.indexOf('"split-status" =>'));
   assert.match(command,/name=="downloads-overlay" && webview\.label\(\)!="chrome"/);
   assert.match(command,/state\.downloads_overlay_open = open;\s*\}else\{\s*state\.overlay_open = open;/);

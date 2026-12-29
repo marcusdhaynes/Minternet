@@ -523,8 +523,32 @@ jobs:
           $env:MINTERNET_TEST_CHROMIUM = $edge
           try {
             node scripts/popup-blocker-browser-smoke.cjs
+            node scripts/address-history-browser-smoke.cjs
           } finally {
             Remove-Item Env:MINTERNET_TEST_CHROMIUM -ErrorAction SilentlyContinue
+          }
+      - name: Qualify exact native address selection, hover lifetime and bounded chrome overlay
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted runner only' }
+          $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--minternet-address-history-smoke" -PassThru
+          $marker = Join-Path $env:TEMP "minternet-address-history-$($p.Id).ok"
+          try {
+            $passed = $false
+            for ($i=0;$i -lt 55;$i++) {
+              Start-Sleep -Seconds 2
+              $p.Refresh()
+              if ($p.HasExited) { throw 'Native address history smoke exited before proof' }
+              if (Test-Path $marker) { $passed=$true;break }
+            }
+            if (!$passed) { throw 'Exact native address selection, hover lifetime or bounded chrome geometry failed' }
+            Get-Content $marker | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          } finally {
+            if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
+            Remove-Item $marker -Force -ErrorAction SilentlyContinue
           }
       - name: Test real website navigation INSIDE native WebView2 via chrome IPC
         shell: pwsh

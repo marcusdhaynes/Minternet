@@ -991,7 +991,7 @@ fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
 
 #[derive(Default)]
 struct LayoutCache {
-    size_and_home: Option<(u32, u32, bool, bool, bool, u64, u32)>,
+    size_and_home: Option<(u32, u32, bool, bool, bool, u32, u64, u32)>,
     shown: HashSet<String>,
     bookmark_bar_visible: bool,
     overlay_open: bool,
@@ -999,10 +999,17 @@ struct LayoutCache {
     // popup dismissals, including asynchronous autofill/history commands.
     downloads_overlay_open: bool,
     media_overlay_open: bool,
+    address_overlay_height: u32,
 }
 impl LayoutCache {
-    fn any_overlay_open(&self)->bool {
+    fn full_overlay_open(&self)->bool {
         self.overlay_open || self.downloads_overlay_open || self.media_overlay_open
+    }
+    fn any_overlay_open(&self)->bool {
+        self.overlay_open || self.downloads_overlay_open || self.media_overlay_open || self.address_overlay_height>0
+    }
+    fn chrome_height(home:bool,full_overlay:bool,address_height:u32,top:f64,height:f64)->f64 {
+        if home||full_overlay{height}else{top.max(address_height as f64).min(height)}
     }
 }
 #[cfg(test)]
@@ -1020,6 +1027,23 @@ fn downloads_overlay_lease_is_independent() {
     cache.downloads_overlay_open=true;
     cache.downloads_overlay_open=false;
     assert!(cache.any_overlay_open());
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_address_overlay_keeps_unrelated_site_controls_accessible(){
+    let mut cache=LayoutCache::default();
+    assert_eq!(LayoutCache::chrome_height(false,cache.full_overlay_open(),cache.address_overlay_height,100.0,800.0),100.0);
+    cache.address_overlay_height=255;
+    assert!(cache.any_overlay_open());
+    assert_eq!(LayoutCache::chrome_height(false,cache.full_overlay_open(),cache.address_overlay_height,100.0,800.0),255.0);
+    cache.overlay_open=true;
+    assert_eq!(LayoutCache::chrome_height(false,cache.full_overlay_open(),cache.address_overlay_height,100.0,800.0),800.0);
+    cache.overlay_open=false;
+    assert_eq!(LayoutCache::chrome_height(false,cache.full_overlay_open(),cache.address_overlay_height,100.0,800.0),255.0);
+    cache.address_overlay_height=0;
+    assert!(!cache.any_overlay_open());
+    assert_eq!(LayoutCache::chrome_height(false,cache.full_overlay_open(),cache.address_overlay_height,100.0,800.0),100.0);
 }
 
 fn new_sync_id()->String {
@@ -2698,18 +2722,19 @@ fn refresh_layout(app: &tauri::AppHandle) {
     let split_count = if positions.len()>1 { positions.len() } else { 0 };
     let split_signature = positions.iter().fold(0u64, |hash,id|
         hash.wrapping_mul(37).wrapping_add(*id as u64));
-    let (bar_visible, overlay_open) = {
+    let (bar_visible, overlay_open, full_overlay, address_height) = {
         let cache = app.state::<Mutex<LayoutCache>>();
         let Ok(state) = cache.lock() else { return };
-        (state.bookmark_bar_visible, state.any_overlay_open())
+        (state.bookmark_bar_visible, state.any_overlay_open(), state.full_overlay_open(),state.address_overlay_height)
     };
     let top = CHROME + if bar_visible { BOOKMARK_BAR } else { 0.0 }
         + if find_visible(app) {FIND_BAR} else {0.0};
     if height <= top + 1.0 { return; }
     // Include active tab identity: a previously hidden WebView must get its
     // current viewport before being shown, even when window size is unchanged.
+    let chrome_height=LayoutCache::chrome_height(show_home,full_overlay,address_height,top,height);
     let signature = (physical.width, physical.height, show_home,
-        bar_visible, overlay_open, split_signature, active_id);
+        bar_visible, overlay_open, chrome_height.ceil() as u32, split_signature, active_id);
     {
         let cache = app.state::<Mutex<LayoutCache>>();
         let Ok(state) = cache.lock() else { return };
@@ -2718,8 +2743,7 @@ fn refresh_layout(app: &tauri::AppHandle) {
 
     let mut applied = true;
     if let Some(chrome) = app.get_webview("chrome") {
-        let full = show_home || overlay_open;
-        let height_for_chrome = if full { height } else { top.min(height) };
+        let height_for_chrome = chrome_height;
         if chrome.set_size(LogicalSize::new(width, height_for_chrome)).is_err() {
             applied = false;
         }
@@ -2779,7 +2803,7 @@ fn refresh_layout(app: &tauri::AppHandle) {
     // be retried on the next resize/tab switch, never permanently skipped.
     let cache = app.state::<Mutex<LayoutCache>>();
     if let Ok(mut state) = cache.lock() {
-        if state.bookmark_bar_visible == bar_visible && state.any_overlay_open() == overlay_open {
+        if state.bookmark_bar_visible == bar_visible && state.any_overlay_open() == overlay_open && state.address_overlay_height==address_height && state.full_overlay_open()==full_overlay {
             state.size_and_home = if applied {Some(signature)} else {None};
         }
     };
@@ -3244,10 +3268,10 @@ fn reconcile_visible_child_bounds(app:&tauri::AppHandle)->bool {
     let Some(window)=app.get_window("main") else{return false};
     let Ok((width,height))=dimensions(&window) else{return false};
     let scale=window.scale_factor().unwrap_or(1.0).max(0.1);
-    let (bar_visible,overlay_open)={
+    let (bar_visible,overlay_open,full_overlay,address_height)={
         let cache=app.state::<Mutex<LayoutCache>>();
         let Ok(value)=cache.lock() else{return false};
-        (value.bookmark_bar_visible,value.any_overlay_open())
+        (value.bookmark_bar_visible,value.any_overlay_open(),value.full_overlay_open(),value.address_overlay_height)
     };
     let top=CHROME+if bar_visible {BOOKMARK_BAR} else {0.0}
         +if find_visible(app){FIND_BAR}else{0.0};
@@ -3298,7 +3322,7 @@ fn reconcile_visible_child_bounds(app:&tauri::AppHandle)->bool {
     };
     if let Some(chrome)=app.get_webview("chrome"){
         fix(&chrome,0.0,0.0,width,
-            if home||overlay_open {height}else{top.min(height)});
+            LayoutCache::chrome_height(home,full_overlay,address_height,top,height));
     }
     for (index,label) in ids.iter().enumerate(){
         if let Some(view)=app.get_webview(label){
@@ -9831,6 +9855,40 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             display_active(&app);
             return Ok(json!({"ok":true}));
         }
+        "address-history-smoke-bounds" | "address-history-smoke-proof" => {
+            if webview.label()!="chrome"||!std::env::args().any(|a|a=="--minternet-address-history-smoke")||
+               std::env::var("RUNNER_ENVIRONMENT").ok().as_deref()!=Some("github-hosted"){
+                return Err("Unavailable outside disposable native address-history smoke".into());
+            }
+            let window=app.get_window("main").ok_or("Missing native fixture window")?;
+            let parent=window.inner_size().map_err(|e|e.to_string())?;
+            let chrome=webview.size().map_err(|e|e.to_string())?;
+            let label=app.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?
+                .active().filter(|t|t.url.starts_with("https://example.com/")).and_then(|t|t.view.clone()).ok_or("Missing synthetic site view")?;
+            let site=app.get_webview(&label).ok_or("Missing native fixture site")?;
+            let pos=site.position().map_err(|e|e.to_string())?;
+            let size=site.size().map_err(|e|e.to_string())?;
+            let scale=window.scale_factor().unwrap_or(1.0).max(0.1);
+            if name=="address-history-smoke-proof" {
+                let overlay=app.state::<Mutex<LayoutCache>>().lock().map_err(|e|e.to_string())?.address_overlay_height;
+                if overlay!=0||chrome.height>=parent.height||value.as_bool()!=Some(true){
+                    return Err("Native address history lease did not return to chrome-only bounds".into());
+                }
+                let marker=std::env::temp_dir().join(format!("minternet-address-history-{}.ok",std::process::id()));
+                std::fs::write(marker,"PASS exact native chrome: click selection, hover over focus loss, five-second dismissal, bounded overlay, unchanged site bounds").map_err(|e|e.to_string())?;
+            }
+            return Ok(json!({"ok":true,"chromeHeight":chrome.height as f64/scale,"windowHeight":parent.height as f64/scale,
+                "site":[pos.x,pos.y,size.width as i64,size.height as i64]}));
+        }
+        "address-suggestions-overlay" => {
+            if webview.label()!="chrome"{return Err("Address suggestions belong to trusted browser chrome".into());}
+            let height=value.as_u64().filter(|v|*v<=768).ok_or("Expected bounded address overlay height")? as u32;
+            let changed={let cache=app.state::<Mutex<LayoutCache>>();let mut state=cache.lock().map_err(|e|e.to_string())?;
+                if state.address_overlay_height==height{false}else{state.address_overlay_height=height;state.size_and_home=None;true}};
+            if changed{display_active(&app);}
+            let viewport_height=app.get_window("main").and_then(|w|dimensions(&w).ok()).map(|(_,h)|h);
+            return Ok(json!({"ok":true,"viewportHeight":viewport_height}));
+        }
         "chrome-overlay" | "downloads-overlay" => {
             if name=="downloads-overlay" && webview.label()!="chrome"{
                 return Err("Downloads overlay belongs to trusted browser chrome".into());
@@ -10874,6 +10932,8 @@ fn main() {
             // frontend IPC bridge used by address-bar submissions. This does
             // not invoke the operating system's default browser.
             let smoke = std::env::args().any(|a| a == "--minternet-smoke");
+            let address_history_smoke=std::env::args().any(|a|a=="--minternet-address-history-smoke")&&
+                std::env::var("RUNNER_ENVIRONMENT").ok().as_deref()==Some("github-hosted");
             let turbo_smoke = std::env::args().any(|a| a == "--minternet-turbo-smoke");
             let tor_browser_smoke = std::env::args().any(|a| a == "--minternet-tor-browser-smoke");
             #[cfg(any(windows,target_os="linux"))]
@@ -11114,6 +11174,53 @@ fn main() {
                                       window.minternetToast?.('Native media smoke failed: '+error);
                                     }
                                   },300);
+                                "#);
+                            } else if address_history_smoke {
+                                // This runs only on a disposable hosted Windows runner. It
+                                // exercises the exact packaged chrome, native IPC and child
+                                // WebView2 bounds without navigating to any streaming site.
+                                let _=view.eval(r#"
+                                  setTimeout(async()=>{
+                                    const call=(name,value)=>window.__TAURI__.core.invoke('browser_action',{name,value:value??null});
+                                    const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+                                    const until=async check=>{for(let i=0;i<140;i++){if(await check())return;await sleep(200);}throw Error('Address history fixture timed out');};
+                                    try{
+                                      await window.minternet.command('new');
+                                      await window.minternet.command('navigate','https://example.com');
+                                      await until(async()=>{const visits=await call('history-search','example.com');
+                                        return visits.some(v=>v.url.startsWith('https://example.com/'))&&document.getElementById('address').value.startsWith('https://example.com/');});
+                                      await sleep(5600);
+                                      const baseline=await call('address-history-smoke-bounds');
+                                      const address=document.getElementById('address'),form=document.getElementById('addressForm');
+                                      address.focus();address.setSelectionRange(1,1);
+                                      const rect=address.getBoundingClientRect(),coords={bubbles:true,button:0,clientX:rect.left+20,clientY:rect.top+10};
+                                      address.dispatchEvent(new PointerEvent('pointerdown',coords));
+                                      address.dispatchEvent(new MouseEvent('click',{...coords,detail:1}));
+                                      if(address.selectionStart!==0||address.selectionEnd!==address.value.length)throw Error('URL selection failed');
+                                      address.value='example.com';address.dispatchEvent(new Event('input',{bubbles:true}));
+                                      await until(()=>document.getElementById('addressSuggestions'));
+                                      const popup=document.getElementById('addressSuggestions');
+                                      popup.dispatchEvent(new PointerEvent('pointerenter'));
+                                      form.dispatchEvent(new PointerEvent('pointerleave'));
+                                      await sleep(450);
+                                      const opened=await call('address-history-smoke-bounds');
+                                      const bottom=popup.getBoundingClientRect().bottom;
+                                      if(opened.chromeHeight<bottom-2||opened.chromeHeight>=opened.windowHeight-10||
+                                         JSON.stringify(opened.site)!==JSON.stringify(baseline.site))throw Error('Address overlay must cover only its top band without resizing site');
+                                      address.blur();window.dispatchEvent(new Event('blur'));
+                                      await sleep(6100);
+                                      if(!popup.isConnected)throw Error('History vanished while hovered across window blur');
+                                      popup.dispatchEvent(new PointerEvent('pointerleave'));
+                                      await sleep(4700);
+                                      if(!popup.isConnected)throw Error('History vanished before five seconds off');
+                                      await until(()=>!popup.isConnected);
+                                      await sleep(300);
+                                      const closed=await call('address-history-smoke-bounds');
+                                      if(Math.abs(closed.chromeHeight-baseline.chromeHeight)>2||
+                                         JSON.stringify(closed.site)!==JSON.stringify(baseline.site))throw Error('Native history surface did not restore cleanly');
+                                      await call('address-history-smoke-proof',true);
+                                    }catch(e){window.minternetToast?.('Address history smoke failed: '+String(e));}
+                                  },500);
                                 "#);
                             } else if smoke || auth_popup_smoke || autofill_smoke ||
                                 passkey_smoke || cookie_smoke ||

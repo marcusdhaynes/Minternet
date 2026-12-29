@@ -36,15 +36,13 @@ if (window.__TAURI__ && !window.minternet) {
         if(name==='chrome-overlay'||name==='address-suggestions-overlay'||name==='downloads-overlay'||name==='media-launch-overlay'){
           if(name==='downloads-overlay')downloadsOverlayOpen=Boolean(payload);
           else if(name==='media-launch-overlay')mediaOverlayOpen=Boolean(payload);
-          else if(name==='address-suggestions-overlay')addressSuggestionsOpen=Boolean(payload);
+          else if(name==='address-suggestions-overlay')addressSuggestionsOpen=Number(payload)>0;
           else genericOverlayOpen=Boolean(payload);
           document.documentElement.classList.toggle('minternet-overlay-active',
             genericOverlayOpen||addressSuggestionsOpen||downloadsOverlayOpen||mediaOverlayOpen);
         }
-        // Address completion outlives unrelated generic popup dismissals.
-        // Aggregate these two leases before forwarding to the existing native gate.
-        if(name==='chrome-overlay'||name==='address-suggestions-overlay')
-          return await api.core.invoke('browser_action',{name:'chrome-overlay',value:genericOverlayOpen||addressSuggestionsOpen});
+        // Address completion independently owns a height-bounded chrome lease.
+        // Generic popup dismissal must not collapse that visible history.
         return await api.core.invoke('browser_action',{name,value:payload});
       }
       catch(err){ return {message:String(err)}; }

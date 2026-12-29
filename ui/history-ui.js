@@ -11,7 +11,7 @@
   // Focus alone never opens the history dropdown, including when a URL is prefilled.
   let typedThisFocus=false;
   let historyShown=0,historyRevision=0;
-  let dismissTimer=null,fadeTimer=null,pointerInForm=false,pointerInDropdown=false,activeTabId;
+  let dismissTimer=null,fadeTimer=null,pointerInForm=false,pointerInDropdown=false,activeTabId,nativeHeight=0;
   const OUTSIDE_DELAY=5000,FADE_DURATION=150;
   const safe=url=>{try{const parsed=new URL(url);return parsed.protocol==='https:'&&!parsed.username&&!parsed.password;}catch{return false;}};
   const privateActive=()=>{
@@ -52,7 +52,7 @@
     dropdown?.remove();dropdown=null;pointerInDropdown=false;
     address.setAttribute('aria-expanded','false');
     address.removeAttribute('aria-activedescendant');
-    if(hadDropdown&&window.__TAURI__)void command('address-suggestions-overlay',false);
+    if(hadDropdown&&window.__TAURI__){nativeHeight=0;void command('address-suggestions-overlay',0);}
   }
   function suggestionHost(){
     if(dropdown)return dropdown;
@@ -65,7 +65,6 @@
     host.addEventListener('pointerleave',()=>{pointerInDropdown=false;deferDismiss();});
     document.body.append(host);dropdown=host;
     address.setAttribute('aria-expanded','true');
-    if(window.__TAURI__)void command('address-suggestions-overlay',true);
     return host;
   }
   function positionSuggestions(){
@@ -74,6 +73,21 @@
     dropdown.style.top=(box.bottom+3)+'px';
     dropdown.style.left=Math.max(4,box.left)+'px';
     dropdown.style.width=Math.max(240,Math.min(box.width,innerWidth-box.left-8))+'px';
+    if(window.__TAURI__&&!dropdown.style.maxHeight)dropdown.style.maxHeight='335px';
+    // An address dropdown only needs its own top band of the native chrome.
+    // Extending the transparent chrome over the whole page prevents clicks
+    // on unrelated website/video controls until the history lifetime expires.
+    if(window.__TAURI__){
+      const height=Math.ceil((dropdown.getBoundingClientRect().bottom||box.bottom+338)+4);
+      if(height!==nativeHeight){
+        nativeHeight=height;const host=dropdown;
+        void command('address-suggestions-overlay',height).then(result=>{
+          if(dropdown!==host||height!==nativeHeight||!Number.isFinite(result?.viewportHeight))return;
+          const limit=Math.max(1,Math.min(335,Math.floor(result.viewportHeight*.56),Math.floor(result.viewportHeight-box.bottom-7)))+'px';
+          if(host.style.maxHeight!==limit){host.style.maxHeight=limit;positionSuggestions();}
+        }).catch(()=>{});
+      }
+    }
   }
   function highlight(){
     if(!dropdown)return;
@@ -150,8 +164,10 @@
     show(merged);
   }
   address.addEventListener('focus',()=>{
-    hidden=false;typedThisFocus=false;
-    hideSuggestions();
+    // The native chrome child can lose and regain focus while an existing
+    // hover result is visible: never destroy it just for refocusing.
+    hidden=false;if(dropdown){typedThisFocus=true;return;}
+    typedThisFocus=false;
   });
   address.addEventListener('input',()=>{
     hidden=false;typedThisFocus=Boolean(address.value.trim());cancelDismiss();
@@ -172,6 +188,14 @@
   });
   form.addEventListener('pointerenter',()=>{pointerInForm=true;cancelDismiss();});
   form.addEventListener('pointerleave',()=>{pointerInForm=false;deferDismiss();});
+  // Reconcile hover on every actual pointer movement, including when a
+  // result row was replaced asynchronously under a stationary pointer.
+  document.addEventListener('pointermove',event=>{
+    pointerInForm=form.contains(event.target);
+    pointerInDropdown=Boolean(dropdown?.contains(event.target));
+    if(pointerInForm||pointerInDropdown)cancelDismiss();else deferDismiss();
+  },true);
+  document.documentElement?.addEventListener('pointerleave',()=>{pointerInForm=false;pointerInDropdown=false;deferDismiss();});
   address.addEventListener('blur',()=>{
     // Focus loss alone must not dismiss a hovered history result.
     if(document.activeElement!==address)typedThisFocus=false;
@@ -278,7 +302,15 @@
     document.addEventListener('keydown',escape,true);
     await renderHistory();
   }
-  window.addEventListener?.('blur',()=>{if(manager)closeHistory();pointerInForm=false;pointerInDropdown=false;deferDismiss();});
+  window.addEventListener?.('blur',()=>{
+    if(manager)closeHistory();
+    // WebView2 may transfer OS focus while the physical cursor still hovers
+    // above chrome. Blur is not a pointer-leave event. Keep the genuine hover
+    // state unless the DOM explicitly says the pointer is elsewhere.
+    // The pointer enter/leave and move events are the sole source of hover
+    // truth, even if :hover itself becomes stale on an OS focus handoff.
+    deferDismiss();
+  });
   historyButton.addEventListener('click',()=>void openHistory());
   window.addEventListener('keydown',event=>{
     if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='h'){
@@ -288,7 +320,7 @@
   if(window.__TAURI__?.event?.listen)
     window.__TAURI__.event.listen('minternet:history-changed',()=>{
       if(manager)void renderHistory();
-      if(document.activeElement===address)void updateSuggestions();
+      if(document.activeElement===address&&!pointerInDropdown)void updateSuggestions();
     }).catch(()=>{});
   window.minternetHistory={open:openHistory,close:closeHistory};
 })();
