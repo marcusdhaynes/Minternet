@@ -1,0 +1,21 @@
+name: Disposable official Muse native panel smoke (no publish)
+on:
+  push:
+    branches: [muse-official-vendor-probe-20261229]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install websocket-client==1.8.0
+      - name: Genuine official signed Muse background and side panel in ephemeral profile
+        run: python tests/cef-vendor-probe.py
