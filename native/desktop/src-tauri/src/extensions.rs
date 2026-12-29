@@ -45,6 +45,7 @@ fn metadata(dir:&Path,source:&str,enabled:bool,id:String)->Option<Value>{
     Some(json!({"id":id,"source":source,"name":name,"version":version,
         "nativeMediaServer":native_media,"marmaladeToolbar":marmalade_toolbar,
         "nativeCompanion":source=="minternet"&&manifest.pointer("/minternet/nativeCompanion").is_some(),
+        "nativeWorkspace":source=="minternet"&&manifest.pointer("/minternet/nativeCompanion/workspace").and_then(Value::as_bool)==Some(true),
         "settingsGroup":manifest.pointer("/minternet/settingsGroup").and_then(Value::as_str)
             .unwrap_or("").chars().take(60).collect::<String>(),
         "settingsSection":manifest.pointer("/minternet/settingsSection").and_then(Value::as_str)
