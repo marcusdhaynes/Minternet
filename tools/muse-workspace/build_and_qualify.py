@@ -68,7 +68,8 @@ componentzip=out/"MuseWorkspace-engine-156.0.35-candidate.zip"
 with zipfile.ZipFile(componentzip,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=3) as z:
     for n,_ in items:z.write(component/n,"engine-156.0.35/"+n)
 (out/"candidate-checksums.json").write_text(json.dumps({"upstreamSdkSha256":sha256(archive),"componentSha256":sha256(componentzip),"mextSha256":sha256(mext),"componentFiles":len(items),"componentBytes":sum((component/n).stat().st_size for n,_ in items),"componentZipBytes":componentzip.stat().st_size,"mextBytes":mext.stat().st_size,"productionSigned":False},indent=2))
-(out/"SHA256SUMS.txt").write_text("".join(sha256(out/name)+"  "+name+"\n" for name in (mext.name,componentzip.name,"candidate-checksums.json")),encoding="ascii")
+(out/"Install-MuseWorkspace.ps1").write_text((source/"install-component.ps1.in").read_text(encoding="utf-8").replace("__MINTERNET_COMPONENT_SHA256__",sha256(componentzip)),encoding="utf-8")
+(out/"SHA256SUMS.txt").write_text("".join(sha256(out/name)+"  "+name+"\n" for name in (mext.name,componentzip.name,"candidate-checksums.json","Install-MuseWorkspace.ps1")),encoding="ascii")
 print((out/"candidate-checksums.json").read_text(),flush=True)
 # Exercise exactly the packaged launcher, never the user's installed browser.
 extract=ROOT/"mext";extract.mkdir()
