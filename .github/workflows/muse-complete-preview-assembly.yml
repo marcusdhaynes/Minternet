@@ -1,0 +1,44 @@
+name: Assemble exact unsigned nonlatest Muse preview (no publish)
+on:
+  push:
+    branches: [muse-complete-preview-assembly-20261229]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: muse-workspace-manager-candidate
+          run-id: 52581085917
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/preview-component
+      - uses: actions/download-artifact@v4
+        with:
+          name: minternet-native-manager-candidate
+          run-id: 52581085917
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/preview-browser
+      - uses: actions/download-artifact@v4
+        with:
+          name: muse-final-explicit-installer-and-checksums
+          run-id: 52582207166
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/preview-helper
+      - name: Verify exact candidate hashes, license, installer, and package compatibility
+        run: python tools/muse-workspace/assemble-preview.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse-complete-unsigned-nonlatest-preview
+          path: ${{ env.MUSE_COMPLETE_PREVIEW }}
+          retention-days: 3
