@@ -1,0 +1,36 @@
+name: Exact native Muse seeded fixture lifecycle (no publish)
+on:
+  push:
+    branches: [muse-native-exact-seeded-lifecycle-20261229]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  actual-manager:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      MINTERNET_MUSE_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: muse-workspace-manager-candidate
+          run-id: 52581085917
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/muse-candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: minternet-native-manager-candidate
+          run-id: 52581085917
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/minternet-candidate
+      - run: python -m pip install pywinauto==0.6.9 websocket-client==1.8.0
+      - name: Exact real native consent and workspace lifecycle using verified disposable seed (manual import not claimed)
+        run: python tests/muse-native-manager-proof.py "$env:RUNNER_TEMP/minternet-candidate/minternet_native.exe"
