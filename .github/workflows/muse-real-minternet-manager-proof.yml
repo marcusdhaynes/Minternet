@@ -1,0 +1,93 @@
+name: Actual Minternet Muse manager integration (no publish)
+on:
+  push:
+    branches: [muse-profile-isolated-manager-proof-20261229]
+permissions:
+  contents: read
+jobs:
+  component:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      MINTERNET_MUSE_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Qualify exact component, upstream license and stale-scope policy behavior
+        run: python tools/muse-workspace/build_and_qualify.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse-workspace-manager-candidate
+          path: ${{ env.MUSE_CANDIDATE_DIR }}
+          retention-days: 3
+  browser:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: native/desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+      - run: npm install --no-fund --no-audit
+      - name: Full Node regression qualification
+        working-directory: .
+        run: node --test
+      - name: Generate normal Minternet native app icons
+        run: |
+          python -m pip install --disable-pip-version-check --quiet pillow
+          python scripts/generate_icons.py
+      - name: Compile actual Minternet desktop candidate (no publish)
+        env:
+          MINTERNET_BUILD_RUN_ID: ${{ github.run_number }}
+          MINTERNET_BUILD_SHA: ${{ github.sha }}
+        run: npm run build
+      - name: Native source tests
+        run: cargo test --release --manifest-path src-tauri/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: minternet-native-manager-candidate
+          path: native/desktop/src-tauri/target/release/minternet_native.exe
+          retention-days: 3
+  actual-manager:
+    needs: [component,browser]
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      MINTERNET_MUSE_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: muse-workspace-manager-candidate
+          path: ${{ runner.temp }}/muse-candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: minternet-native-manager-candidate
+          path: ${{ runner.temp }}/minternet-candidate
+      - run: python -m pip install pywinauto==0.6.9
+      - name: Actual native manager import, Connect, genuine vendor first-run, stop on Disconnect/Disable/Remove
+        run: python tests/muse-native-manager-proof.py "$env:RUNNER_TEMP/minternet-candidate/minternet_native.exe"
