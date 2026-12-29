@@ -26,18 +26,19 @@
  }
  function paint(h){
   const s=h.state||{};
-  h.icon.dataset.state=kind(s);h.icon.title=h.entry.name+' · '+label(s);h.icon.setAttribute('aria-label',h.icon.title);
+  h.icon.dataset.state=kind(s);h.icon.title=h.entry.name+' · '+(h.entry.nativeWorkspace?(s.enabled?'Workspace open':'Workspace closed'):label(s));h.icon.setAttribute('aria-label',h.icon.title);
   for(const view of h.views){
    if(!view.root.isConnected){h.views.delete(view);continue;}
    const connect=view.root.querySelector('[data-op="connect"]'),needsConsent=s.approved!==true;
    connect.disabled=h.busy||!h.entry.enabled||!h.packageSha||s.enabled===true||s.linkPending===true;
-   connect.title=needsConsent?'Connect and allow native access':'Connect';
+   connect.title=h.entry.nativeWorkspace?(needsConsent?'Allow and open separate Muse workspace':'Open separate workspace'):(needsConsent?'Connect and allow native access':'Connect');
    connect.setAttribute('aria-label',connect.title);
    view.root.querySelector('[data-op="pause"]').disabled=h.busy||!s.enabled;
-   view.root.querySelector('[data-op="disconnect"]').disabled=h.busy||!s.signedIn&&!s.linkPending;
-   view.root.querySelector('[data-op="open"]').disabled=!h.scope;
+   view.root.querySelector('[data-op="disconnect"]').disabled=h.busy||(h.entry.nativeWorkspace?!s.enabled:!s.signedIn&&!s.linkPending);
+   view.root.querySelector('[data-op="open"]').disabled=!h.scope||h.entry.nativeWorkspace===true;
    view.info.textContent=h.error||(needsConsent&&h.packageSha?'Connect allows this installed extension to run desktop code with your Windows account permissions. Disable or remove it to stop native access.':label(s)+(s.email?' · '+s.email:''));
-   view.info.hidden=view.compact&&!h.error&&!(needsConsent&&h.packageSha);
+   if(h.entry.nativeWorkspace&&!h.error){view.info.textContent=needsConsent?'Allow this installed launcher to run a separate Chromium workspace. It does not access your existing Minternet tabs or logins. Install the matching verified component separately.':(s.enabled?'Separate Muse workspace is open. Vendor sign-in is managed in that window.':'Open the separate Muse workspace. Your existing tabs and logins remain separate.');}
+   view.info.hidden=view.compact&&!h.error&&!(needsConsent&&h.packageSha)&&!h.entry.nativeWorkspace;
   }
   position();
  }
@@ -57,6 +58,7 @@
   for(const op of ['connect','pause','disconnect','open']){
    const b=button(op,op[0].toUpperCase()+op.slice(1),icons[op]);
    b.addEventListener('click',e=>{if(!e.isTrusted)return;if(op==='open'){if(h.scope){close();void api.command('new-url',h.scope).catch(e=>window.minternetToast?.(String(e?.message||e)));}}else void action(h,op);});
+   if(op==='open'&&h.entry.nativeWorkspace)b.hidden=true;
    row.append(b);
   }
   root.append(row,info);parent.append(root);h.views.add({root,info,compact});paint(h);

@@ -1,0 +1,26 @@
+name: Muse optional workspace qualification (no publish)
+on:
+  push:
+    branches: [muse-optional-launcher-r2-20261229]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Qualify exact optional component and packaged extension launcher
+        run: python tools/muse-workspace/build_and_qualify.py
+      - name: Keep isolated test artifacts (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-workspace-unsigned-candidate
+          path: ${{ env.MUSE_CANDIDATE_DIR }}
+          retention-days: 3
