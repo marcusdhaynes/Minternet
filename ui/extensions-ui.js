@@ -48,7 +48,7 @@
     const detail=make('div','extensions-installed-detail');
     const title=make('strong','',entry.name||'Unnamed extension');
     const meta=make('small','',entry.source+' · v'+(entry.version||'?')+
-      ' · '+(entry.enabled?'Enabled after restart':'Disabled after restart'));
+      ' · '+(entry.nativeWorkspace?(entry.enabled?'Enabled · separate workspace':'Disabled · workspace closed'):(entry.enabled?'Enabled after restart':'Disabled after restart')));
     detail.append(title,meta);
     if(Array.isArray(entry.permissions)&&entry.permissions.length){
       detail.append(make('small','extensions-permissions',
@@ -115,7 +115,7 @@
     try{
       const result=await api.command(name,payload);
       if(result?.message)throw Error(result.message);
-      say('Extension updated. Restart Minternet to apply this change.');
+      say(result?.restartRequired===false?'Workspace launcher updated.':'Extension updated. Restart Minternet to apply this change.');
       await refresh();
     }catch(error){say('Extension change failed: '+String(error?.message||error));}
     finally{loading=false;}
@@ -123,7 +123,7 @@
   async function importExtension(source,button){
     if(loading)return;
     loading=true;button.disabled=true;
-    say('Choose an extension package. First import may reload ordinary tabs into the isolated extension profile.');
+    say('Choose an extension package. Ordinary browser extensions may reload ordinary tabs into their isolated profile; workspace-only launchers do not.');
     try{
       const result=await api.command('extensions-import',source);
       if(result?.message)throw Error(result.message);
@@ -142,7 +142,8 @@
             msg=>!msg.includes('incompatible browser variant')).slice(0,2).join('; '):''));
       }else{
         const names=installed.map(item=>item.name||'Extension').join(', ');
-        say(installed.length+' extension'+(installed.length===1?'':'s')+' imported: '+names+
+        if(installed.every(item=>item.nativeWorkspace===true))say('Workspace launcher imported: '+names+'. Existing tabs and profiles unchanged.');
+        else say(installed.length+' extension'+(installed.length===1?'':'s')+' imported: '+names+
           (result.activationError?'. Saved, but activation failed: '+result.activationError:
             result.restartRequired?'. Restart Minternet to activate.':
             result.activateOnNavigation?'. Available on next website navigation.':

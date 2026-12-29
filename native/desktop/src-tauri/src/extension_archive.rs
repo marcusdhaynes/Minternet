@@ -242,7 +242,7 @@ fn discover(bytes:&[u8],location:&str,depth:usize,source:&str,
 fn installed_names(active:&Path)->HashSet<String>{
     let mut names=HashSet::new();
     let Some(parent)=active.parent() else{return names;};
-    for folder in ["installed","disabled"]{
+    for folder in ["installed","disabled","workspace-installed","workspace-disabled"]{
         let Ok(entries)=fs::read_dir(parent.join(folder)) else{continue;};
         for entry in entries.flatten(){
             if !entry.file_type().map(|t|t.is_dir()&&!t.is_symlink()).unwrap_or(false){continue;}
@@ -257,11 +257,11 @@ fn installed_names(active:&Path)->HashSet<String>{
     }
     names
 }
-fn install(active:&Path,source:&str,candidate:&Candidate)->Result<Value,String>{
+fn install(active:&Path,source:&str,candidate:&Candidate,workspace:bool)->Result<Value,String>{
     let id=fingerprint(&candidate.files);
     let folder=format!("{source}-{id}");
     let destination=active.join(&folder);
-    let disabled=active.parent().ok_or("Invalid extensions directory")?.join("disabled");
+    let disabled=active.parent().ok_or("Invalid extensions directory")?.join(if workspace{"workspace-disabled"}else{"disabled"});
     if destination.exists()||disabled.join(&folder).exists(){
         return Err("Already imported".into());
     }
@@ -281,13 +281,67 @@ fn install(active:&Path,source:&str,candidate:&Candidate)->Result<Value,String>{
         }
         fs::rename(&staging,&destination).map_err(|e|e.to_string())?;
         Ok(json!({"id":id,"source":source,"name":candidate.name,
-            "version":candidate.version,"enabled":true,"restartRequired":true,
-            "nativeMediaServer":false,"packagePath":candidate.path,
+            "version":candidate.version,"enabled":true,"restartRequired":!workspace,
+            "nativeWorkspace":workspace,"nativeMediaServer":false,"packagePath":candidate.path,
             "verifiedChromiumId":candidate.verified_chromium_id}))
     })();
     if result.is_err(){let _=fs::remove_dir_all(&staging);}
     result
 }
+
+fn workspace_marker(candidate:&Candidate)->bool{
+    candidate.files.get("manifest.json").and_then(|b|serde_json::from_slice::<Value>(b).ok())
+        .and_then(|m|m.pointer("/minternet/nativeCompanion/workspace").and_then(Value::as_bool))==Some(true)
+}
+// Workspace-only packages are intentionally not WebExtensions. The exact
+// format is a single .mext ZIP containing no scripts/renderer permissions and
+// one SHA-256 bound native executable. Native consent and hash checks still
+// happen in the existing companion broker, never because of this marker.
+fn verify_workspace_shape(candidate:&Candidate,source:&str,filename:&str,scan:&Scan)->Result<(),String>{
+    if source!="minternet"||!filename.ends_with(".mext")||candidate.path!=format!("{filename}/manifest.json")
+        ||scan.archives!=1||scan.candidates.len()!=1||candidate.verified_chromium_id.is_some(){
+        return Err("Workspace-only launcher must be one direct Minternet .mext archive".into());
+    }
+    let m:Value=serde_json::from_slice(candidate.files.get("manifest.json").ok_or("Missing workspace manifest")?)
+        .map_err(|_|"Invalid workspace manifest")?;
+    let manifest=m.as_object().ok_or("Invalid workspace manifest")?;
+    if manifest.keys().any(|k|!matches!(k.as_str(),"manifest_version"|"name"|"version"|"description"|"permissions"|"minternet"))
+        ||m.get("manifest_version").and_then(Value::as_u64)!=Some(3)
+        ||!m.get("permissions").and_then(Value::as_array).is_some_and(Vec::is_empty){
+        return Err("Workspace-only launcher cannot contain browser permissions or scripts".into());
+    }
+    let min=m.get("minternet").and_then(Value::as_object).ok_or("Missing workspace configuration")?;
+    if min.len()!=1{return Err("Unexpected workspace configuration".into());}
+    let spec=m.pointer("/minternet/nativeCompanion").and_then(Value::as_object).ok_or("Missing native workspace descriptor")?;
+    if spec.len()!=6||spec.keys().any(|k|!matches!(k.as_str(),"file"|"sha256"|"workspace"|"webScope"|"presenceEvent"|"linkEvent")){
+        return Err("Invalid native workspace descriptor".into());
+    }
+    let file=spec.get("file").and_then(Value::as_str).ok_or("Missing workspace launcher")?;
+    safe_relative(file)?;
+    if !file.starts_with("native/")||!file.ends_with(".exe")||file.split('/').count()!=2||candidate.files.len()!=2{
+        return Err("Workspace-only package requires exactly one native EXE and manifest".into());
+    }
+    let exe=candidate.files.get(file).ok_or("Missing native workspace executable")?;
+    let digest=format!("{:x}",Sha256::digest(exe));
+    if !exe.starts_with(b"MZ")||exe.len()<100_000||exe.len()>32*1024*1024
+        ||spec.get("sha256").and_then(Value::as_str)!=Some(digest.as_str()){
+        return Err("Native workspace executable checksum mismatch".into());
+    }
+    // Retain existing descriptor rules, despite workspace hosts never
+    // dispatching web/presence events.
+    let scope=tauri::Url::parse(spec.get("webScope").and_then(Value::as_str).ok_or("Missing scope")?).map_err(|_|"Invalid scope")?;
+    if scope.scheme()!="https"||scope.host_str().is_none()||!scope.username().is_empty()||scope.password().is_some()||scope.query().is_some()||scope.fragment().is_some()||!scope.path().ends_with('/'){
+        return Err("Invalid secure workspace descriptor scope".into());
+    }
+    for key in ["presenceEvent","linkEvent"]{
+        let value=spec.get(key).and_then(Value::as_str).ok_or("Missing workspace event")?;
+        if value.is_empty()||value.len()>80||!value.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b':'){
+            return Err("Invalid workspace descriptor event".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn import(app:&AppHandle,source:&str,path:&Path)->Result<Value,String>{
     if !matches!(source,"minternet"|"firefox"|"chrome"){
         return Err("Unknown extension source".into());
@@ -304,7 +358,8 @@ pub fn import(app:&AppHandle,source:&str,path:&Path)->Result<Value,String>{
         return Err(format!("No compatible WebExtension found in this archive ({} manifests checked)",scan.found));
     }
     let active=super::extensions::active_dir(app)?;
-    fs::create_dir_all(&active).map_err(|e|e.to_string())?;
+    for candidate in &scan.candidates{if workspace_marker(candidate){verify_workspace_shape(candidate,source,&file,&scan)?;}}
+    let workspace_active=super::extensions::workspace_active_dir(app)?;
     let mut known=installed_names(&active);
     scan.candidates.sort_by(|a,b|a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     let mut imported=Vec::new();
@@ -313,14 +368,17 @@ pub fn import(app:&AppHandle,source:&str,path:&Path)->Result<Value,String>{
             scan.skipped.push(format!("{}: already installed; existing extension preserved",candidate.name));
             continue;
         }
-        match install(&active,source,candidate){
+        let workspace=workspace_marker(candidate);
+        let destination=if workspace{&workspace_active}else{&active};
+        fs::create_dir_all(destination).map_err(|e|e.to_string())?;
+        match install(destination,source,candidate,workspace){
             Ok(info)=>{known.insert(candidate.name.to_lowercase());imported.push(info);}
             Err(error)=>scan.skipped.push(format!("{}: {error}",candidate.name)),
         }
     }
     Ok(json!({"extensions":imported,"skipped":scan.skipped,
         "manifestsFound":scan.found,"archivesScanned":scan.archives,
-        "restartRequired":!imported.is_empty()}))
+        "restartRequired":imported.iter().any(|entry|entry.get("nativeWorkspace").and_then(Value::as_bool)!=Some(true))}))
 }
 #[cfg(test)]
 mod tests{
@@ -342,6 +400,35 @@ mod tests{
         }
         zip.finish().unwrap().into_inner()
     }
+
+    fn workspace_fixture(extra: Option<(&str,Vec<u8>)>,permission:bool,wrong_hash:bool)->Vec<u8>{
+        let mut exe=vec![0u8;100_002];exe[..2].copy_from_slice(b"MZ");
+        let hash=if wrong_hash{"0".repeat(64)}else{format!("{:x}",Sha256::digest(&exe))};
+        let m=json!({"manifest_version":3,"name":"Optional workspace","version":"1.0",
+            "description":"Separate workspace","permissions":if permission{json!(["tabs"])}else{json!([])},
+            "minternet":{"nativeCompanion":{"file":"native/launcher.exe","sha256":hash,"workspace":true,
+                "webScope":"https://example.test/workspace/","presenceEvent":"workspace-presence","linkEvent":"workspace-link"}}});
+        let mut entries=vec![("manifest.json",serde_json::to_vec(&m).unwrap()),("native/launcher.exe",exe)];
+        if let Some(extra)=extra{entries.push(extra);}
+        make_zip(entries)
+    }
+    #[test]
+    fn verified_workspace_package_is_direct_inert_and_hash_bound(){
+        let valid=workspace_fixture(None,false,false);
+        let mut scan=Scan::default();discover(&valid,"fixture.mext",0,"minternet",&mut scan).unwrap();
+        assert_eq!(scan.candidates.len(),1);assert!(workspace_marker(&scan.candidates[0]));
+        assert!(verify_workspace_shape(&scan.candidates[0],"minternet","fixture.mext",&scan).is_ok());
+        assert!(verify_workspace_shape(&scan.candidates[0],"chrome","fixture.mext",&scan).is_err());
+        assert!(verify_workspace_shape(&scan.candidates[0],"minternet","fixture.zip",&scan).is_err());
+        for invalid in [workspace_fixture(Some(("script.js",b"bad".to_vec())),false,false),workspace_fixture(None,true,false),workspace_fixture(None,false,true)]{
+            let mut s=Scan::default();discover(&invalid,"fixture.mext",0,"minternet",&mut s).unwrap();
+            assert!(verify_workspace_shape(&s.candidates[0],"minternet","fixture.mext",&s).is_err());
+        }
+        let mut nested=Scan::default();let wrapped=make_zip(vec![("inner.mext",valid)]);
+        discover(&wrapped,"fixture.mext",0,"minternet",&mut nested).unwrap();
+        assert!(verify_workspace_shape(&nested.candidates[0],"minternet","fixture.mext",&nested).is_err());
+    }
+
     #[test]
     fn recursively_finds_best_variant_and_other_extensions(){
         let first=br#"{"name":"Marmalade Library","version":"0.3","manifest_version":3}"#.to_vec();
@@ -440,7 +527,7 @@ report.ready = true;
         let mut scan=Scan::default();
         discover(&crx,"identity-fixture.crx",0,"chrome",&mut scan).unwrap();
         assert_eq!(scan.candidates.len(),1);
-        let result=install(&active,"chrome",&scan.candidates[0]).unwrap();
+        let result=install(&active,"chrome",&scan.candidates[0],false).unwrap();
         let path=active.join(format!("chrome-{}",result["id"].as_str().unwrap()));
         fs::write(root.join("fixture.json"),serde_json::to_vec(&json!({
             "directory":path,"id":result["verifiedChromiumId"]

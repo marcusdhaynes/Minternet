@@ -3994,7 +3994,10 @@ async fn activate_imported_extensions(app:&tauri::AppHandle, details:&Value, fir
     use windows::core::{Interface,HSTRING};
     use webview2_com::{ProfileAddBrowserExtensionCompletedHandler,
         Microsoft::Web::WebView2::Win32::{ICoreWebView2_13,ICoreWebView2Profile7}};
-    let Some(entries)=details.get("extensions").and_then(Value::as_array)else{return Ok(0)};
+    let Some(all)=details.get("extensions").and_then(Value::as_array)else{return Ok(0)};
+    // Workspace launchers are not WebView2 extensions: no ordinary views
+    // are closed, migrated or reconfigured for a workspace-only import.
+    let entries=all.iter().filter(|entry|entry.get("nativeWorkspace").and_then(Value::as_bool)!=Some(true)).collect::<Vec<_>>();
     if entries.is_empty(){return Ok(0);}
     let regular={
         let state=app.state::<Mutex<Browser>>();
@@ -8722,7 +8725,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
                     extension_archive::import(&handle,&source_for_picker,&path))
                     .await.map_err(|e|format!("Extension import task failed: {e}"))??;
                 let activation=activate_imported_extensions(&app,&result,first).await;
-                let imported=result.get("extensions").and_then(Value::as_array).map_or(0,Vec::len);
+                let imported=result.get("extensions").and_then(Value::as_array).map_or(0,|entries|entries.iter().filter(|entry|entry.get("nativeWorkspace").and_then(Value::as_bool)!=Some(true)).count());
                 let (activated,error)=match activation{
                     Ok(count)=>(count,None),
                     Err(error)=>(0,Some(error)),
