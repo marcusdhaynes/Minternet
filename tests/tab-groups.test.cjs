@@ -222,3 +222,10 @@ test('native bridge rejects late older startup snapshots and subscribes before s
  listener({payload:{snapshotRevision:5,tabs:[1,2,3]}});
  assert.deepEqual(snapshots,[5,6]);
 });
+
+test('group UI replays an already delivered native snapshot after its deferred module registers',()=>{
+ const fs=require('node:fs'),path=require('node:path');
+ const ui=fs.readFileSync(path.join(__dirname,'../ui/tab-group-ui.js'),'utf8');
+ assert.ok(ui.lastIndexOf('window.minternetRenderTabs?.();')>ui.lastIndexOf('window.minternetGroups={'));
+ assert.match(ui,/restored suspended\/blank session may/);
+});

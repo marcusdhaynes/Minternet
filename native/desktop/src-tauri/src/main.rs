@@ -1160,6 +1160,14 @@ mod secret_tab_privacy_tests {
 fn group_session_smoke()->bool{
     std::env::args().any(|a|matches!(a.as_str(),"--minternet-group-session-smoke"|"--minternet-group-session-reopen-smoke"))
 }
+fn group_smoke_trace(stage:&str){
+    if !group_session_smoke(){return;}
+    use std::io::Write;
+    let file=std::env::temp_dir().join(format!("minternet-group-session-{}.trace",std::process::id()));
+    if let Ok(mut file)=std::fs::OpenOptions::new().create(true).append(true).open(file){
+        let _=writeln!(file,"{}",stage.chars().take(350).collect::<String>());
+    }
+}
 // Only non-private, HTTPS pinned pages survive application restarts.
 // The file is in Minternet's own user profile, never beside the single EXE.
 fn pinned_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -7528,6 +7536,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         // browser launch must recover the local journal rather than the
         // older native group state. No real browser profile is modified.
         if group_session_smoke()&&std::env::args().any(|a|a=="--minternet-group-session-native-close"){
+            group_smoke_trace("checkpoint intentionally pending");
             return Err("Synthetic pending group checkpoint".into());
         }
         {
@@ -7539,7 +7548,9 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         }
         // A group mutation is only acknowledged after the complete native
         // session (all ordinary tabs and stable group IDs) is on disk.
-        save_session_checkpoint(&app)?;
+        let committed=save_session_checkpoint(&app);
+        if group_session_smoke(){group_smoke_trace(&format!("checkpoint result: {committed:?}"));}
+        committed?;
         return Ok(json!({"ok":true}));
     }
     if matches!(name.as_str(),"window-transfer-strip"|"window-transfer-drop"|"window-transfer-start"|"new-browser-window"){
@@ -9843,6 +9854,11 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             std::fs::write(marker,"Window state and condensed chrome verified").map_err(|e|e.to_string())?;
             return Ok(json!({"ok":true}));
         }
+        "group-session-smoke-stage" => {
+            if !group_session_smoke()||webview.label()!="chrome"{return Err("Unavailable outside group session qualification".into());}
+            group_smoke_trace(value.as_str().unwrap_or("unknown stage"));
+            return Ok(json!({"ok":true}));
+        }
         "group-session-native-close" => {
             if !group_session_smoke()||webview.label()!="chrome"||
                 !std::env::args().any(|a|a=="--minternet-group-session-native-close"){
@@ -9853,6 +9869,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             if data["groupSession"]["groups"].as_array().is_some_and(|groups|!groups.is_empty()){
                 return Err("Expected native group metadata to remain stale before close".into());
             }
+            group_smoke_trace("native CloseRequested invoked with journal present");
             // The real window CloseRequested path, exactly like its OS close
             // button or Alt-F4; intentionally bypass chrome Quit/flush.
             app.get_window("main").ok_or("Main window unavailable")?.close().map_err(|e|e.to_string())?;
@@ -9868,7 +9885,10 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             let records=meta["tabState"].as_array().ok_or("No saved membership")?;
             let collapsed=groups.iter().find(|g|g["name"]=="Session Collapsed"&&g["collapsed"]==true).ok_or("Collapsed group missing")?;
             let expanded=groups.iter().find(|g|g["name"]=="Session Expanded"&&g["collapsed"]==false).ok_or("Expanded group missing")?;
-            if tabs.len()!=5||tabs[0]["pinned"]!=true||records.iter().filter(|r|r["groupId"]==collapsed["id"]).count()!=2||
+            let expected_urls=["https://example.invalid/pinned","https://example.invalid/group-2","https://example.invalid/group-3","https://example.invalid/group-4",HOME];
+            if tabs.len()!=5||tabs[0]["pinned"]!=true||
+                tabs.iter().zip(expected_urls).any(|(tab,url)|tab["url"].as_str()!=Some(url))||
+                records.iter().filter(|r|r["groupId"]==collapsed["id"]).count()!=2||
                 records.iter().filter(|r|r["groupId"]==expanded["id"]).count()!=2{
                 return Err("Durable membership or intentional close mismatch".into());
             }
@@ -11096,6 +11116,10 @@ fn main() {
             } else {
                 restore_session(app.handle());
             }
+            if group_session_smoke(){
+                let count=app.state::<Mutex<Browser>>().lock().map(|b|b.tabs.len()).unwrap_or(0);
+                group_smoke_trace(&format!("native restored {count} tabs"));
+            }
             // A crash recovery launch keeps every restored tab and split layout,
             // but does not recreate the renderer that might have crashed.
             // A user can click any saved tab to resume it normally.
@@ -11614,24 +11638,34 @@ fn main() {
                             } else if groups_smoke {
                                 let script=format!(r#"
                                   setTimeout(async()=>{{
-                                    const api=window.minternet,groups=window.minternetGroups;
                                     const wait=ms=>new Promise(r=>setTimeout(r,ms));
-                                    for(let i=0;i<100&&groups?.getLatest()?.tabs?.length<5;i++)await wait(25);
-                                    if(!groups||groups.getLatest().tabs.length<5)return;
+                                    for(let i=0;i<120&&(!window.minternetGroups||window.minternetGroups.getLatest().tabs.length<5);i++)await wait(25);
+                                    const api=window.minternet,groups=window.minternetGroups;
+                                    const stage=s=>api.command('group-session-smoke-stage',s);
+                                    try{{
+                                    await stage('chrome ready; tabs='+String(groups?.getLatest()?.tabs?.length));
+                                    if(!groups||groups.getLatest().tabs.length<5)throw Error('restored groups never received native tab snapshot');
                                     if(!{groups_reopen}){{
                                       const ids=groups.getLatest().tabs.map(t=>t.id);
                                       const closed=groups.createGroup('Session Collapsed','teal');
                                       const opened=groups.createGroup('Session Expanded','red');
+                                      if(!closed||!opened)throw Error('Group creation failed');
                                       groups.assign(ids[1],closed.id);groups.assign(ids[2],closed.id);
                                       groups.toggleCollapsed(closed.id);
                                       groups.assign(ids[3],opened.id);groups.assign(ids[4],opened.id);
-                                      await api.command('close',ids[5]);
+                                      const result=await api.command('close',ids[5]);
+                                      if(result?.ok!==true)throw Error('Close of deliberate tab failed: '+result?.message);
                                       if({groups_native_close}){{
                                         const pending=JSON.parse(localStorage.getItem('minternet.ci-tab-groups.pending.v1')||'null');
-                                        await api.command('group-session-native-close',{{journalPending:pending?.groups?.length===2}});
+                                        const closing=await api.command('group-session-native-close',{{journalPending:pending?.groups?.length===2}});
+                                        if(closing?.ok!==true)throw Error('Native close request failed: '+closing?.message);
                                         return;
                                       }}
-                                      if({groups_fast}){{await api.command('quit');return;}}
+                                      if({groups_fast}){{
+                                        const closing=await api.command('quit');
+                                        if(closing?.ok!==true)throw Error('Normal quit failed: '+closing?.message);
+                                        return;
+                                      }}
                                     }}
                                     for(let i=0;i<160;i++){{
                                       const tabs=groups.getLatest().tabs,state=groups.getState();
@@ -11644,11 +11678,14 @@ fn main() {
                                       const ui=tabs.length===5&&tabs[0].pinned&&c?.collapsed===true&&e?.collapsed===false&&counts[0]===2&&counts[1]===2&&chipCount(c)==='2'&&chipCount(e)==='2'&&childrenVisible;
                                       const proof=await api.command('group-session-smoke-proof',{{ui}});
                                       if(proof?.ok)return;
+                                      if(i%20===0)await stage('proof: ui='+String(ui)+' tabs='+tabs.length+' groups='+counts.join(',')+' chips='+[chipCount(c),chipCount(e)].join(',')+' visible='+String(childrenVisible)+' error='+proof?.message);
                                       await wait(25);
                                     }}
+                                    throw Error('Group proof timed out');
+                                    }}catch(error){{await stage('error: '+String(error));}}
                                   }},350);
                                 "#);
-                                let _=view.eval(script);
+                                group_smoke_trace(if view.eval(script).is_ok(){"chrome smoke script scheduled"}else{"chrome smoke script scheduling failed"});
                             } else if pin_smoke {
                                 let _ = view.eval(r#"
                                   setTimeout(async () => {
@@ -11897,8 +11934,10 @@ fn main() {
                         // before the WebView2 controllers and their URLs vanish.
                         // Ordinary browser state is retained; private URLs are excluded.
                         SESSION_CLOSING.store(true,Ordering::Release);
+                        group_smoke_trace("native CloseRequested received");
                         refresh_session_urls(&handle);
-                        let _=save_session(&handle);
+                        let result=save_session(&handle);
+                        if group_session_smoke(){group_smoke_trace(&format!("native close save: {result:?}"));}
                         // Explicitly terminate the private Tor transport on
                         // graceful application close. Profile removal retries
                         // after WebView2 unlocks files or on the next launch.

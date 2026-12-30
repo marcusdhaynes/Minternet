@@ -1016,5 +1016,7 @@
       persist(true);return true;
     }
   };
+  // app.js is loaded before this module. Replay its already delivered native
+  // snapshot; a restored suspended/blank session may emit no further state.
+  window.minternetRenderTabs?.();
 })();
-
