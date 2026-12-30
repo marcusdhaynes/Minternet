@@ -1,0 +1,27 @@
+'use strict';
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const {Registry,token,digest}=require('./pairing-registry.cjs');
+const {DeviceEnrollment}=require('./device-enrollment.cjs');
+const {createEnrollmentHandler,EXACT}=require('./enrollment-http.cjs');
+test('native enrollment, authenticated consent and connector proof through isolated HTTP boundary',async()=>{
+ const registry=new Registry({verifyOwner:async a=>a==='verified-session'?'owner:test':null}),enrollment=new DeviceEnrollment({registry});
+ const handler=createEnrollmentHandler({registry,enrollment,edgeSource:()=> 'trusted-fixture-source',authenticateBrowser:async req=>req.headers.get('cookie')==='test-session'&&req.headers.get('x-csrf-token')==='fixture-csrf'?'verified-session':null});
+ const post=(p,data,headers={})=>handler(new Request(EXACT+p,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(data)}));
+ const device=token(),connector=token(),digests={deviceDigest:digest(device),connectorDigest:digest(connector)};
+ assert.equal((await post('/v1/enrollment/start',digests,{Origin:EXACT})).status,403);
+ const start=await post('/v1/enrollment/start',digests);assert.equal(start.status,200);const d=await start.json();
+ const page=await handler(new Request(d.verificationUriComplete));assert.equal(page.status,200);assert((await page.text()).includes(d.userCode));
+ const approved={userCode:d.userCode,approved:true};
+ assert.equal((await post('/v1/enrollment/approve',approved,{Origin:EXACT})).status,401);
+ const auth={Origin:EXACT,Cookie:'test-session','X-CSRF-Token':'fixture-csrf'};
+ assert.equal((await post('/v1/enrollment/approve',{...approved,owner:'owner:other'},auth)).status,400);
+ assert.equal((await post('/v1/enrollment/approve',approved,{...auth,Origin:'https://evil.test'})).status,403);
+ assert.equal((await post('/v1/enrollment/approve',approved,auth)).status,200);
+ assert.deepEqual(await (await post('/v1/enrollment/poll',{deviceCode:d.deviceCode})).json(),{approved:true});
+ assert.equal((await post('/v1/connector/confirm',{}, {Authorization:'Bearer '+device})).status,401);
+ assert.deepEqual(await (await post('/v1/connector/confirm',{}, {Authorization:'Bearer '+connector})).json(),{linked:true});
+ assert.deepEqual(await (await post('/v1/enrollment/status',{},auth)).json(),{paired:true,connectorConfirmed:true});
+ assert.equal((await post('/v1/enrollment/device-status',{}, {Authorization:'Bearer '+connector})).status,401);assert.deepEqual(await (await post('/v1/enrollment/device-status',{}, {Authorization:'Bearer '+device})).json(),{connectorConfirmed:true});
+ assert.equal((await post('/v1/enrollment/device-disconnect',{}, {Authorization:'Bearer '+connector})).status,401);assert.equal((await post('/v1/enrollment/device-disconnect',{}, {Authorization:'Bearer '+device})).status,200);
+ assert.equal((await post('/v1/connector/confirm',{}, {Authorization:'Bearer '+connector})).status,401);
+});

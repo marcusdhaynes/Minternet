@@ -27,3 +27,15 @@ test('paired native actions are denied while local overlay or fullscreen is pres
  assert.match(rust,/fn agent_pointer_clear[\s\S]{0,180}!s\.any_overlay_open\(\)/);
  assert.match(control,/!crate::agent_pointer_clear\(&app2\)/);
 });
+test('Muse setup uses explicit second opt-in, fixed verification URL and OS credential store',()=>{
+ const native=read('native/desktop/src-tauri/src/muse_enrollment.rs'),main=read('native/desktop/src-tauri/src/main.rs'),device=read('native/desktop/src-tauri/src/agent_device.rs'),ui=read('ui/agent-access-ui.js');
+ assert.match(native,/MINTERNET_MUSE_ENROLLMENT_ORIGIN/);
+ assert.match(native,/redirects\(0\)/);
+ assert.match(native,/remember_key\(ORIGIN/);
+ assert.match(native,/clipboard\(\).write_text/);
+ assert.match(native,/verify|verificationUrl/);
+ assert.match(device,/state"\].as_str\(\)!=Some\("paired"\)/);
+ assert.match(main,/agent-device-enroll-begin/);
+ assert.match(ui,/Connect Muse/);assert.match(ui,/if\(!e.isTrusted\|\|enrollBusy\|\|busy\)return/);
+ assert.doesNotMatch(native,/TcpListener|Command::new|Runtime\.evaluate/);
+});

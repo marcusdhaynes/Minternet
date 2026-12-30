@@ -7257,7 +7257,7 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         return tauri::async_runtime::spawn_blocking(move||agent_control::action(&handle,&name,value)).await.map_err(|e|e.to_string())?;
     }
     #[cfg(all(windows,feature="lightweight-agent-lab"))]
-    if matches!(name.as_str(),"agent-device-status"|"agent-device-start"|"agent-device-stop"|"agent-device-decide"|"agent-device-forget"){
+    if matches!(name.as_str(),"agent-device-status"|"agent-device-start"|"agent-device-stop"|"agent-device-decide"|"agent-device-forget"|"agent-device-enroll-begin"|"agent-device-enroll-status"|"agent-device-enroll-copy"|"agent-device-enroll-disconnect"){
         if webview.label()!="chrome"{return Err("Device commands belong to trusted local chrome".into());}
         let handle=app.clone();
         return tauri::async_runtime::spawn_blocking(move||agent_device::action(&handle,&name,value)).await.map_err(|e|e.to_string())?;

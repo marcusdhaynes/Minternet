@@ -69,11 +69,23 @@ class Registry {
   if(localDeviceDigest!==undefined&&(!rec||!eq(localDeviceDigest,rec.deviceDigest)))return {paired:false,connectorConfirmed:false};
   return {paired:!!rec,connectorConfirmed:!!rec?.connectorConfirmed};
  }
- async disconnect(assertion){
-  const owner=await this.#owner(assertion), rec=this.#owners.get(owner);
+ statusDevice(key){
+  if(!valid(key))return null;const e=this.#byKey.get(digest(key));
+  return e?.role==='device'&&e.rec.pairing.authenticate('device',key)?{connectorConfirmed:e.rec.connectorConfirmed}:null;
+ }
+ disconnectDevice(key){
+  if(!valid(key))return null;const e=this.#byKey.get(digest(key));
+  if(e?.role!=='device'||!e.rec.pairing.authenticate('device',key))return null;
+  return this.#disconnectOwner(e.rec.owner);
+ }
+ #disconnectOwner(owner){
+  const rec=this.#owners.get(owner);
   for(const [k,i] of this.#intents)if(i.owner===owner)this.#intents.delete(k);
   if(!rec)return {disconnected:true};
   rec.pairing.revoke();this.#store?.write(this.#rows().filter(r=>r.owner!==owner));this.#byKey.delete(rec.deviceDigest);this.#byKey.delete(rec.connectorDigest);this.#owners.delete(owner);return {disconnected:true};
+ }
+ async disconnect(assertion){
+  const owner=await this.#owner(assertion);return this.#disconnectOwner(owner);
  }
 }
 module.exports={Registry,token,digest};

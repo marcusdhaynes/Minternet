@@ -7,11 +7,15 @@ use serde_json::{json,Value};
 use std::{io::Read,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use tauri::{AppHandle,Emitter,Manager};
 use zeroize::Zeroizing;
+#[allow(unexpected_cfgs)]
+#[cfg(feature="muse-enrollment-lab")]
+#[path="muse_enrollment.rs"]
+mod muse_enrollment;
 
 #[derive(Default)]
 pub struct State(Mutex<DeviceState>);
 #[derive(Default)]
-struct DeviceState {worker:Option<Arc<Worker>>,pending:Option<Pending>,saved:Option<bool>,notice:Option<String>}
+struct DeviceState {worker:Option<Arc<Worker>>,pending:Option<Pending>,saved:Option<bool>,notice:Option<String>,#[allow(unexpected_cfgs)] #[cfg(feature="muse-enrollment-lab")] enrollment:muse_enrollment::Enrollment}
 struct Worker {stop:AtomicBool,online:AtomicBool}
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
@@ -228,17 +232,45 @@ pub fn action(app:&AppHandle,name:&str,value:Value)->Result<Value,String>{
         "agent-device-status"=>{
             let mut s=state.0.lock().map_err(|_|"Device unavailable")?;
             let configured=option_env!("MINTERNET_AGENT_RELAY_ORIGIN");
+            #[allow(unexpected_cfgs)]
+            let enrollment_available=cfg!(feature="muse-enrollment-lab");
+            #[allow(unexpected_cfgs)]
+            #[cfg(feature="muse-enrollment-lab")]
+            let enrollment_available=enrollment_available&&muse_enrollment::available();
             if s.saved.is_none(){s.saved=Some(configured.is_some_and(|origin|saved_key(origin).ok().flatten().is_some()));}
             let pending=s.pending.as_ref().filter(|p|p.outcome(Instant::now()).is_none()).map(|p|{
                 let text=match &p.operation{Operation::Type{text,..}=>Some(text.as_str()),_=>None};
                 json!({"nonce":p.local_nonce,"role":p.descriptor.role,"label":p.descriptor.name,"operation":if text.is_some(){"type"}else{"click"},"text":text})
             });
             let scope=agent_control::current_target(app).ok().and_then(|t|tauri::Url::parse(&t.url).ok()).map(|u|u.origin().ascii_serialization());
-            return Ok(json!({"scope":scope,"configured":configured.is_some(),"hasSavedKey":s.saved.unwrap_or(false),"notice":s.notice,"active":s.worker.is_some(),"connected":s.worker.as_ref().is_some_and(|w|w.online.load(Ordering::Acquire)),"pending":pending}));
+            return Ok(json!({"scope":scope,"configured":configured.is_some(),"enrollmentAvailable":enrollment_available,"hasSavedKey":s.saved.unwrap_or(false),"notice":s.notice,"active":s.worker.is_some(),"connected":s.worker.as_ref().is_some_and(|w|w.online.load(Ordering::Acquire)),"pending":pending}));
+        }
+        #[allow(unexpected_cfgs)]
+        #[cfg(feature="muse-enrollment-lab")]
+        "agent-device-enroll-begin"|"agent-device-enroll-status"|"agent-device-enroll-copy"|"agent-device-enroll-disconnect"=>{
+            if !muse_enrollment::available(){return Err("Muse setup unavailable".into());}
+            if !value.is_null(){return Err("Invalid setup command".into());}
+            let mut s=state.0.lock().map_err(|_|"Device unavailable")?;
+            if s.worker.is_some(){return Err("Stop sharing before changing Muse connection".into());}
+            let r=match name{
+                "agent-device-enroll-begin"=>s.enrollment.begin(),
+                "agent-device-enroll-status"=>s.enrollment.status(),
+                "agent-device-enroll-copy"=>s.enrollment.copy(app),
+                _=>s.enrollment.disconnect(),
+            };
+            s.saved=None;drop(s);emit_status(app);return r;
         }
         "agent-device-start"=>{
             let start:Start=serde_json::from_value(value).map_err(|_|"Invalid device configuration")?;
             let origin=option_env!("MINTERNET_AGENT_RELAY_ORIGIN").ok_or("No approved private relay configured in this build")?;
+            #[allow(unexpected_cfgs)]
+            #[cfg(feature="muse-enrollment-lab")]
+            if muse_enrollment::available(){
+                if start.device_key.as_ref().is_some_and(|v|!v.is_empty()){return Err("Use the local Muse setup instead".into());}
+                let mut s=state.0.lock().map_err(|_|"Device unavailable")?;
+                let status=s.enrollment.status()?;
+                if status["state"].as_str()!=Some("paired"){return Err("Complete the Muse connection first".into());}
+            }
             let supplied=start.device_key.filter(|v|!v.is_empty()).map(Zeroizing::new);
             let save=start.remember&&supplied.is_some();
             let key=match supplied{Some(k)=>k,None=>saved_key(origin)?.ok_or("No saved device key for this relay")?};
