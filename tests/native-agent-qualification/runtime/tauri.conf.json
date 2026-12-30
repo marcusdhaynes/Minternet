@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Minternet Agent Runtime Qualification",
+  "version": "0.0.1",
+  "identifier": "app.minternet.agentqualification",
+  "build": { "frontendDist": "fixture-ui" },
+  "app": { "windows": [], "security": { "csp": "default-src 'self'; frame-src 'none'; object-src 'none'" } },
+  "bundle": { "active": false, "icon": ["../../../native/desktop/src-tauri/icons/icon.ico"] }
+}
