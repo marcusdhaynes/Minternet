@@ -12,13 +12,14 @@ async function body(req){
  try{for(;;){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>2048){await reader.cancel();throw Error('Body too large');}chunks.push(value);}const data=JSON.parse(Buffer.concat(chunks).toString('utf8'));if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Invalid body');return data;}finally{reader.releaseLock();}
 }
 const exact=(data,keys)=>Object.keys(data).sort().join(',')===[...keys].sort().join(',');
-function createEnrollmentHandler({registry,enrollment,authenticateBrowser,edgeSource,origin=EXACT}){
+function createEnrollmentHandler({registry,enrollment,authenticateBrowser,edgeSource,deviceFirst=null,origin=EXACT}){
  if(origin!==EXACT||typeof authenticateBrowser!=='function'||typeof edgeSource!=='function')throw Error('Explicit trusted owner/edge adapters required');
  return async req=>{
   try{
    const u=new URL(req.url);if(u.origin!==origin||u.username||u.password||u.hash) return failure();
    const p=u.pathname;
    if(req.method==='GET'&&p==='/connect'){
+    if(deviceFirst)return failure(404);
     const code=u.searchParams.get('code');
     if(!/^[A-Z0-9]{8}$/.test(code||'')||[...u.searchParams.keys()].length!==1)return failure(400);
     // This page returns only the non-secret enrollment code plus consent
@@ -28,6 +29,7 @@ function createEnrollmentHandler({registry,enrollment,authenticateBrowser,edgeSo
    if(req.method!=='POST'||u.search||!/^application\/json(?:\s*;[^;]*)?$/i.test(req.headers.get('content-type')||''))return failure(404);
    const ownerRoute=['/v1/enrollment/approve','/v1/enrollment/status','/v1/enrollment/disconnect'].includes(p);
    if(ownerRoute){
+    if(deviceFirst)return failure(404);
     // A real host verifies Cookie via its own signed session AND exact CSRF
     // token; this callback returns an opaque verified assertion only.
     if(req.headers.get('origin')!==origin)return failure();
@@ -43,17 +45,21 @@ function createEnrollmentHandler({registry,enrollment,authenticateBrowser,edgeSo
    // confirmation uses only the role token, never a user/session cookie.
    if(req.headers.has('origin')||req.headers.has('cookie'))return failure();
    const data=await body(req);
-   if(p==='/v1/enrollment/start'&&exact(data,['deviceDigest','connectorDigest'])){
+   if(deviceFirst&&p==='/v1/enrollment/device-pair'&&exact(data,['connectorDigest'])){
+    const m=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.get('authorization')||'');if(!m)return failure(401);
+    return json(200,await deviceFirst.enroll(m[1],data,edgeSource(req)));
+   }
+   if(!deviceFirst&&p==='/v1/enrollment/start'&&exact(data,['deviceDigest','connectorDigest'])){
     return json(200,enrollment.start(data,edgeSource(req)));
    }
-   if(p==='/v1/enrollment/poll'&&exact(data,['deviceCode']))return json(200,enrollment.poll(data.deviceCode));
+   if(!deviceFirst&&p==='/v1/enrollment/poll'&&exact(data,['deviceCode']))return json(200,enrollment.poll(data.deviceCode));
    if(['/v1/enrollment/device-status','/v1/enrollment/device-disconnect'].includes(p)&&exact(data,[])){
     const m=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.get('authorization')||'');
-    const proof=m&&(p.endsWith('device-status')?registry.statusDevice(m[1]):registry.disconnectDevice(m[1]));return proof?json(200,proof):failure(401);
+    const proof=m&&(p.endsWith('device-status')?(deviceFirst?deviceFirst.status(m[1]):registry.statusDevice(m[1])):(deviceFirst?deviceFirst.disconnect(m[1]):registry.disconnectDevice(m[1])));return proof?json(200,proof):failure(401);
    }
    if(p==='/v1/connector/confirm'&&exact(data,[])){
     const m=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.get('authorization')||'');
-    const proof=m&&registry.confirmConnector(m[1]);return proof?json(200,proof):failure(401);
+    const proof=m&&(deviceFirst?deviceFirst.confirm(m[1]):registry.confirmConnector(m[1]));return proof?json(200,proof):failure(401);
    }
    return failure(404);
   }catch(e){return failure(String(e.message).includes('Slow down')?429:400);}

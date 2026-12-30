@@ -25,3 +25,19 @@ test('native enrollment, authenticated consent and connector proof through isola
  assert.equal((await post('/v1/enrollment/device-disconnect',{}, {Authorization:'Bearer '+connector})).status,401);assert.equal((await post('/v1/enrollment/device-disconnect',{}, {Authorization:'Bearer '+device})).status,200);
  assert.equal((await post('/v1/connector/confirm',{}, {Authorization:'Bearer '+connector})).status,401);
 });
+test('device-first mode requires no other owner signup and authenticates each role separately',async()=>{
+ const {DeviceFirst}=require('./device-first-pairing.cjs');
+ const registry=new Registry({verifyOwner:async()=>null}),enrollment=new DeviceEnrollment({registry}),deviceFirst=new DeviceFirst();
+ const handler=createEnrollmentHandler({registry,enrollment,deviceFirst,edgeSource:()=> 'trusted-fixture-source',authenticateBrowser:async()=>null});
+ const post=(p,data,key,headers={})=>handler(new Request(EXACT+p,{method:'POST',headers:{'content-type':'application/json',...(key?{Authorization:'Bearer '+key}:{}),...headers},body:JSON.stringify(data)}));
+ const d=token(),c=token();assert.equal((await post('/v1/enrollment/device-pair',{connectorDigest:digest(c)})).status,401);
+ assert.equal((await post('/v1/enrollment/device-pair',{connectorDigest:digest(c)},d,{Origin:EXACT})).status,403);
+ assert.deepEqual(await (await post('/v1/enrollment/device-pair',{connectorDigest:digest(c)},d)).json(),{paired:true});
+ assert.deepEqual(await (await post('/v1/enrollment/device-status',{},d)).json(),{connectorConfirmed:false});
+ assert.equal((await post('/v1/connector/confirm',{},d)).status,401);
+ assert.equal((await post('/v1/connector/confirm',{},c)).status,200);
+ assert.deepEqual(await (await post('/v1/enrollment/device-status',{},d)).json(),{connectorConfirmed:true});
+ assert.equal((await post('/v1/enrollment/device-disconnect',{},c)).status,401);
+ assert.equal((await post('/v1/enrollment/device-disconnect',{},d)).status,200);
+ assert.equal((await post('/v1/connector/confirm',{},c)).status,401);
+});

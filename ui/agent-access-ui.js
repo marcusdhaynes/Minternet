@@ -62,7 +62,7 @@
   try{await fn();}catch(error){message(error);}finally{enrollBusy=false;await refresh();await refreshEnrollment();}
  }
  setupStart.addEventListener('click',e=>void setupAction(e,async()=>{
-  const r=await cmd('agent-device-enroll-begin',null);enrollment={state:'approving'};
+  const r=await cmd('agent-device-enroll-begin',null);if(r.providerUrl==='https://muse.ai/'){enrollment={state:'linking',copyAvailable:true};message('Copy the connection key and open Muse to finish the one-time connection.');return;}enrollment={state:'approving'};
   // The native command constructs the exact pinned verification URL.
   const u=new URL(r.verificationUrl);if(u.origin!=='https://minternet-relay.somniel.com'||u.pathname!=='/connect'||!(/^[A-Z0-9]{8}$/).test(u.searchParams.get('code')||''))throw Error('Invalid connection approval URL');
   await close();await cmd('new-url',u.href);

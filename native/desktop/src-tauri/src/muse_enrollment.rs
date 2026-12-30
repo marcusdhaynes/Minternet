@@ -21,7 +21,7 @@ fn digest(k:&str)->String{Sha256::digest(k.as_bytes()).iter().map(|b|format!("{b
 fn valid(k:&str)->bool{k.len()==43&&k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 fn user_code(k:&str)->bool{k.len()==8&&k.bytes().all(|b|b.is_ascii_uppercase()||b.is_ascii_digit())}
 fn post(path:&str,bearer:Option<&str>,body:Value)->Result<Value,String>{
-    if !available()||!matches!(path,"/v1/enrollment/start"|"/v1/enrollment/poll"|"/v1/enrollment/device-status"|"/v1/enrollment/device-disconnect"){return Err("Muse setup unavailable".into());}
+    if !available()||!matches!(path,"/v1/enrollment/start"|"/v1/enrollment/device-pair"|"/v1/enrollment/poll"|"/v1/enrollment/device-status"|"/v1/enrollment/device-disconnect"){return Err("Muse setup unavailable".into());}
     let client=ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(3)).timeout_read(Duration::from_secs(4)).timeout_write(Duration::from_secs(3)).build();
     let mut req=client.post(&format!("{ORIGIN}{path}")).set("Content-Type","application/json");
     let auth=bearer.map(|k|Zeroizing::new(format!("Bearer {k}")));
@@ -42,6 +42,18 @@ impl Enrollment{
         if !available(){return Err("Muse setup unavailable".into());}
         if self.pending.is_some()||super::saved_key(ORIGIN)?.is_some(){return Err("Finish or disconnect existing Muse setup".into());}
         let device_key=key();let connector_key=key();
+        // Optional isolated qualification mode: prove local device possession
+        // directly, then require the separate official Muse connector proof.
+        // No extra Somniel account or separate website sign-in.
+        if option_env!("MINTERNET_MUSE_SETUP_MODE")==Some("device-first"){
+            let r=post("/v1/enrollment/device-pair",Some(&device_key),json!({"connectorDigest":digest(&connector_key)}))?;
+            if r["paired"].as_bool()!=Some(true){return Err("Device pairing not confirmed".into());}
+            if let Err(e)=super::remember_key(ORIGIN,&device_key){
+                let _=post("/v1/enrollment/device-disconnect",Some(&device_key),json!({}));return Err(e);
+            }
+            self.connector=Some(connector_key);
+            return Ok(json!({"providerUrl":MUSE}));
+        }
         let response=post("/v1/enrollment/start",None,json!({"deviceDigest":digest(&device_key),"connectorDigest":digest(&connector_key)}))?;
         let code=response["deviceCode"].as_str().filter(|k|valid(k)).ok_or("Invalid connection code")?;
         let displayed=response["userCode"].as_str().filter(|k|user_code(k)).ok_or("Invalid approval code")?;
