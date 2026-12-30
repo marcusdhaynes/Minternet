@@ -1,0 +1,22 @@
+name: Isolated lightweight agent relay qualification
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  relay:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-lightweight-agent-relay-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Verify private synthetic pilot HTTPS and local socket boundary
+        run: node --test tests/agent-pilot-server.test.cjs
+      - name: Run full source tests
+        run: npm test

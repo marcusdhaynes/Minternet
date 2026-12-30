@@ -1,0 +1,36 @@
+name: Lightweight agent outbound device native compile
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  typecheck:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-lightweight-agent-integrated-')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Preserve canonical LF source on disposable Windows runner
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+          shared-key: minternet-agent-device-check
+          cache-on-failure: true
+      - name: Check actual native Windows feature with non-routable compile-only origin
+        working-directory: native/desktop/src-tauri
+        env:
+          MINTERNET_AGENT_RELAY_ORIGIN: https://minternet-agent.invalid
+        run: cargo check --release --features lightweight-agent-lab
+      - name: Test actual local Rust protocol and gate
+        working-directory: tests/native-agent-qualification/protocol
+        run: cargo test --release
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Run full source tests
+        run: npm test
