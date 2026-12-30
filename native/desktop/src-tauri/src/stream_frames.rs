@@ -12,11 +12,11 @@ pub(super) type Reply = (FrameRef,String);
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::{cell::{Cell,RefCell},rc::Rc,sync::atomic::{AtomicU64,Ordering}};
+    use std::{cell::{Cell,RefCell},collections::HashMap,rc::{Rc,Weak},sync::atomic::{AtomicU64,Ordering}};
     use webview2_com::{
         Microsoft::Web::WebView2::Win32::{ICoreWebView2_4,ICoreWebView2Frame,ICoreWebView2Frame2,ICoreWebView2Frame7},
         FrameCreatedEventHandler,FrameChildFrameCreatedEventHandler,FrameDestroyedEventHandler,
-        FrameNavigationStartingEventHandler,ExecuteScriptCompletedHandler
+        FrameNavigationStartingEventHandler,FrameNavigationCompletedEventHandler,ExecuteScriptCompletedHandler
     };
     use windows::core::{Interface,BOOL,HSTRING};
     const MAX_PER_VIEW:usize=32;
@@ -24,8 +24,19 @@ mod platform {
     const MAX_REPLY:usize=3*1024*1024;
     static NEXT:AtomicU64=AtomicU64::new(1);
     struct Entry {label:String,id:u64,epoch:Rc<Cell<u64>>,frame:ICoreWebView2Frame2}
-    thread_local!{static FRAMES:RefCell<Vec<Entry>>=const{RefCell::new(Vec::new())};}
-    fn register(label:&str,frame:ICoreWebView2Frame,depth:u8){
+    thread_local!{
+        static FRAMES:RefCell<Vec<Entry>>=const{RefCell::new(Vec::new())};
+        // Keep only weak references here; each native view owns its level.
+        // This is not a website-facing bridge and cannot issue arbitrary scripts.
+        static AUDIO_LEVELS:RefCell<HashMap<String,Weak<Cell<f64>>>>=RefCell::new(HashMap::new());
+    }
+    fn apply_audio(frame:&ICoreWebView2Frame2,ratio:f64){
+        let script=HSTRING::from(format!("window.__minternetAudioGain?.setLevel({ratio});"));
+        let handler=ExecuteScriptCompletedHandler::create(Box::new(|_,_|Ok(())));
+        // The callback intentionally discards all page data.
+        let _=unsafe{frame.ExecuteScript(&script,&handler)};
+    }
+    fn register(label:&str,frame:ICoreWebView2Frame,depth:u8,volume:Rc<Cell<f64>>){
         if depth>8{return;}
         let capacity=FRAMES.with(|r|{let r=r.borrow();r.len()<MAX_TOTAL&&r.iter().filter(|e|e.label==label).count()<MAX_PER_VIEW});
         if !capacity{return;}
@@ -46,30 +57,60 @@ mod platform {
             let _=unsafe{frame2.remove_NavigationStarting(nav_token)};return;
         }
         FRAMES.with(|r|r.borrow_mut().push(Entry{label:label.to_owned(),id,epoch,frame:frame2}));
+        // Every new document receives the latest toolbar level, even when
+        // navigating an existing iframe or adding one after the slider moved.
+        let frame_volume=volume.clone();
+        let completed=FrameNavigationCompletedEventHandler::create(Box::new(move|sender,_|{
+            if let Some(sender)=sender{if let Ok(frame)=sender.cast::<ICoreWebView2Frame2>(){
+                apply_audio(&frame,frame_volume.get());
+            }}
+            Ok(())
+        }));
+        let mut completed_token=0;
+        let frame2=frame.cast::<ICoreWebView2Frame2>().ok();
+        if let Some(ref frame2)=frame2{
+            let _=unsafe{frame2.add_NavigationCompleted(&completed,&mut completed_token)};
+        }
         // Recent WebView2 versions expose direct child frames recursively.
         // Older runtimes still support first-level embedded media.
         if let Ok(child_api)=frame.cast::<ICoreWebView2Frame7>(){
             let label=label.to_owned();
             let child=FrameChildFrameCreatedEventHandler::create(Box::new(move|_,args|{
-                if let Some(args)=args{if let Ok(frame)=unsafe{args.Frame()}{register(&label,frame,depth+1);}}
+                if let Some(args)=args{if let Ok(frame)=unsafe{args.Frame()}{register(&label,frame,depth+1,volume.clone());}}
                 Ok(())
             }));
             let mut token=0;
             let _=unsafe{child_api.add_FrameCreated(&child,&mut token)};
         }
     }
-    pub(crate) fn attach(view:&Webview){
+    pub(crate) fn attach(view:&Webview,ratio:f64){
         let label=view.label().to_owned();
         let _=view.with_webview(move|native|{
             FRAMES.with(|r|r.borrow_mut().retain(|e|e.label!=label));
             let Ok(core)=(unsafe{native.controller().CoreWebView2()})else{return;};
             let Ok(api)=core.cast::<ICoreWebView2_4>()else{return;};
+            let volume=Rc::new(Cell::new(ratio));
+            AUDIO_LEVELS.with(|levels|{
+                let mut levels=levels.borrow_mut();
+                levels.retain(|_,level|level.strong_count()>0);
+                levels.insert(label.clone(),Rc::downgrade(&volume));
+            });
             let events=FrameCreatedEventHandler::create(Box::new(move|_,args|{
-                if let Some(args)=args{if let Ok(frame)=unsafe{args.Frame()}{register(&label,frame,0);}}
+                if let Some(args)=args{if let Ok(frame)=unsafe{args.Frame()}{register(&label,frame,0,volume.clone());}}
                 Ok(())
             }));
             let mut token=0;
             let _=unsafe{api.add_FrameCreated(&events,&mut token)};
+        });
+    }
+    pub(crate) fn set_volume(view:&Webview,ratio:f64){
+        let label=view.label().to_owned();
+        let _=view.with_webview(move|_|{
+            if let Some(level)=AUDIO_LEVELS.with(|levels|levels.borrow().get(&label).and_then(Weak::upgrade)){
+                level.set(ratio);
+                let selected=FRAMES.with(|r|r.borrow().iter().filter(|e|e.label==label).cloned().collect::<Vec<_>>());
+                for e in selected{apply_audio(&e.frame,ratio);}
+            }
         });
     }
     fn dispatch(entry:Entry,handle:FrameRef,script:String,tx:mpsc::Sender<Reply>){
@@ -109,9 +150,11 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub(super) use platform::{attach,probe,execute};
+pub(super) use platform::{attach,probe,execute,set_volume};
 #[cfg(not(windows))]
-pub(super) fn attach(_: &Webview){}
+pub(super) fn attach(_: &Webview,_:f64){}
+#[cfg(not(windows))]
+pub(super) fn set_volume(_: &Webview,_:f64){}
 #[cfg(not(windows))]
 pub(super) fn probe(_: &Webview,_:String)->mpsc::Receiver<Reply>{mpsc::channel().1}
 #[cfg(not(windows))]

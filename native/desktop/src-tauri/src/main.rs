@@ -4286,8 +4286,12 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
           }});
         })()"#)
     }else{builder};
+    let builder=if !private&&!tor&&!secret {
+        builder.initialization_script_for_all_frames(include_str!("../../../../ui/audio-gain.js"))
+    }else{
+        builder.initialization_script(include_str!("../../../../ui/audio-gain.js"))
+    };
     let builder = builder
-        .initialization_script(include_str!("../../../../ui/audio-gain.js"))
         .initialization_script(include_str!("../../../../ui/site-media-bridge.js"))
         .initialization_script(include_str!("../../../../ui/site-fullscreen-bridge.js"))
         // A remote page never receives native commands. This reserved
@@ -5412,7 +5416,7 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
     #[cfg(windows)]
     if !tor{attach_browser_favicon(app,id,&created);}
     popup_blocker::attach(&created,popup_gate);
-    if !private&&!tor&&!secret{stream_frames::attach(&created);}
+    if !private&&!tor&&!secret{stream_frames::attach(&created,volume_ratio(app,id));}
     // The secondary WebView2 camera/mic permission handler must never
     // override the Tor-only native permission denial or expose media state.
     if !tor{media_devices::attach(app,id,&created,private);}
@@ -5474,15 +5478,21 @@ fn update_audio_state(app:&tauri::AppHandle,id:u32,playing:bool,muted:bool){
 // Apply volume without handing any native IPC capability to remote documents.
 // Web Audio amplifies eligible HTML5 audio; Windows native audio mute also
 // silences unsupported streams, cross-origin frames, and DRM protected media.
+fn volume_ratio(app:&tauri::AppHandle,id:u32)->f64 {
+    let state=app.state::<VolumeState>();
+    let Ok(config)=state.0.lock() else{return 1.0;};
+    if config.muted||config.level==0||config.manually_muted.contains(&id)
+        ||media_devices::speaker_disabled(app,id){0.0}else{config.level as f64/100.0}
+}
 fn apply_volume_to_site(app:&tauri::AppHandle,id:u32,label:&str,initialize:bool) {
     let Some(view)=app.get_webview(label) else{return};
-    let (level,mute)={
-        let state=app.state::<VolumeState>();
-        let Ok(config)=state.0.lock() else{return};
-        (config.level,config.muted||config.level==0||config.manually_muted.contains(&id)
-            ||media_devices::speaker_disabled(app,id))
-    };
-    let ratio=if mute{0.0}else{level as f64/100.0};
+    let ratio=volume_ratio(app,id);
+    let mute=ratio==0.0;
+    // Frames tracked only by the ordinary-site media subsystem. Private,
+    // secret and Tor controllers retain their existing isolated behavior.
+    let ordinary=app.state::<Mutex<Browser>>().lock().map(|b|
+        b.tabs.iter().any(|t|t.id==id&&!t.private&&!t.tor&&t.secret_id.is_none())).unwrap_or(false);
+    if ordinary{stream_frames::set_volume(&view,ratio);}
     if initialize {
         let script=format!("{}\nwindow.__minternetAudioGain?.setLevel({ratio});",
             include_str!("../../../../ui/audio-gain.js"));

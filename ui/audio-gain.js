@@ -3,7 +3,7 @@
 // multiplying sample amplitude directly; use a shared compressor and peak guard.
 (() => {
   if(window.__minternetAudioGain?.setLevel)return;
-  const state={level:1,context:null,sources:new WeakMap(),fallback:new WeakMap(),graph:null,watcher:null,queued:false,resuming:false};
+  const state={level:1,context:null,sources:new WeakMap(),fallback:new WeakMap(),graph:null,watcher:null,queued:false,resuming:false,observedRoots:new WeakSet()};
   // Exact app origin, with guest detection independent of the host's browser.
   const marmaladeGuest=()=>{
     const official=location.protocol==='https:'&&(['marmaladeum.com','www.marmaladeum.com'].includes(location.hostname)||(location.hostname==='marcusdhaynes.github.io'&&/^\/MarmaladePlayer(?:\/|$)/.test(location.pathname)));
@@ -111,9 +111,28 @@
       state.sources.set(media,source);
     }catch{direct(media,state.level);}
   }
+  // Modern players often place their audio/video in an open shadow tree.
+  // Never pierce closed roots or reach into an unrelated document; native
+  // frame routing is responsible for the latter. Bound each search and
+  // avoid creating another audio graph for an already-connected element.
   function scan(){
     state.queued=false;
-    for(const media of document.querySelectorAll('audio,video'))connect(media);
+    const roots=[document];
+    for(let i=0;i<roots.length&&i<64;i++){
+      const root=roots[i];
+      for(const media of root.querySelectorAll('audio,video'))connect(media);
+      const elements=root.querySelectorAll('*');
+      for(const element of elements){
+        const shadow=element.shadowRoot;
+        if(shadow&&roots.length<64){
+          roots.push(shadow);
+          if(state.watcher&&!state.observedRoots.has(shadow)){
+            state.observedRoots.add(shadow);
+            state.watcher.observe(shadow,{childList:true,subtree:true});
+          }
+        }
+      }
+    }
   }
   function schedule(){
     if(state.queued||state.level===1)return;
@@ -122,9 +141,12 @@
   }
   function activate(event){
     if(marmaladeGuest()&&state.level===1&&!state.context)return;
+    if(state.level===1&&!state.context&&
+      !document.querySelectorAll('audio,video').length&&
+      !event?.composedPath?.().some(node=>node?.matches?.('audio,video')||node?.shadowRoot))return;
     const ctx=context();
     if(!ctx)return;
-    if(ctx.state==='running'){scan();return;}
+    if(ctx.state==='running'){if(state.level!==1)scan();return;}
     // A pre-gesture resume may stay pending. A genuine in-page gesture
     // must still be permitted to resume the context; otherwise the
     // pending promise can permanently strand the browser volume slider.
@@ -134,13 +156,18 @@
     state.resuming=true;
     try{
       Promise.resolve(ctx.resume()).then(()=>{
-        if(ctx.state==='running')scan();
+        if(ctx.state==='running'&&state.level!==1)scan();
       }).catch(()=>{}).finally(()=>{state.resuming=false;});
     }catch{state.resuming=false;}
   }
   function observe(){
     if(state.watcher||!document.documentElement)return;
-    state.watcher=new MutationObserver(schedule);
+    state.watcher=new MutationObserver(records=>{
+      if(state.level===1)return;
+      if(!records||records.some(record=>[...record.addedNodes].some(node=>
+        node.nodeType===1&&(node.matches?.('audio,video')||node.shadowRoot||
+          node.querySelector?.('audio,video')||node.childElementCount>0))))schedule();
+    });
     state.watcher.observe(document.documentElement,{childList:true,subtree:true});
   }
   // Warm the context during an ordinary playback gesture, even at 100%.
