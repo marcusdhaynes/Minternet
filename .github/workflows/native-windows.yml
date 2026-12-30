@@ -158,6 +158,19 @@ jobs:
       # Run on the fresh hosted runner BEFORE any other smoke launches a
       # site or creates a Minternet profile. A failed exact-download proof
       # must block the package, artifact upload and release publication.
+      - name: Qualify exact built EXE actual download open and OS file-copy drag
+        id: native_download
+        timeout-minutes: 15
+        shell: pwsh
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          node --test tests/native-download-ci/harness.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Native download harness guard regression' }
+          & ./tests/native-download-ci/run.ps1
+      # Download qualification must be the first actual browser launch;
+      # its disposable-runner safety preflight rejects any existing app data.
       - name: Verify actual grouped windows survive immediate quit, native close with pending journal and forced process termination
         shell: pwsh
         run: |
@@ -226,17 +239,6 @@ jobs:
               Remove-GroupFixture
             }
           }
-      - name: Qualify exact built EXE actual download open and OS file-copy drag
-        id: native_download
-        timeout-minutes: 15
-        shell: pwsh
-        working-directory: .
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          node --test tests/native-download-ci/harness.test.cjs
-          if ($LASTEXITCODE -ne 0) { throw 'Native download harness guard regression' }
-          & ./tests/native-download-ci/run.ps1
       - name: Verify native media asset playback in actual Windows WebView2
         id: native_local_media
         shell: pwsh
