@@ -1,0 +1,34 @@
+name: Lightweight agent native compile qualification
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  typecheck:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-lightweight-agent-integrated-')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Preserve canonical LF source on disposable Windows runner
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tests/native-agent-qualification/runtime -> target
+          shared-key: minternet-agent-runtime-lab
+          cache-on-failure: true
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Build standalone test-only Tauri controller fixture
+        working-directory: tests/native-agent-qualification/runtime
+        run: cargo build --release
+      - name: Run authenticated HTTPS relay with real native controllers
+        working-directory: tests/native-agent-qualification/runtime
+        run: node relay-fixture.cjs
+      - name: Run full source tests
+        run: npm test
