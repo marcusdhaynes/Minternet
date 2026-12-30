@@ -1,0 +1,29 @@
+name: Lightweight agent native compile qualification
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  typecheck:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-lightweight-agent-')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+          shared-key: minternet-agent-lab-check
+          cache-on-failure: true
+      - name: Check actual native Windows feature
+        working-directory: native/desktop/src-tauri
+        run: cargo check --release --features lightweight-agent-lab
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Run full source tests
+        run: npm test
