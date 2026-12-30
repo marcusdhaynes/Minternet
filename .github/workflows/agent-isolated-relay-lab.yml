@@ -1,0 +1,31 @@
+name: Isolated lightweight agent relay qualification
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  relay:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-lightweight-agent-relay-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Verify private synthetic pilot HTTPS and local socket boundary
+        run: node --test tests/agent-pilot-server.test.cjs
+      - name: Install pinned official Wrangler in temporary runner storage
+        run: npm install --prefix "$RUNNER_TEMP/minternet-wrangler" --no-audit --no-fund wrangler@4.177.0
+      - name: Bundle only synthetic Worker without deploying
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+          WRANGLER_HIDE_BANNER: 'true'
+        run: '"$RUNNER_TEMP/minternet-wrangler/node_modules/.bin/wrangler" deploy --dry-run --config tools/agent-relay/cloudflare/wrangler.jsonc --outdir "$RUNNER_TEMP/minternet-agent-bundle"'
+      - name: Verify actual workerd Durable Object in isolated runtime
+        run: MINTERNET_MINIFLARE_MODULE="$RUNNER_TEMP/minternet-wrangler/node_modules/miniflare" node tools/agent-relay/cloudflare/qualify-workerd.cjs "$RUNNER_TEMP/minternet-agent-bundle/worker.js"
+      - name: Run full source tests
+        run: npm test
