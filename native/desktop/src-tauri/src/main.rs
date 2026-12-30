@@ -7523,6 +7523,13 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     // only. Never accept a tab ID or arbitrary eval script from a webpage.
     if name=="group-session-checkpoint"{
         if webview.label()!="chrome"{return Err("Tab groups belong to trusted local browser chrome".into());}
+        // Qualification only: deterministically simulate an IPC write that
+        // has not committed before a real native title-bar close. The next
+        // browser launch must recover the local journal rather than the
+        // older native group state. No real browser profile is modified.
+        if group_session_smoke()&&std::env::args().any(|a|a=="--minternet-group-session-native-close"){
+            return Err("Synthetic pending group checkpoint".into());
+        }
         {
             let store=app.state::<Mutex<Browser>>();
             let mut b=store.lock().map_err(|e|e.to_string())?;
@@ -9836,6 +9843,21 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             std::fs::write(marker,"Window state and condensed chrome verified").map_err(|e|e.to_string())?;
             return Ok(json!({"ok":true}));
         }
+        "group-session-native-close" => {
+            if !group_session_smoke()||webview.label()!="chrome"||
+                !std::env::args().any(|a|a=="--minternet-group-session-native-close"){
+                return Err("Unavailable outside native close qualification".into());
+            }
+            if value["journalPending"].as_bool()!=Some(true){return Err("No pending local group journal".into());}
+            let data=read_session_data(&session_file(&app)?).ok_or("Missing initial checkpoint")?;
+            if data["groupSession"]["groups"].as_array().is_some_and(|groups|!groups.is_empty()){
+                return Err("Expected native group metadata to remain stale before close".into());
+            }
+            // The real window CloseRequested path, exactly like its OS close
+            // button or Alt-F4; intentionally bypass chrome Quit/flush.
+            app.get_window("main").ok_or("Main window unavailable")?.close().map_err(|e|e.to_string())?;
+            return Ok(json!({"ok":true}));
+        }
         "group-session-smoke-proof" => {
             if !group_session_smoke()||webview.label()!="chrome"{return Err("Unavailable outside group session test".into());}
             if value["ui"].as_bool()!=Some(true){return Err("Group UI state not ready".into());}
@@ -11178,6 +11200,7 @@ fn main() {
             let groups_smoke=group_session_smoke();
             let groups_reopen=std::env::args().any(|a|a=="--minternet-group-session-reopen-smoke");
             let groups_fast=std::env::args().any(|a|a=="--minternet-group-session-fast");
+            let groups_native_close=std::env::args().any(|a|a=="--minternet-group-session-native-close");
             let pin_smoke = std::env::args().any(|a| a == "--minternet-pin-smoke");
             let pin_reopen_smoke = std::env::args().any(|a| a == "--minternet-pin-reopen-smoke");
             let geometry_smoke = std::env::args().any(|a| a == "--minternet-geometry-smoke");
@@ -11603,6 +11626,11 @@ fn main() {
                                       groups.toggleCollapsed(closed.id);
                                       groups.assign(ids[3],opened.id);groups.assign(ids[4],opened.id);
                                       await api.command('close',ids[5]);
+                                      if({groups_native_close}){{
+                                        const pending=JSON.parse(localStorage.getItem('minternet.ci-tab-groups.pending.v1')||'null');
+                                        await api.command('group-session-native-close',{{journalPending:pending?.groups?.length===2}});
+                                        return;
+                                      }}
                                       if({groups_fast}){{await api.command('quit');return;}}
                                     }}
                                     for(let i=0;i<160;i++){{

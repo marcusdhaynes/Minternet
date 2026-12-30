@@ -664,7 +664,7 @@ jobs:
             if (Test-Path $state) { Write-Host "Inline state: $(Get-Content $state -Raw)" }
             Remove-Item $ok,$failed,$scratch,$stage,$ready,$manual,$trace,$state,$caretReady,$caretTyped,$caretProof -Force -ErrorAction SilentlyContinue
           }
-      - name: Verify actual grouped windows survive immediate normal quit and forced process termination
+      - name: Verify actual grouped windows survive immediate quit, native close with pending journal and forced process termination
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -687,17 +687,18 @@ jobs:
             throw 'Actual browser group session proof timed out'
           }
           try {
-            foreach($mode in @('normal','forced')){
+            foreach($mode in @('normal','native-close','forced')){
               Remove-GroupFixture
               $tabs=@(1..6 | ForEach-Object { @{url='about:blank';pinned=($_ -eq 1);syncId=('{0:x32}' -f $_)} })
               $seed=@{version=1;tabs=$tabs;active=4;groupSession=@{version=3;groups=@();tabState=@()}}
               [System.IO.File]::WriteAllText($fixture,($seed | ConvertTo-Json -Depth 8))
               $launchArgs=@('--minternet-group-session-smoke')
               if($mode -eq 'normal'){$launchArgs+='--minternet-group-session-fast'}
+              if($mode -eq 'native-close'){$launchArgs+='--minternet-group-session-native-close'}
               $p=Start-Process -FilePath $exe -ArgumentList $launchArgs -PassThru
               try {
-                if($mode -eq 'normal'){
-                  if(!$p.WaitForExit(25000)){throw 'Fast graceful quit did not finish after saving the group checkpoint'}
+                if($mode -ne 'forced'){
+                  if(!$p.WaitForExit(25000)){throw 'Graceful native close did not finish'}
                 }else{
                   Wait-GroupProof $p
                   Stop-Process -Id $p.Id -Force
