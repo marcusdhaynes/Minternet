@@ -39,3 +39,24 @@ test('self-contained synthetic inspection fixture does not require any device cr
   }finally{p.stop();await new Promise(r=>p.server.close(r));}
  }finally{fs.rmSync(tmp,{recursive:true,force:true});}
 });
+
+test('combined relay permits only read-only connector calls and authenticates native proof',async()=>{
+ const {PilotRelay}=await import('../tools/agent-relay/contabo/worker.mjs');
+ const c=key(),d=key(),origin='https://minternet-relay.somniel.com:8443';
+ const p=new PilotRelay({}, {PILOT_ORIGIN:origin,PILOT_EXPIRES_MS:String(Date.now()+60000),CONNECTOR_DIGEST:digest(c),DEVICE_DIGEST:digest(d),PILOT_COMBINED_READ_ONLY:'1'});
+ const post=(path,k,b={})=>p.fetch(new Request(origin+path,{method:'POST',headers:{authorization:'Bearer '+k,'content-type':'application/json'},body:JSON.stringify(b)}));
+ assert.equal((await post('/v1/device/proof',c)).status,401);
+ assert.equal((await post('/v1/click-requests',c,{element:1})).status,404);
+ assert.equal((await post('/v1/text-requests',c,{element:1,text:'ARLO-MINTERNET-PILOT'})).status,404);
+ assert.deepEqual(await (await post('/v1/device/proof',d)).json(),{successfulFixtureInspections:0});
+ const leaseId=(await (await post('/v1/device/arm',d)).json()).leaseId;
+ const pending=post('/v1/inspect',c);
+ let job;for(let i=0;i<20&&!job;i++){job=(await (await post('/v1/device/poll',d,{leaseId})).json()).request;if(!job)await new Promise(r=>setTimeout(r,10));}
+ assert(job);
+ const elements=[{id:1,role:'button',name:'Synthetic test'},{id:2,role:'textbox',name:'Ordinary fixture input'},{id:3,role:'button',name:'Apply fixture'}];
+ assert.equal((await post('/v1/device/result',d,{leaseId,id:job.id,ok:true,result:{elements:[...elements,{id:4,role:'textbox',name:'Excluded synthetic password',value:'never disclosed'}]}})).status,200);
+ assert.deepEqual(await (await pending).json(),{elements});
+ assert.deepEqual(await (await post('/v1/device/proof',d)).json(),{successfulFixtureInspections:1});
+ assert.equal((await post('/v1/device/revoke',d,{leaseId})).status,200);
+ assert.equal((await post('/v1/inspect',c)).status,409);
+});

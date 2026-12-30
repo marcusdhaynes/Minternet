@@ -55,7 +55,7 @@ chmod 0710 "$stage"; chgrp 65532 "$stage"
 docker pull "$MINTERNET_PILOT_IMAGE" >/dev/null
 docker network create "$network" >/dev/null
 made_network=1
-docker run --rm -d --name "$name" --network "$network" --restart=no --read-only --user 65532:65532 --pids-limit 32 --memory 96m --cpus .25 --cap-drop ALL --security-opt no-new-privileges --log-driver none --publish 8443:8443 --mount "type=bind,src=$stage/code,dst=/pilot,readonly" --mount "type=bind,src=$stage/tls,dst=/tls,readonly" -e PILOT_ORIGIN="$origin" -e PILOT_EXPIRES_MS="$MINTERNET_PILOT_EXPIRES_MS" -e CONNECTOR_DIGEST="$MINTERNET_PILOT_CONNECTOR_DIGEST" -e DEVICE_DIGEST="$MINTERNET_PILOT_DEVICE_DIGEST" -e PILOT_LOCAL_FIXTURE="${MINTERNET_PILOT_LOCAL_FIXTURE:-0}" "$MINTERNET_PILOT_IMAGE" node /pilot/tools/agent-relay/contabo/server.mjs >/dev/null
+docker run --rm -d --name "$name" --network "$network" --restart=no --read-only --user 65532:65532 --pids-limit 32 --memory 96m --cpus .25 --cap-drop ALL --security-opt no-new-privileges --log-driver none --publish 8443:8443 --mount "type=bind,src=$stage/code,dst=/pilot,readonly" --mount "type=bind,src=$stage/tls,dst=/tls,readonly" -e PILOT_ORIGIN="$origin" -e PILOT_EXPIRES_MS="$MINTERNET_PILOT_EXPIRES_MS" -e CONNECTOR_DIGEST="$MINTERNET_PILOT_CONNECTOR_DIGEST" -e DEVICE_DIGEST="$MINTERNET_PILOT_DEVICE_DIGEST" -e PILOT_COMBINED_READ_ONLY="${MINTERNET_COMBINED_READ_ONLY:-0}" -e PILOT_LOCAL_FIXTURE="${MINTERNET_PILOT_LOCAL_FIXTURE:-0}" "$MINTERNET_PILOT_IMAGE" node /pilot/tools/agent-relay/contabo/server.mjs >/dev/null
 made_container=1
 # A valid certificate chain must be trusted with the standard system CA set;
 # no insecure TLS flags or proxy configuration changes.

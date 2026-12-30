@@ -20,6 +20,9 @@ pub(crate) fn current_target(app:&AppHandle)->Result<Target,String>{
     if !eligible_https(u.scheme(),host,!u.username().is_empty()||u.password().is_some()){
         return Err("Only ordinary HTTPS websites are eligible".into());
     }
+    if let Some(fixture) = option_env!("MINTERNET_AGENT_FIXTURE_ONLY") {
+        if t.url != fixture { return Err("This qualification build shares only its disposable fixture".into()); }
+    }
     let label=t.view.clone().ok_or("No active controller")?;
     if label!=format!("tab-{}",t.id){return Err("Unexpected controller".into());}
     Ok(Target{tab:t.id,controller:label,url:t.url.clone()})
