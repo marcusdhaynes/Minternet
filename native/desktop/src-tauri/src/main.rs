@@ -10,6 +10,14 @@ mod firefox_bookmarks;
 mod secret_bookmarks;
 mod media_devices;
 mod extension_companion;
+#[cfg(all(windows,feature="lightweight-agent-lab"))]
+mod agent_control;
+#[cfg(all(windows,feature="lightweight-agent-lab"))]
+mod agent_gate;
+#[cfg(all(windows,feature="lightweight-agent-lab"))]
+mod agent_device_protocol;
+#[cfg(all(windows,feature="lightweight-agent-lab"))]
+mod agent_device;
 mod site_fullscreen;
 mod site_video_resume;
 mod stream_media;
@@ -3592,7 +3600,13 @@ fn start_geometry_smoke(app:&tauri::AppHandle,id:u32){
     });
 }
 
+#[cfg(all(windows,feature="lightweight-agent-lab"))]
+fn agent_pointer_clear(app:&tauri::AppHandle)->bool{
+    app.state::<Mutex<LayoutCache>>().lock().map(|s|!s.any_overlay_open()).unwrap_or(false)&&!site_fullscreen::active(app)
+}
 fn display_active(app: &tauri::AppHandle) {
+    #[cfg(all(windows,feature="lightweight-agent-lab"))]
+    agent_control::revoke_if_stale(app);
     login_inline::invalidate_if_stale(app);
     #[cfg(windows)]
     align_restored_chrome_with_active_tab(app);
@@ -4083,6 +4097,8 @@ async fn activate_imported_extensions(app:&tauri::AppHandle, details:&Value, fir
 // Only the trusted chrome Connect action calls these. A challenge is a
 // SHA-256 commitment, not a password, refresh token or native credential.
 fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: bool) -> Result<(), String> {
+    #[cfg(all(windows,feature="lightweight-agent-lab"))]
+    agent_control::revoke_tab(app,id);
     let Some(window) = app.get_window("main") else { return Err("Missing window".into()) };
     let label = format!("tab-{id}");
     let (width, height) = dimensions(&window)?;
@@ -4231,6 +4247,8 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
             // Reserved document-to-browser signals are never network
             // navigations, including if a page tries to load one directly.
             if popup_blocker::is_signal(&url){return false;}
+            #[cfg(all(windows,feature="lightweight-agent-lab"))]
+            agent_control::revoke_tab(&for_navigation,id);
             popup_blocker::clear(&popup_navigation_gate);
             if !tor && url.host_str().is_some_and(|host|host.to_ascii_lowercase().ends_with(".onion")) {
                 return false;
@@ -4619,6 +4637,8 @@ fn create_webview(app: &tauri::AppHandle, id: u32, url: WebviewUrl, private: boo
             NewWindowResponse::Deny
         })
         .on_page_load(move |view, event| {
+            #[cfg(all(windows,feature="lightweight-agent-lab"))]
+            if matches!(event.event(), PageLoadEvent::Started){agent_control::revoke_tab(&for_load,id);}
             if matches!(event.event(), PageLoadEvent::Started | PageLoadEvent::Finished) {
                 let mut stale=false;
                 {
@@ -6434,6 +6454,8 @@ fn defer_private_first_navigation(app:&tauri::AppHandle,id:u32,
 }
 
 fn navigate_tab(app: &tauri::AppHandle, id: u32, url: Option<tauri::Url>, append: bool) -> Result<(), String> {
+    #[cfg(all(windows,feature="lightweight-agent-lab"))]
+    agent_control::revoke_tab(app,id);
     let str_url = url.as_ref().map(|u| u.as_str()).unwrap_or(HOME).to_string();
     // Only Tor profiles may navigate to .onion destinations.
     let tor_tab=app.state::<Mutex<Browser>>().lock().map_err(|e|e.to_string())?
@@ -7125,6 +7147,19 @@ fn browser_snapshot(app: tauri::AppHandle) -> Result<Snapshot,String> { snapshot
 
 #[tauri::command]
 async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: String, value: Value) -> Result<Value, String> {
+    #[cfg(all(windows,feature="lightweight-agent-lab"))]
+    if matches!(name.as_str(),"agent-control-grant"|"agent-control-revoke"|"agent-control-approve"|"agent-control-execute"){
+        if webview.label()!="chrome"{return Err("Agent commands belong to trusted local chrome".into());}
+        if name=="agent-control-grant"&&agent_device::running(&app){return Err("A device session is already active".into());}
+        let handle=app.clone();
+        return tauri::async_runtime::spawn_blocking(move||agent_control::action(&handle,&name,value)).await.map_err(|e|e.to_string())?;
+    }
+    #[cfg(all(windows,feature="lightweight-agent-lab"))]
+    if matches!(name.as_str(),"agent-device-status"|"agent-device-start"|"agent-device-stop"|"agent-device-decide"){
+        if webview.label()!="chrome"{return Err("Device commands belong to trusted local chrome".into());}
+        let handle=app.clone();
+        return tauri::async_runtime::spawn_blocking(move||agent_device::action(&handle,&name,value)).await.map_err(|e|e.to_string())?;
+    }
     // Tor is deliberately opt-in. Never create a Tor WebView while bootstrapping,
     // and never replace a failed Tor connection with a direct network route.
     if name=="tor-boundary-smoke-step"{
@@ -10874,7 +10909,10 @@ fn main() {
     }
     if portable_updater::maybe_version_smoke(){return;}
     if portable_updater::maybe_run_helper(){return;}
-    tauri::Builder::default()
+    let builder=tauri::Builder::default();
+    #[cfg(all(windows,feature="lightweight-agent-lab"))]
+    let builder=builder.manage(agent_control::State::default()).manage(agent_device::State::default());
+    builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(window_transfer::TransferState::default())
@@ -11093,7 +11131,7 @@ fn main() {
             let chrome_ready_app=app.handle().clone();
             window.add_child(
                 WebviewBuilder::new("chrome",WebviewUrl::App("index.html".into()))
-                    .initialization_script(format!("window.__minternetStartupArmed={startup_gate};window.__minternetSecondaryWindow={};",is_spawned_browser_window()))
+                    .initialization_script(format!("window.__minternetStartupArmed={startup_gate};window.__minternetSecondaryWindow={};window.__minternetAgentLab={};",is_spawned_browser_window(),cfg!(all(windows,feature="lightweight-agent-lab"))))
                     // Tauri's native file-drop handler supersedes HTML5
                     // DataTransfer on Windows. Browser/bookmark drags need
                     // actual text/html, uri-list, and File objects in chrome.

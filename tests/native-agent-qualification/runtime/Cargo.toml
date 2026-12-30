@@ -1,0 +1,20 @@
+[package]
+name = "minternet-agent-runtime-qualification"
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = { version = "2", features = ["unstable", "protocol-asset"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_System_Com"] }
+
+ureq = { version="2.12", default-features=false, features=["tls","json"] }
+zeroize = "1"
+rustls = { version="0.23", default-features=false, features=["ring","std","tls12"] }
