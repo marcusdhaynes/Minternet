@@ -1160,6 +1160,12 @@ mod secret_tab_privacy_tests {
 fn group_session_smoke()->bool{
     std::env::args().any(|a|matches!(a.as_str(),"--minternet-group-session-smoke"|"--minternet-group-session-reopen-smoke"))
 }
+fn group_session_smoke_mode()->&'static str{
+    for mode in ["normal","native-close","forced"]{
+        if std::env::args().any(|a|a==format!("--minternet-group-session-mode={mode}")){return mode;}
+    }
+    "normal"
+}
 fn group_smoke_trace(stage:&str){
     if !group_session_smoke(){return;}
     use std::io::Write;
@@ -1171,7 +1177,7 @@ fn group_smoke_trace(stage:&str){
 // Only non-private, HTTPS pinned pages survive application restarts.
 // The file is in Minternet's own user profile, never beside the single EXE.
 fn pinned_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    if group_session_smoke(){return Ok(std::env::temp_dir().join("minternet-ci-group-pins.v1.json"));}
+    if group_session_smoke(){return Ok(std::env::temp_dir().join(format!("minternet-ci-group-pins-{}.v1.json",group_session_smoke_mode())));}
     // CI smoke uses an isolated file so it never alters the user's pins.
     if std::env::args().any(|a|a=="--minternet-pin-smoke"||
                                a=="--minternet-pin-reopen-smoke") {
@@ -1249,7 +1255,7 @@ fn session_is_secondary(app:&tauri::AppHandle)->bool{
 /* Restore the full non-private browsing session, including ordinary tabs.
    Private tabs intentionally never enter persistent storage. */
 fn session_file(app: &tauri::AppHandle) -> Result<PathBuf,String> {
-    if group_session_smoke(){return Ok(std::env::temp_dir().join("minternet-ci-group-session.v1.json"));}
+    if group_session_smoke(){return Ok(std::env::temp_dir().join(format!("minternet-ci-group-session-{}.v1.json",group_session_smoke_mode())));}
     if std::env::args().any(|a|a=="--minternet-last-active-smoke"){
         return Ok(std::env::temp_dir().join("minternet-last-active-fixture.v1.json"));
     }
@@ -11249,9 +11255,16 @@ fn main() {
                 }
             }
             let chrome_ready_app=app.handle().clone();
+            let chrome_builder=WebviewBuilder::new("chrome",WebviewUrl::App("index.html".into()))
+                .initialization_script(format!("window.__minternetStartupArmed={startup_gate};window.__minternetSecondaryWindow={};window.__minternetGroupSmoke={groups_smoke};",session_is_secondary(app.handle())));
+            // Each synthetic close mode uses a distinct WebView2 profile so
+            // neither another test's local journal nor real browsing storage
+            // can manufacture or influence a recovery result.
+            let chrome_builder=if groups_smoke{
+                chrome_builder.data_directory(std::env::temp_dir().join(format!("minternet-ci-group-chrome-{}",group_session_smoke_mode())))
+            }else{chrome_builder};
             window.add_child(
-                WebviewBuilder::new("chrome",WebviewUrl::App("index.html".into()))
-                    .initialization_script(format!("window.__minternetStartupArmed={startup_gate};window.__minternetSecondaryWindow={};window.__minternetGroupSmoke={groups_smoke};",session_is_secondary(app.handle())))
+                chrome_builder
                     // Tauri's native file-drop handler supersedes HTML5
                     // DataTransfer on Windows. Browser/bookmark drags need
                     // actual text/html, uri-list, and File objects in chrome.
@@ -11677,7 +11690,16 @@ fn main() {
                                       const childrenVisible=c&&e&&tabs.filter(t=>state.assignments[String(t.id)]===c.id).every(t=>!rendered(t))&&tabs.filter(t=>state.assignments[String(t.id)]===e.id).every(rendered);
                                       const ui=tabs.length===5&&tabs[0].pinned&&c?.collapsed===true&&e?.collapsed===false&&counts[0]===2&&counts[1]===2&&chipCount(c)==='2'&&chipCount(e)==='2'&&childrenVisible;
                                       const proof=await api.command('group-session-smoke-proof',{{ui}});
-                                      if(proof?.ok)return;
+                                      if(proof?.ok){{
+                                        if({groups_reopen}){{
+                                          // Gracefully finish each independent
+                                          // synthetic reopen; flush any pending
+                                          // journal before the next fixture.
+                                          const closing=await api.command('quit');
+                                          if(closing?.ok!==true)throw Error('Reopen quit failed: '+closing?.message);
+                                        }}
+                                        return;
+                                      }}
                                       if(i%20===0)await stage('proof: ui='+String(ui)+' tabs='+tabs.length+' groups='+counts.join(',')+' chips='+[chipCount(c),chipCount(e)].join(',')+' visible='+String(childrenVisible)+' error='+proof?.message);
                                       await wait(25);
                                     }}

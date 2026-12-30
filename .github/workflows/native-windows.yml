@@ -163,11 +163,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
-          $fixture = Join-Path $env:TEMP 'minternet-ci-group-session.v1.json'
-          $base = [System.IO.Path]::ChangeExtension($fixture,$null)
+          $fixture = $null
           function Remove-GroupFixture {
-            foreach($ext in @('.json','.tmp','.bak','.bak-tmp','.tmp.writing','.bak.writing')){
-              Remove-Item "$base$ext" -Force -ErrorAction SilentlyContinue
+            foreach($ext in @('.json','.tmp','.bak','.bak-tmp','.tmp.writing','.bak.writing','.json.writing')){
+              $path=[System.IO.Path]::ChangeExtension($fixture,$ext)
+              if(Test-Path -LiteralPath $path){Remove-Item -LiteralPath $path -Force -ErrorAction Stop}
+              if(Test-Path -LiteralPath $path){throw "Synthetic fixture cleanup failed: $path"}
             }
           }
           function GroupDiagnostics($proc){
@@ -187,14 +188,17 @@ jobs:
           }
           try {
             foreach($mode in @('normal','native-close','forced')){
+              $fixture=Join-Path $env:TEMP "minternet-ci-group-session-$mode.v1.json"
               Remove-GroupFixture
+              $testProfile=Join-Path $env:TEMP "minternet-ci-group-chrome-$mode"
+              if(Test-Path -LiteralPath $testProfile){throw 'Synthetic WebView2 profile unexpectedly existed before setup'}
               Write-Host "Group close scenario: $mode"
               $urls=@('https://example.invalid/pinned','https://example.invalid/group-2','https://example.invalid/group-3','https://example.invalid/group-4','about:blank','https://example.invalid/closed')
               $tabs=@(1..6 | ForEach-Object { @{url=$urls[$_ - 1];pinned=($_ -eq 1);syncId=('{0:x32}' -f $_)} })
               if($tabs | Where-Object {$_.syncId.Length -ne 32}){throw 'Invalid fixture stable ID'}
-              $seed=@{version=1;tabs=$tabs;active=4;groupSession=@{version=3;groups=@();tabState=@()}}
+              $seed=@{version=1;checkpointGeneration=1;tabs=$tabs;active=4;groupSession=@{version=3;groups=@();tabState=@()}}
               [System.IO.File]::WriteAllText($fixture,($seed | ConvertTo-Json -Depth 8))
-              $launchArgs=@('--minternet-group-session-smoke')
+              $launchArgs=@('--minternet-group-session-smoke',"--minternet-group-session-mode=$mode")
               if($mode -eq 'normal'){$launchArgs+='--minternet-group-session-fast'}
               if($mode -eq 'native-close'){$launchArgs+='--minternet-group-session-native-close'}
               $p=Start-Process -FilePath $exe -ArgumentList $launchArgs -PassThru
@@ -207,11 +211,21 @@ jobs:
                   $p.WaitForExit()
                 }
               } finally {GroupDiagnostics $p;if(!$p.HasExited){Stop-Process -Id $p.Id -Force}}
-              $reopen=Start-Process -FilePath $exe -ArgumentList '--minternet-group-session-reopen-smoke' -PassThru
-              try {Wait-GroupProof $reopen} finally {GroupDiagnostics $reopen;if(!$reopen.HasExited){Stop-Process -Id $reopen.Id -Force}}
+              $reopen=Start-Process -FilePath $exe -ArgumentList @('--minternet-group-session-reopen-smoke',"--minternet-group-session-mode=$mode") -PassThru
+              try {
+                Wait-GroupProof $reopen
+                # The reopened process exits gracefully after proof and
+                # flushes its test journal before the next independent case.
+                if(!$reopen.WaitForExit(12000)){throw 'Reopened proof process did not close cleanly'}
+              } finally {GroupDiagnostics $reopen;if(!$reopen.HasExited){Stop-Process -Id $reopen.Id -Force}}
               "PASS: $mode close preserved actual group membership and deliberate closure." >> $env:GITHUB_STEP_SUMMARY
             }
-          } finally {Remove-GroupFixture}
+          } finally {
+            foreach($mode in @('normal','native-close','forced')){
+              $fixture=Join-Path $env:TEMP "minternet-ci-group-session-$mode.v1.json"
+              Remove-GroupFixture
+            }
+          }
       - name: Qualify exact built EXE actual download open and OS file-copy drag
         id: native_download
         timeout-minutes: 15
