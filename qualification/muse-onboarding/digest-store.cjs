@@ -13,7 +13,7 @@ function validate(records){
 }
 class DigestStore {
  #file;#key;
- constructor({file,key}){if(!path.isAbsolute(file)||!Buffer.isBuffer(key)||key.length!==32)throw Error('Protected storage path and 256-bit key required');this.#file=file;this.#key=Buffer.from(key);}
+ constructor({file,key}){if(process.platform==="win32")throw Error("Linux POSIX server storage required");if(!path.isAbsolute(file)||!Buffer.isBuffer(key)||key.length!==32)throw Error('Protected storage path and 256-bit key required');this.#file=file;this.#key=Buffer.from(key);}
  read(){
   let st;try{st=fs.lstatSync(this.#file);}catch(e){if(e.code==='ENOENT')return [];throw e;}
   if(!st.isFile()||st.isSymbolicLink()||st.size>512000||(st.mode&0o077)!==0)throw Error('Unsafe pairing store');

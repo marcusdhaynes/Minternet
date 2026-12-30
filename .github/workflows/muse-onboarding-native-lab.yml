@@ -40,3 +40,17 @@ jobs:
           npm test
       - name: No live enrollment or production release
         run: Write-Host 'Compile and synthetic tests only; no secret, live enrollment, publishing or updater changes'
+  linux-store:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-muse-onboarding-native-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Run actual Linux persistence and enrollment qualification
+        run: node --test qualification/muse-onboarding/*.test.cjs
