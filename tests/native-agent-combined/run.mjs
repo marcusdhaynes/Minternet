@@ -5,7 +5,9 @@ import {join} from 'node:path';
 assert.equal(process.env.RUNNER_ENVIRONMENT,'github-hosted');
 const cdp='http://127.0.0.1:9227';
 const relay='https://minternet-relay.somniel.com',fixture=relay+'/fixture';
-const secret=randomBytes(32).toString('base64url');
+const secret=process.env.MINTERNET_TEST_DEVICE_TOKEN;
+assert(/^[A-Za-z0-9_-]{43}$/.test(secret||''),'Missing isolated environment token');
+delete process.env.MINTERNET_TEST_DEVICE_TOKEN;
 const digest=createHash('sha256').update(secret).digest('hex');
 console.log('DEVICE_DIGEST='+digest);
 console.log('WAITING_FOR_COMBINED_RELAY');
@@ -59,7 +61,7 @@ async function clickTarget(target,selector){
 }
 
 const post=async(path,body)=>fetch(relay+path,{method:'POST',redirect:'error',headers:{Authorization:'Bearer '+secret,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(5000)});
-const health=async()=>{try{const f=await fetch(fixture,{redirect:'error',signal:AbortSignal.timeout(5000)});return f.ok&&(await f.text()).includes('Minternet combined qualification');}catch{return false;}};
+const health=async()=>{try{const f=await fetch(fixture,{redirect:'error',signal:AbortSignal.timeout(5000)});return f.ok&&(await f.text()).includes('Minternet combined qualification')&&(await post('/v1/device/proof',{})).status===200;}catch{return false;}};
 await wait(health,'Combined relay not started before runner deadline',25*60*1000);
 assert.equal((await post('/v1/device/proof',{})).status,200,'Exact device role not accepted');
 const chrome=await wait(async()=>{for(const t of await targets()){
@@ -71,7 +73,7 @@ const state=()=>cmd('agent-device-status');
 const click=kind=>execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-STA','-File',join(process.cwd(),'tests','native-agent-combined','click.ps1'),'-Kind',kind],{timeout:30000,stdio:'inherit'});
 await cmd('new-url',fixture);
 const source=await wait(async()=>(await targets()).find(t=>t.url===fixture),'Exact synthetic tab unavailable');
-assert.equal(await evaluate(source,'document.title'),'Minternet combined qualification');
+await wait(async()=>{try{return await evaluate(source,"document.readyState === 'complete' && document.title === 'Minternet combined qualification' && !!document.querySelector('input[aria-label=\"Ordinary fixture input\"]')");}catch{return false;}},'Exact synthetic page did not finish loading',30000);
 await wait(async()=>{const s=await state();return s.configured&&s.scope===relay&&!s.active;},'Scoped fixture not eligible');
 click('open');
 await clickTarget(chrome,'input[aria-label="Private device pairing key"]');

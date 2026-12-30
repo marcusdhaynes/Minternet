@@ -5,7 +5,8 @@ permissions:
   contents: read
 jobs:
   qualify:
-    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-lightweight-agent-combined-')
+    if: github.event.ref_type == 'branch' && github.event.ref == 'qualify-lightweight-agent-combined-retry-20261230'
+    environment: minternet-disposable-20261230
     runs-on: windows-latest
     timeout-minutes: 65
     steps:
@@ -56,6 +57,8 @@ jobs:
           Write-Host "AGENT_PACKAGE_SHA256=$sha"
       - name: Qualify actual packaged tab through scoped relay
         timeout-minutes: 35
+        env:
+          MINTERNET_TEST_DEVICE_TOKEN: ${{ secrets.MINTERNET_TEST_DEVICE_TOKEN }}
         run: |
           & ./tests/native-agent-combined/run.ps1
       - name: Qualification branch only
