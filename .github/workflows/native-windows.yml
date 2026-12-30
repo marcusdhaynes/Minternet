@@ -664,6 +664,51 @@ jobs:
             if (Test-Path $state) { Write-Host "Inline state: $(Get-Content $state -Raw)" }
             Remove-Item $ok,$failed,$scratch,$stage,$ready,$manual,$trace,$state,$caretReady,$caretTyped,$caretProof -Force -ErrorAction SilentlyContinue
           }
+      - name: Verify actual grouped windows survive immediate normal quit and forced process termination
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "$env:RUNNER_TEMP\minternet-portable\Minternet-Portable-x64.exe"
+          $fixture = Join-Path $env:TEMP 'minternet-ci-group-session.v1.json'
+          $base = [System.IO.Path]::ChangeExtension($fixture,$null)
+          function Remove-GroupFixture {
+            foreach($ext in @('.json','.tmp','.bak','.bak-tmp','.tmp.writing','.bak.writing')){
+              Remove-Item "$base$ext" -Force -ErrorAction SilentlyContinue
+            }
+          }
+          function Wait-GroupProof($proc){
+            $proof=Join-Path $env:TEMP "minternet-group-session-$($proc.Id).ok"
+            for($i=0;$i -lt 80;$i++){
+              if(Test-Path $proof){Get-Content $proof -Raw >> $env:GITHUB_STEP_SUMMARY; Remove-Item $proof -Force; return}
+              $proc.Refresh()
+              if($proc.HasExited){throw 'Grouped session browser exited before proving membership'}
+              Start-Sleep -Milliseconds 250
+            }
+            throw 'Actual browser group session proof timed out'
+          }
+          try {
+            foreach($mode in @('normal','forced')){
+              Remove-GroupFixture
+              $tabs=@(1..6 | ForEach-Object { @{url='about:blank';pinned=($_ -eq 1);syncId=('{0:x32}' -f $_)} })
+              $seed=@{version=1;tabs=$tabs;active=4;groupSession=@{version=3;groups=@();tabState=@()}}
+              [System.IO.File]::WriteAllText($fixture,($seed | ConvertTo-Json -Depth 8))
+              $launchArgs=@('--minternet-group-session-smoke')
+              if($mode -eq 'normal'){$launchArgs+='--minternet-group-session-fast'}
+              $p=Start-Process -FilePath $exe -ArgumentList $launchArgs -PassThru
+              try {
+                if($mode -eq 'normal'){
+                  if(!$p.WaitForExit(25000)){throw 'Fast graceful quit did not finish after saving the group checkpoint'}
+                }else{
+                  Wait-GroupProof $p
+                  Stop-Process -Id $p.Id -Force
+                  $p.WaitForExit()
+                }
+              } finally {if(!$p.HasExited){Stop-Process -Id $p.Id -Force}}
+              $reopen=Start-Process -FilePath $exe -ArgumentList '--minternet-group-session-reopen-smoke' -PassThru
+              try {Wait-GroupProof $reopen} finally {if(!$reopen.HasExited){Stop-Process -Id $reopen.Id -Force}}
+              "PASS: $mode close preserved actual group membership and deliberate closure." >> $env:GITHUB_STEP_SUMMARY
+            }
+          } finally {Remove-GroupFixture}
       - name: Reopen actual last selected website from saved session after fresh launch
         shell: pwsh
         run: |

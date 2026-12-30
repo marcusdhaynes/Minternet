@@ -136,6 +136,23 @@
     }
     return {version:3,groups,tabState};
   }
+  // Recover an interrupted chrome-to-native commit by stable identity. The
+  // pending local snapshot is newer than the native copy for its own tabs;
+  // newly recovered secondary-window tabs must retain their native groups.
+  function reconcilePending(native,pending){
+    if(pending?.version!==3)return native;
+    if(native?.version!==3)return pending;
+    const localRecords=Array.isArray(pending.tabState)?pending.tabState:[];
+    const localIds=new Set(localRecords.map(t=>t?.syncId?.toLowerCase()));
+    const otherRecords=(native.tabState||[]).filter(t=>!localIds.has(t?.syncId?.toLowerCase()));
+    const otherGroups=new Set(otherRecords.map(t=>t.groupId).filter(Boolean));
+    const groups=[...(pending.groups||[])];
+    const known=new Set(groups.map(g=>g.id));
+    for(const g of native.groups||[])if(otherGroups.has(g.id)&&!known.has(g.id)){
+      groups.push(g);known.add(g.id);
+    }
+    return {version:3,groups,tabState:[...localRecords,...otherRecords]};
+  }
   function restorePersistent(state,tabs){
     if(!tabs.length)return false;
     if(state.restoredTabState!==null&&state.restoredTabState!==undefined){
@@ -199,5 +216,5 @@
   }
   return { colors, MAX_GROUPS, blank, hydrate, serialize, get, findTab, create, update, remove,
     assign, assignMany, prune, sortedTabs, insertAfter, moveRelative, moveBlockRelative, moveGroupRelative,
-    tabsIn, isVisibleTab, visibleFallback, persistentSnapshot, restorePersistent };
+    tabsIn, isVisibleTab, visibleFallback, persistentSnapshot, reconcilePending, restorePersistent };
 });

@@ -81,7 +81,7 @@ test('Crash recovery retains saved tabs but avoids reopening the failed renderer
   assert.doesNotMatch(main,/panic payloads in logs.*writeln!\([^;]*info\.payload\(/s);
 });
 
-test('Browser defaults to low-churn idle cleanup, bounded session polling and asynchronous favicon decode',()=>{
+test('Browser defaults to low-churn idle cleanup, bounded session polling and asynchronous favicon decode',async()=>{
   const chrome=read('ui/app.js');
   assert.match(chrome,/const n=raw===null\?10:Number\(raw\)/);
   assert.match(chrome,/},30000\)/);
@@ -95,14 +95,20 @@ test('Browser defaults to low-churn idle cleanup, bounded session polling and as
   const model=require('../ui/tab-group-model.js'), state=model.blank(), g=model.create(state,{name:'Test'});
   model.assign(state,1,g.id);
   let writes=0, checkpoints=0;
-  const deps={model,state,initialRestore:false,secondary:false,window:{__TAURI__:true},localStorage:{setItem(){writes++}},api:{command(){checkpoints++;return Promise.resolve();}},KEY:'test'};
-  const fn=groups.slice(groups.indexOf('  function saveGroupSnapshot('),groups.indexOf('  function persist('));
+  const stored=new Map();
+  const deps={model,state,initialRestore:false,secondary:false,window:{__TAURI__:true},localStorage:{setItem(key,value){if(key==='test')writes++;stored.set(key,value);},getItem:key=>stored.get(key),removeItem:key=>stored.delete(key)},api:{command(){checkpoints++;return Promise.resolve({ok:true});}},KEY:'test',PENDING_KEY:'pending'};
+  const fn=groups.slice(groups.indexOf('  let groupCommitInFlight='),groups.indexOf('  function persist('));
   const save=new Function(...Object.keys(deps),'let lastStoredGroupJson="";'+fn+'return saveGroupSnapshot')(...Object.values(deps));
   const tabs=[{id:1,syncId:'1'.repeat(32)}];
   save(tabs); save([{...tabs[0],loading:true}]);
   assert.equal(writes,1); assert.equal(checkpoints,1);
+  assert.ok(stored.has('pending'));
   model.update(state,g.id,{collapsed:true}); save(tabs);
-  assert.equal(writes,2); assert.equal(checkpoints,2);
+  assert.equal(writes,2);
+  assert.equal(checkpoints,1,'only one native write in flight');
+  await Promise.resolve();await Promise.resolve();await Promise.resolve();
+  assert.equal(checkpoints,2);
+  assert.equal(stored.has('pending'),false,'newer journal cleared only after its own acknowledgement');
 });
 
 test('Find focus is deferred until after the native new-window callback',()=>{

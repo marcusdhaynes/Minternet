@@ -26,6 +26,11 @@ if (window.__TAURI__ && !window.minternet) {
   window.minternet={
     command:async (name,value)=>{
       try {
+        if((name==='quit'||name==='update-install')&&window.minternetGroups?.flushGroupCheckpoint){
+          if(!await window.minternetGroups.flushGroupCheckpoint()){
+            return {message:'Tab groups could not be saved yet. Please retry to preserve your session.'};
+          }
+        }
         // Search choice is transported with each navigation, avoiding a race
         // between restoring preferences and the first typed query.
         const payload=name==='navigate'&&typeof value==='string'
@@ -48,11 +53,25 @@ if (window.__TAURI__ && !window.minternet) {
       catch(err){ return {message:String(err)}; }
     },
     onState:cb=>{
-      let alive=true,unlisten=()=>{};
-      api.event.listen('minternet:state',event=>{if(alive)cb(event.payload)})
-        .then(unsub=>{unlisten=unsub;})
-        .catch(()=>{});
-      api.core.invoke('browser_snapshot').then(state=>{if(alive)cb(state)}).catch(()=>{});
+      let alive=true,unlisten=()=>{},lastRevision=-1;
+      const deliver=state=>{
+        if(!alive||!state)return;
+        // State snapshots and events can arrive out of order across IPC.
+        // Ignore an older snapshot rather than pruning restored group members.
+        const revision=state.snapshotRevision;
+        if(Number.isSafeInteger(revision)){
+          if(revision<=lastRevision)return;
+          lastRevision=revision;
+        }
+        cb(state);
+      };
+      // Subscribe before fetching the initial snapshot, avoiding a mutation
+      // between an earlier snapshot and a not-yet-installed listener.
+      api.event.listen('minternet:state',event=>deliver(event.payload))
+        .then(unsub=>{if(!alive){unsub();return;}unlisten=unsub;return api.core.invoke('browser_snapshot');})
+        .then(deliver).catch(()=>{
+          if(alive)api.core.invoke('browser_snapshot').then(deliver).catch(()=>{});
+        });
       return ()=>{alive=false;unlisten();};
     },
     onFocusAddress:()=>()=>{}

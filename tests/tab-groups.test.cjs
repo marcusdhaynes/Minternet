@@ -176,3 +176,49 @@ test('tab insertion uses the same before/after decision for hover and release, i
 
 test('stable group membership and visual order survive recreated native IDs, hidden and unloaded tabs',()=>{const s=m.blank(),g=m.create(s,{name:'Hidden',color:'teal'}),h=m.create(s,{name:'Open',color:'red'});m.update(s,g.id,{collapsed:true});const key=i=>i.toString(16).padStart(32,'0');const tabs=[{id:1,syncId:key(1),pinned:true},{id:2,syncId:key(2),suspended:true},{id:3,syncId:key(3)},{id:4,syncId:key(4),tor:true},{id:5,syncId:key(5),private:true},{id:6,syncId:key(6),secretTab:true}];m.assign(s,2,g.id);m.assign(s,3,h.id);m.assign(s,4,g.id);m.assign(s,5,h.id);m.assign(s,6,h.id);s.order=[3,4,2,1,5,6];const data=m.persistentSnapshot(s,tabs);assert.deepEqual(data.tabState.map(t=>t.syncId),[key(3),key(2),key(1)]);const next=m.hydrate(data),fresh=[{id:7,syncId:key(1),pinned:true},{id:8,syncId:key(2),suspended:true},{id:9,syncId:key(3)},{id:10,syncId:key(7)}];m.restorePersistent(next,fresh);assert.deepEqual(next.order,[9,8,7,10]);assert.equal(m.findTab(next,8).id,g.id);assert.equal(m.isVisibleTab(next,8),false);assert.equal(m.findTab(next,9).id,h.id);assert.equal(m.findTab(next,7),undefined);assert.equal(m.findTab(next,10),undefined);const closed=m.persistentSnapshot(next,fresh.filter(t=>t.id!==8));assert.ok(!closed.tabState.some(t=>t.syncId===key(2)));});
 test('legacy positional groups never guess after excluded tab or count mismatch',()=>{const state=m.hydrate({groups:[{id:'old',name:'Old'}],slots:['old','old']});m.restorePersistent(state,[{id:19,syncId:'1'.repeat(32)}]);assert.equal(m.findTab(state,19),undefined);});
+
+
+test('interrupted group commit reconciles newer primary membership with recovered secondary groups',()=>{
+  const key=n=>n.toString(16).padStart(32,'0');
+  const group=(id,collapsed=false)=>({id,name:id,color:'teal',visible:true,collapsed});
+  const old={version:3,groups:[group('old'),group('other',true)],tabState:[{syncId:key(1),groupId:'old'},{syncId:key(2),groupId:'old'},{syncId:key(3),groupId:'other'}]};
+  const pending={version:3,groups:[group('new',true)],tabState:[{syncId:key(1),groupId:'new'},{syncId:key(2),groupId:null}]};
+  const state=m.hydrate(m.reconcilePending(old,pending));
+  const fresh=[{id:21,syncId:key(1)},{id:22,syncId:key(2)},{id:23,syncId:key(3)}];
+  m.restorePersistent(state,fresh);
+  assert.equal(m.findTab(state,21).id,'new');
+  assert.equal(m.isVisibleTab(state,21),false);
+  assert.equal(m.findTab(state,22),undefined);
+  assert.equal(m.findTab(state,23).id,'other');
+  assert.equal(m.isVisibleTab(state,23),false);
+  assert.equal(m.get(state,'old'),undefined);
+});
+test('legacy v2 positional migration preserves ordinary tabs, pins and collapsed/expanded groups',()=>{
+  const state=m.hydrate({version:2,groups:[{id:'a',name:'A',collapsed:true},{id:'b',name:'B'}],slots:[null,'a','b','a'],visualOrder:[0,3,1,2]});
+  const fresh=[{id:101,syncId:'1'.repeat(32),pinned:true},{id:102,syncId:'2'.repeat(32)},{id:103,syncId:'3'.repeat(32)},{id:104,syncId:'4'.repeat(32)}];
+  assert.equal(m.restorePersistent(state,fresh),true);
+  assert.deepEqual(state.order,[101,104,102,103]);
+  assert.equal(m.findTab(state,101),undefined);
+  assert.equal(m.findTab(state,102).id,'a');
+  assert.equal(m.findTab(state,103).id,'b');
+  assert.equal(m.isVisibleTab(state,104),false);
+  assert.equal(m.persistentSnapshot(state,fresh).version,3);
+});
+test('native bridge rejects late older startup snapshots and subscribes before snapshot retrieval',async()=>{
+ const vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
+ let listener,resolveInitial;
+ const initial=new Promise(resolve=>{resolveInitial=resolve;});
+ const invoked=[];
+ const window={__TAURI__:{event:{listen:async(name,cb)=>{if(name==='minternet:state')listener=cb;return ()=>{};}},core:{invoke:(name)=>{invoked.push(name);return initial;}}}};
+ vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../ui/native-bridge.js'),'utf8'),{window});
+ const snapshots=[];
+ window.minternet.onState(state=>snapshots.push(state.snapshotRevision));
+ assert.equal(invoked.length,0);
+ await Promise.resolve();
+ listener({payload:{snapshotRevision:5,tabs:[1,2,3]}});
+ resolveInitial({snapshotRevision:4,tabs:[1]});
+ await Promise.resolve();await Promise.resolve();await Promise.resolve();
+ listener({payload:{snapshotRevision:6,tabs:[1,2]}});
+ listener({payload:{snapshotRevision:5,tabs:[1,2,3]}});
+ assert.deepEqual(snapshots,[5,6]);
+});

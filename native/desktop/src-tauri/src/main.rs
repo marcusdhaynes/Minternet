@@ -343,6 +343,7 @@ struct Snapshot {
     split_left: bool,
     split_layouts: Vec<SavedSplit>,
     group_session: Value,
+    snapshot_revision:u64,
 }
 
 // Opening the folder alone never authorizes opening individual sites.
@@ -1108,7 +1109,7 @@ impl Browser {
             active_id: self.active_id,
             extensions_count: 0,
             split_ids:Vec::new(),split_left:false,split_layouts:Vec::new(),
-            group_session:self.group_session.clone(),
+            group_session:self.group_session.clone(),snapshot_revision:0,
             tabs: self.tabs.iter().map(|t| PublicTab {
                 id:t.id,
                 title:if t.secret_id.is_some(){"Secret Tab".into()}else{t.title.clone()},
@@ -1156,9 +1157,13 @@ mod secret_tab_privacy_tests {
     }
 }
 
+fn group_session_smoke()->bool{
+    std::env::args().any(|a|matches!(a.as_str(),"--minternet-group-session-smoke"|"--minternet-group-session-reopen-smoke"))
+}
 // Only non-private, HTTPS pinned pages survive application restarts.
 // The file is in Minternet's own user profile, never beside the single EXE.
 fn pinned_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if group_session_smoke(){return Ok(std::env::temp_dir().join("minternet-ci-group-pins.v1.json"));}
     // CI smoke uses an isolated file so it never alters the user's pins.
     if std::env::args().any(|a|a=="--minternet-pin-smoke"||
                                a=="--minternet-pin-reopen-smoke") {
@@ -1168,7 +1173,7 @@ fn pinned_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("pinned-tabs.v1.json"))
 }
 fn save_pinned(app: &tauri::AppHandle) -> Result<(), String> {
-    if is_spawned_browser_window(){return Ok(());}
+    if session_is_secondary(app){return Ok(());}
     let pages = {
         let state=app.state::<Mutex<Browser>>();
         let browser=state.lock().map_err(|e|e.to_string())?;
@@ -1216,9 +1221,27 @@ fn restore_pinned(app: &tauri::AppHandle) {
 }
 
 
+// Opening the portable EXE twice must not create two writers to the
+// same primary session. OS file locks release even on a forced shutdown.
+// Explicit secondary windows and locked-out direct launches keep isolated
+// checkpoints, which the next primary launch recovers.
+fn session_is_secondary(app:&tauri::AppHandle)->bool{
+    if is_spawned_browser_window(){return true;}
+    if std::env::args().any(|a|a.starts_with("--minternet-")&&(a.ends_with("-smoke")||a.ends_with("-reopen"))){return false;}
+    static LEASE:std::sync::OnceLock<Option<std::fs::File>>=std::sync::OnceLock::new();
+    LEASE.get_or_init(||{
+        let dir=app.path().app_data_dir().ok()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        let file=std::fs::OpenOptions::new().create(true).read(true).write(true)
+            .truncate(false).open(dir.join("browser-session.primary.lock")).ok()?;
+        file.try_lock().ok()?;
+        Some(file)
+    }).is_none()
+}
 /* Restore the full non-private browsing session, including ordinary tabs.
    Private tabs intentionally never enter persistent storage. */
 fn session_file(app: &tauri::AppHandle) -> Result<PathBuf,String> {
+    if group_session_smoke(){return Ok(std::env::temp_dir().join("minternet-ci-group-session.v1.json"));}
     if std::env::args().any(|a|a=="--minternet-last-active-smoke"){
         return Ok(std::env::temp_dir().join("minternet-last-active-fixture.v1.json"));
     }
@@ -1226,7 +1249,7 @@ fn session_file(app: &tauri::AppHandle) -> Result<PathBuf,String> {
         return Ok(std::env::temp_dir().join("minternet-supertab-fixture.v1.json"));
     }
     let dir=app.path().app_data_dir().map_err(|e|e.to_string())?;
-    if is_spawned_browser_window(){
+    if session_is_secondary(app){
         static WINDOW_ID:std::sync::OnceLock<String>=std::sync::OnceLock::new();
         let unique=WINDOW_ID.get_or_init(new_sync_id);
         return Ok(dir.join(format!("browser-session.window.{}.{unique}.json",std::process::id())));
@@ -1275,20 +1298,40 @@ fn read_session_data(path:&std::path::Path)->Option<Value>{
     let mut candidates=vec![
         (path.to_path_buf(),2u8),
         (path.with_extension("tmp"),1u8),
-        (path.with_extension("bak"),0u8)
+        (path.with_extension("bak"),0u8),
+        (path.with_extension("bak-tmp"),0u8),
     ];
-    // If filesystem timestamp resolution is coarse, prefer the committed
-    // primary file over its staging file and older checkpoint.
-    candidates.sort_by_key(|(p,priority)|
-        (std::fs::metadata(p).and_then(|m|m.modified()).ok(),*priority));
-    for (candidate,_) in candidates.into_iter().rev(){
-        let Ok(bytes)=std::fs::read(candidate) else{continue};
+    // A monotonic checkpoint number breaks coarse timestamp ties and
+    // guarantees that a deliberately closed tab is not resurrected by an
+    // older backup. Legacy unnumbered files retain timestamp ordering.
+    let mut valid=Vec::new();
+    for (candidate,priority) in candidates.drain(..){
+        let Ok(bytes)=std::fs::read(&candidate) else{continue};
         if bytes.len()>16_000_000{continue;}
         let Ok(data)=serde_json::from_slice::<Value>(&bytes) else{continue};
-        if data.get("tabs").and_then(Value::as_array).is_some(){return Some(data);}
+        if data.get("tabs").and_then(Value::as_array).is_some(){
+            let generation=data["checkpointGeneration"].as_u64().unwrap_or(0);
+            let modified=std::fs::metadata(&candidate).and_then(|m|m.modified()).ok();
+            valid.push((generation,modified,priority,data));
+        }
     }
-    None
+    valid.into_iter().max_by_key(|(generation,modified,priority,_)|(*generation,*modified,*priority)).map(|(_,_,_,data)|data)
 }
+// Stage to a distinct writing file, sync the bytes, and atomically install it.
+// Never truncate or copy into a previously valid destination. A failed rename
+// leaves the old destination intact and a complete staging file recoverable.
+fn write_session_file(path:&std::path::Path,bytes:&[u8])->Result<(),String>{
+    use std::io::Write;
+    let scratch=path.with_extension(format!("{}.writing",path.extension().and_then(|s|s.to_str()).unwrap_or("json")));
+    let mut file=std::fs::File::create(&scratch).map_err(|e|e.to_string())?;
+    file.write_all(bytes).and_then(|_|file.sync_all()).map_err(|e|e.to_string())?;
+    drop(file);
+    std::fs::rename(&scratch,path).map_err(|e|e.to_string())?;
+    #[cfg(unix)]
+    if let Some(dir)=path.parent(){if let Ok(parent)=std::fs::File::open(dir){let _=parent.sync_all();}}
+    Ok(())
+}
+
 #[cfg(test)]
 mod session_checkpoint_tests {
     use super::*;
@@ -1306,6 +1349,35 @@ mod session_checkpoint_tests {
         let snapshot=read_session_data(&file).unwrap();
         assert_eq!(snapshot["active"],0);
         assert_eq!(snapshot["tabs"][0]["url"],"https://example.com/");
+        let _=std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn newer_valid_staging_record_wins_without_resurrecting_deliberately_closed_tabs(){
+        let dir=std::env::temp_dir().join(format!("minternet-close-checkpoint-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file=dir.join("browser-session.v1.json");
+        write_session_file(&file,br#"{"version":1,"checkpointGeneration":1,"tabs":[{"url":"https://example.invalid/closed"}]}"#).unwrap();
+        write_session_file(&file.with_extension("tmp"),br#"{"version":1,"checkpointGeneration":2,"tabs":[]}"#).unwrap();
+        // Even an older backup written later cannot resurrect the closed tab.
+        write_session_file(&file.with_extension("bak"),br#"{"version":1,"checkpointGeneration":1,"tabs":[{"url":"https://example.invalid/closed"}]}"#).unwrap();
+        assert_eq!(read_session_data(&file).unwrap()["tabs"],json!([]));
+        let _=std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn interrupted_atomic_staging_keeps_previous_complete_record(){
+        let dir=std::env::temp_dir().join(format!("minternet-stage-failure-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file=dir.join("browser-session.v1.json");
+        let record=br#"{"version":1,"checkpointGeneration":4,"tabs":[{"url":"https://example.invalid/grouped"}]}"#;
+        write_session_file(&file,record).unwrap();
+        // Simulate a failed write before the atomic replacement. The
+        // destination remains byte-identical even if recreation fails.
+        std::fs::create_dir(file.with_extension("json.writing")).unwrap();
+        assert!(write_session_file(&file,b"{ interrupted").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(),record);
+        assert_eq!(read_session_data(&file).unwrap()["checkpointGeneration"],4);
         let _=std::fs::remove_dir_all(dir);
     }
     #[test]
@@ -1352,7 +1424,11 @@ fn restored_split_layout(data:&Value,restored:&HashMap<usize,u32>)->(Vec<u32>,bo
 fn save_session(app: &tauri::AppHandle) -> Result<(),String> {save_session_inner(app,true)}
 fn save_session_checkpoint(app:&tauri::AppHandle)->Result<(),String>{save_session_inner(app,false)}
 fn save_session_inner(app: &tauri::AppHandle,sample_live:bool) -> Result<(),String> {
-    let _write=SESSION_WRITE.lock().map_err(|e|e.to_string())?;
+    // A native renderer callback may re-enter notify while the main thread
+    // samples live URLs. Never wait recursively on that session writer.
+    // Checkpoint callers retry or retain ownership if the writer is busy.
+    let _write=if sample_live{SESSION_WRITE.lock().map_err(|e|e.to_string())?}
+        else{SESSION_WRITE.try_lock().map_err(|e|e.to_string())?};
     // Capture live locations even for background tabs. ChatGPT and other SPAs
     // can change routes without a top-level WebView navigation callback.
     // Never query site DOM or save private / secret URLs.
@@ -1373,7 +1449,7 @@ fn save_session_inner(app: &tauri::AppHandle,sample_live:bool) -> Result<(),Stri
             }
         }
     }
-    if std::env::args().any(|a|a.starts_with("--minternet-") && a.ends_with("smoke")) {return Ok(());}
+    if !group_session_smoke()&&std::env::args().any(|a|a.starts_with("--minternet-") && a.ends_with("smoke")) {return Ok(());}
     // Read split state before Browser, matching the native layout lock order.
     let split=app.state::<SplitState>().0.lock().map_err(|e|e.to_string())?.clone();
     let left=*app.state::<SplitThreeLeft>().0.lock().map_err(|e|e.to_string())?;
@@ -1406,44 +1482,45 @@ fn save_session_inner(app: &tauri::AppHandle,sample_live:bool) -> Result<(),Stri
             "windowPid":std::process::id(),"closed":SESSION_CLOSING.load(Ordering::Acquire)})
     };
     let file=session_file(app)?;
-    let bytes=serde_json::to_vec(&data).map_err(|e|e.to_string())?;
-    let previous=std::fs::read(&file).ok();
-    if previous.as_deref()==Some(bytes.as_slice()){return Ok(());}
-    if let Some(dir)=file.parent(){std::fs::create_dir_all(dir).map_err(|e|e.to_string())?;}
-    // Keep the last complete checkpoint. A failed updater or interrupted
-    // Windows copy must not turn a valid prior session into a blank launch.
+    let mut data=data;
+    let previous=read_session_data(&file);
     if let Some(ref old)=previous{
-        if old.len()<=16_000_000 &&
-            serde_json::from_slice::<Value>(old).ok()
-                .and_then(|value|value.get("tabs")?.as_array().cloned()).is_some(){
-            let backup=file.with_extension("bak");
-            let backup_temp=file.with_extension("bak-tmp");
-            if std::fs::write(&backup_temp,old).is_ok(){
-                if std::fs::rename(&backup_temp,&backup).is_err(){
-                    let _=std::fs::copy(&backup_temp,&backup);
-                    let _=std::fs::remove_file(&backup_temp);
-                }
-            }
-        }
+        data["checkpointGeneration"]=old["checkpointGeneration"].clone();
+        if old==&data && std::fs::read(&file).ok()
+            .and_then(|bytes|serde_json::from_slice::<Value>(&bytes).ok()).as_ref()==Some(old){return Ok(());}
+    }
+    let generation=previous.as_ref().and_then(|old|old["checkpointGeneration"].as_u64()).unwrap_or(0).saturating_add(1);
+    data["checkpointGeneration"]=json!(generation);
+    let bytes=serde_json::to_vec(&data).map_err(|e|e.to_string())?;
+    if bytes.len()>16_000_000{return Err("Session exceeds checkpoint size limit".into());}
+    if let Some(dir)=file.parent(){std::fs::create_dir_all(dir).map_err(|e|e.to_string())?;}
+    // Preserve the freshest complete previous document, even when startup
+    // recovered it from staging. Never replace a valid backup by a partial copy.
+    if let Some(ref old)=previous{
+        let backup=file.with_extension("bak");
+        let old_bytes=serde_json::to_vec(old).map_err(|e|e.to_string())?;
+        write_session_file(&backup,&old_bytes)?;
     }
     let temp=file.with_extension("tmp");
-    std::fs::write(&temp,&bytes).map_err(|e|e.to_string())?;
-    if std::fs::rename(&temp,&file).is_err(){
-        std::fs::copy(&temp,&file).map_err(|e|e.to_string())?;
-        let _=std::fs::remove_file(&temp);
-    }
+    write_session_file(&temp,&bytes)?;
+    std::fs::rename(&temp,&file).map_err(|e|e.to_string())?;
+    #[cfg(unix)]
+    if let Some(dir)=file.parent(){if let Ok(parent)=std::fs::File::open(dir){let _=parent.sync_all();}}
     Ok(())
 }
 fn restore_session(app: &tauri::AppHandle) {
-    if !std::env::args().any(|a|a=="--minternet-last-active-smoke"||a=="--minternet-supertab-render-smoke") &&
+    if !group_session_smoke()&&!std::env::args().any(|a|a=="--minternet-last-active-smoke"||a=="--minternet-supertab-render-smoke") &&
         std::env::args().any(|a|a.starts_with("--minternet-") && a.ends_with("smoke")){
         restore_pinned(app);return;
     }
     let Ok(path)=session_file(app) else {restore_pinned(app);return};
     let smoke=std::env::args().any(|a|a.starts_with("--minternet-")&&(a.ends_with("-smoke")||a.ends_with("-reopen")));
-    let recovered=if !smoke&&!is_spawned_browser_window(){path.parent().map(recoverable_window_sessions).unwrap_or_default()}else{Vec::new()};
+    let recovered=if !smoke&&!session_is_secondary(app){path.parent().map(recoverable_window_sessions).unwrap_or_default()}else{Vec::new()};
     let primary=read_session_data(&path);
-    if primary.is_none()&&recovered.is_empty(){restore_pinned(app);return;}
+    if primary.is_none()&&recovered.is_empty(){
+        if !session_is_secondary(app){restore_pinned(app);}
+        return;
+    }
     let mut data=primary.unwrap_or_else(||json!({"version":1,"tabs":[],"active":null}));
     if !recovered.is_empty(){data=session_persistence::merge(data,recovered.iter().map(|(_,data)|data.clone()).collect());}
     let Some(saved)=data.get("tabs").and_then(Value::as_array) else {restore_pinned(app);return};
@@ -1514,6 +1591,7 @@ fn restore_session(app: &tauri::AppHandle) {
     if !recovered.is_empty()&&save_session_checkpoint(app).is_ok(){consume_window_checkpoints(&recovered);}
 }
 
+static SNAPSHOT_REVISION:AtomicU64=AtomicU64::new(0);
 fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
     let ids=app.state::<SplitState>().0.lock()
         .map(|split|split.clone()).unwrap_or_default();
@@ -1526,6 +1604,7 @@ fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
     state.split_ids=if ids.len()>1{ids}else{Vec::new()};
     state.split_left=left;
     state.split_layouts=layouts;
+    state.snapshot_revision=SNAPSHOT_REVISION.fetch_add(1,Ordering::Relaxed)+1;
     Ok(state)
 }
 
@@ -1558,7 +1637,7 @@ fn notify(app: &tauri::AppHandle) {
     let left=app.state::<SplitThreeLeft>().0.lock()
         .map(|side|*side).unwrap_or(false);
     let layouts=all_split_layouts(app);
-    let state = {
+    let (state,structural_change) = {
         let storage = app.state::<Mutex<Browser>>();
         let Ok(mut b) = storage.lock() else { return };
         let mut state = b.snapshot();
@@ -1566,9 +1645,18 @@ fn notify(app: &tauri::AppHandle) {
         state.split_left=left;
         state.split_layouts=layouts;
         if b.last_notified.as_ref() == Some(&state) { return; }
+        let durable_tabs=|snapshot:&Snapshot|snapshot.tabs.iter()
+            .filter(|t|!t.private&&!t.tor&&!t.secret_tab)
+            .map(|t|(t.sync_id.clone(),t.url.clone(),t.pinned)).collect::<Vec<_>>();
+        let structural_change=b.last_notified.as_ref()
+            .map(|old|durable_tabs(old)!=durable_tabs(&state)).unwrap_or(true);
         b.last_notified = Some(state.clone());
-        state
+        state.snapshot_revision=SNAPSHOT_REVISION.fetch_add(1,Ordering::Relaxed)+1;
+        (state,structural_change)
     };
+    // Durably record new, closed, navigated and pinned tabs before allowing
+    // a quick exit to leave a stale checkpoint. No renderer/COM query here.
+    if structural_change{let _=save_session_checkpoint(app);}
     let _ = app.emit_to("chrome", "minternet:state", state);
     schedule_session_save(app);
 }
@@ -7442,7 +7530,9 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             if next.is_null(){return Err("Invalid group checkpoint".into());}
             b.group_session=next;
         }
-        schedule_session_save(&app);
+        // A group mutation is only acknowledged after the complete native
+        // session (all ordinary tabs and stable group IDs) is on disk.
+        save_session_checkpoint(&app)?;
         return Ok(json!({"ok":true}));
     }
     if matches!(name.as_str(),"window-transfer-strip"|"window-transfer-drop"|"window-transfer-start"|"new-browser-window"){
@@ -9746,6 +9836,24 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             std::fs::write(marker,"Window state and condensed chrome verified").map_err(|e|e.to_string())?;
             return Ok(json!({"ok":true}));
         }
+        "group-session-smoke-proof" => {
+            if !group_session_smoke()||webview.label()!="chrome"{return Err("Unavailable outside group session test".into());}
+            if value["ui"].as_bool()!=Some(true){return Err("Group UI state not ready".into());}
+            let data=read_session_data(&session_file(&app)?).ok_or("No durable group checkpoint")?;
+            let tabs=data["tabs"].as_array().ok_or("No saved tabs")?;
+            let meta=&data["groupSession"];
+            let groups=meta["groups"].as_array().ok_or("No saved groups")?;
+            let records=meta["tabState"].as_array().ok_or("No saved membership")?;
+            let collapsed=groups.iter().find(|g|g["name"]=="Session Collapsed"&&g["collapsed"]==true).ok_or("Collapsed group missing")?;
+            let expanded=groups.iter().find(|g|g["name"]=="Session Expanded"&&g["collapsed"]==false).ok_or("Expanded group missing")?;
+            if tabs.len()!=5||tabs[0]["pinned"]!=true||records.iter().filter(|r|r["groupId"]==collapsed["id"]).count()!=2||
+                records.iter().filter(|r|r["groupId"]==expanded["id"]).count()!=2{
+                return Err("Durable membership or intentional close mismatch".into());
+            }
+            let marker=std::env::temp_dir().join(format!("minternet-group-session-{}.ok",std::process::id()));
+            std::fs::write(marker,"PASS: native disk and WebView chrome retain two collapsed and two expanded group members, one pin, and no explicitly closed tab").map_err(|e|e.to_string())?;
+            return Ok(json!({"ok":true}));
+        }
         "menu-smoke-stage" => {
             if !std::env::args().any(|a| a == "--minternet-menus-smoke") {
                 return Err("Not a native menu test".into());
@@ -10918,7 +11026,7 @@ fn main() {
             // The default uses hardware acceleration and existing profiles.
             #[cfg(windows)]
             render_compat::configure(app.handle());
-            let real_launch=new_window_startup().is_none()&&
+            let real_launch=new_window_startup().is_none()&&!session_is_secondary(app.handle())&&
                 !std::env::args().any(|arg|
                     arg.starts_with("--minternet-")&&(arg.ends_with("-smoke")||arg.ends_with("-reopen")));
             if real_launch {install_panic_diagnostics(app.handle());}
@@ -10958,7 +11066,7 @@ fn main() {
             if let Some((_,private))=new_window_target.as_ref(){
                 let state=app.state::<Mutex<Browser>>();
                 state.lock().map_err(|e|e.to_string())?.add(*private)?;
-            }else if smoke && !std::env::args().any(|a|
+            }else if smoke && !group_session_smoke() && !std::env::args().any(|a|
                 a=="--minternet-pin-reopen-smoke"||a=="--minternet-last-active-smoke"||a=="--minternet-supertab-render-smoke") {
                 let store=app.state::<Mutex<Browser>>();
                 let mut b=store.lock().map_err(|e|e.to_string())?;
@@ -11067,6 +11175,9 @@ fn main() {
             let pointer_smoke = std::env::args().any(|a| a == "--minternet-pointer-smoke");
             let rapid_smoke = std::env::args().any(|a| a == "--minternet-rapid-ui-smoke");
             let stability_smoke = std::env::args().any(|a| a == "--minternet-stability-smoke");
+            let groups_smoke=group_session_smoke();
+            let groups_reopen=std::env::args().any(|a|a=="--minternet-group-session-reopen-smoke");
+            let groups_fast=std::env::args().any(|a|a=="--minternet-group-session-fast");
             let pin_smoke = std::env::args().any(|a| a == "--minternet-pin-smoke");
             let pin_reopen_smoke = std::env::args().any(|a| a == "--minternet-pin-reopen-smoke");
             let geometry_smoke = std::env::args().any(|a| a == "--minternet-geometry-smoke");
@@ -11093,7 +11204,7 @@ fn main() {
             let chrome_ready_app=app.handle().clone();
             window.add_child(
                 WebviewBuilder::new("chrome",WebviewUrl::App("index.html".into()))
-                    .initialization_script(format!("window.__minternetStartupArmed={startup_gate};window.__minternetSecondaryWindow={};",is_spawned_browser_window()))
+                    .initialization_script(format!("window.__minternetStartupArmed={startup_gate};window.__minternetSecondaryWindow={};window.__minternetGroupSmoke={groups_smoke};",session_is_secondary(app.handle())))
                     // Tauri's native file-drop handler supersedes HTML5
                     // DataTransfer on Windows. Browser/bookmark drags need
                     // actual text/html, uri-list, and File objects in chrome.
@@ -11477,6 +11588,39 @@ fn main() {
                                     await window.minternet?.command('bookmarks-smoke-proof', state);
                                   }, 550);
                                 "#);
+                            } else if groups_smoke {
+                                let script=format!(r#"
+                                  setTimeout(async()=>{{
+                                    const api=window.minternet,groups=window.minternetGroups;
+                                    const wait=ms=>new Promise(r=>setTimeout(r,ms));
+                                    for(let i=0;i<100&&groups?.getLatest()?.tabs?.length<5;i++)await wait(25);
+                                    if(!groups||groups.getLatest().tabs.length<5)return;
+                                    if(!{groups_reopen}){{
+                                      const ids=groups.getLatest().tabs.map(t=>t.id);
+                                      const closed=groups.createGroup('Session Collapsed','teal');
+                                      const opened=groups.createGroup('Session Expanded','red');
+                                      groups.assign(ids[1],closed.id);groups.assign(ids[2],closed.id);
+                                      groups.toggleCollapsed(closed.id);
+                                      groups.assign(ids[3],opened.id);groups.assign(ids[4],opened.id);
+                                      await api.command('close',ids[5]);
+                                      if({groups_fast}){{await api.command('quit');return;}}
+                                    }}
+                                    for(let i=0;i<160;i++){{
+                                      const tabs=groups.getLatest().tabs,state=groups.getState();
+                                      const named=name=>state.groups.find(g=>g.name===name);
+                                      const c=named('Session Collapsed'),e=named('Session Expanded');
+                                      const counts=[c,e].map(g=>g?tabs.filter(t=>state.assignments[String(t.id)]===g.id).length:0);
+                                      const chipCount=g=>g?document.querySelector('.group-chip[data-group-id="'+g.id+'"] .group-chip-count')?.textContent:null;
+                                      const rendered=t=>!!document.querySelector('.tab[data-tab-id="'+t.id+'"]');
+                                      const childrenVisible=c&&e&&tabs.filter(t=>state.assignments[String(t.id)]===c.id).every(t=>!rendered(t))&&tabs.filter(t=>state.assignments[String(t.id)]===e.id).every(rendered);
+                                      const ui=tabs.length===5&&tabs[0].pinned&&c?.collapsed===true&&e?.collapsed===false&&counts[0]===2&&counts[1]===2&&chipCount(c)==='2'&&chipCount(e)==='2'&&childrenVisible;
+                                      const proof=await api.command('group-session-smoke-proof',{{ui}});
+                                      if(proof?.ok)return;
+                                      await wait(25);
+                                    }}
+                                  }},350);
+                                "#);
+                                let _=view.eval(script);
                             } else if pin_smoke {
                                 let _ = view.eval(r#"
                                   setTimeout(async () => {
@@ -11736,7 +11880,7 @@ fn main() {
                                 .filter(|tab|tab.tor).map(|tab|tab.id).collect::<Vec<_>>()).unwrap_or_default();
                             for id in ids{tor_transport::release(&handle,id);}
                         }
-                        if !is_spawned_browser_window(){
+                        if !session_is_secondary(&handle){
                             clear_crash_guard(&handle);
                         }
                     },

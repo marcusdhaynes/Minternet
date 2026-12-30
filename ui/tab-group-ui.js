@@ -3,10 +3,16 @@
   const model=window.MinternetGroupModel, api=window.minternet;
   if (!model || !api) return;
   const $=id=>document.getElementById(id);
-  const KEY='minternet.tab-groups.v1';
+  const KEY=window.__minternetGroupSmoke?'minternet.ci-tab-groups.v1':'minternet.tab-groups.v1';
+  const PENDING_KEY=window.__minternetGroupSmoke?'minternet.ci-tab-groups.pending.v1':'minternet.tab-groups.pending.v1';
   const secondary=window.__minternetSecondaryWindow===true;
-  let state;
-  try { state=secondary?model.blank():model.hydrate(localStorage.getItem(KEY)); } catch {state=model.blank();}
+  let state,pendingRestore=null;
+  try {
+    state=secondary?model.blank():model.hydrate(localStorage.getItem(KEY));
+  } catch {state=model.blank();}
+  if(!secondary&&window.__TAURI__)try{
+    pendingRestore=JSON.parse(localStorage.getItem(PENDING_KEY)||'null');
+  }catch{}
   let latest={tabs:[],activeId:null};
   let lastRenderKey='', lastStoredGroupJson='', editing=null, assignTarget=null, fallbackPending=false;
   // Keyed DOM reuse: changing one active tab must not recreate and rebind
@@ -73,14 +79,56 @@
     red:'#ea5967',orange:'#f39b52',yellow:'#f1ce59',green:'#65c98a',blue:'#6b9ff0',purple:'#ad8df6',pink:'#e889c9',white:'#f2f0f8',black:'#202235',violet:'#ad9cf9',teal:'#69d4c9',amber:'#e8c16d',slate:'#a1adbf'
   };
   let initialRestore=true;
+  let groupCommitInFlight=false, queuedGroupCommit=null;
+  async function commitGroups(){
+    if(groupCommitInFlight||!queuedGroupCommit)return;
+    groupCommitInFlight=true;
+    const entry=queuedGroupCommit;
+    queuedGroupCommit=null;
+    try {
+      const response=await api.command('group-session-checkpoint',entry.snapshot);
+      if(response?.ok!==true)throw Error(response?.message||'Group checkpoint was not saved');
+      // Never clear the crash-recovery journal of a newer in-flight edit.
+      if(!secondary)try{
+        if(localStorage.getItem(PENDING_KEY)===entry.json)localStorage.removeItem(PENDING_KEY);
+      }catch{}
+    }catch{
+      // Keep the local journal until a later successful native commit.
+      if(!queuedGroupCommit)queuedGroupCommit=entry;
+      lastStoredGroupJson='';
+      window.minternetToast?.('Tab group save pending; will retry.');
+    }finally{
+      groupCommitInFlight=false;
+      if(queuedGroupCommit&&queuedGroupCommit!==entry)void commitGroups();
+    }
+  }
+  async function flushGroupCheckpoint(){
+    if(!window.__TAURI__)return true;
+    // The normal Quit/Update controls wait for the newest group commit.
+    // A bounded retry keeps failed storage writes from silently reporting
+    // success; ordinary browsing remains available for a retry.
+    const deadline=Date.now()+2000;
+    while(groupCommitInFlight||queuedGroupCommit){
+      if(!groupCommitInFlight)void commitGroups();
+      if(Date.now()>=deadline)return false;
+      await new Promise(resolve=>setTimeout(resolve,30));
+    }
+    return true;
+  }
   function saveGroupSnapshot(tabs){
     // A transient empty startup snapshot must not overwrite restored membership.
     if(initialRestore&&tabs.length===0)return;
     const stored=model.persistentSnapshot(state,tabs);
     const updated=JSON.stringify(stored);
     if(updated===lastStoredGroupJson)return;
-    if(!secondary)try{localStorage.setItem(KEY,updated);}catch{}
-    if(window.__TAURI__&&stored.version===3)void Promise.resolve(api.command('group-session-checkpoint',stored)).catch(()=>{});
+    if(!secondary)try{
+      localStorage.setItem(KEY,updated);
+      if(window.__TAURI__&&stored.version===3)localStorage.setItem(PENDING_KEY,updated);
+    }catch{}
+    if(window.__TAURI__&&stored.version===3){
+      queuedGroupCommit={snapshot:stored,json:updated};
+      void commitGroups();
+    }
     lastStoredGroupJson=updated;
   }
   function persist(skipUndo=false) {
@@ -369,7 +417,10 @@
     if(initialRestore&&data.tabs.length){
       // Native session wins where available, including merged closed window
       // groups; local v2/v3 remains a migration fallback.
-      if(data.groupSession?.version===3)state=model.hydrate(data.groupSession);
+      if(pendingRestore?.version===3){
+        state=model.hydrate(model.reconcilePending(data.groupSession,pendingRestore));
+        pendingRestore=null;
+      }else if(data.groupSession?.version===3)state=model.hydrate(data.groupSession);
       model.restorePersistent(state,data.tabs);
       initialRestore=false;
       lastGroupUndoJson=groupUndoJson();
@@ -936,7 +987,7 @@
     displayName, groupColor, createGroup, updateGroup, toggleVisible, toggleCollapsed,
     assign, ungroup, pin, removeGroup, openEditor, closeEditor, renderTabs, repaint,
     isVisibleTab:id=>model.isVisibleTab(state,id),
-    restoreUndoGroup,beginColorUndo,endColorUndo,previewTransferred,placeTransferred,
+    restoreUndoGroup,beginColorUndo,endColorUndo,previewTransferred,placeTransferred,flushGroupCheckpoint,
     applySyncedGroups:(groups,tabs)=>{
       if(!Array.isArray(groups)||!Array.isArray(tabs))return false;
       const parsed=model.hydrate({groups});
