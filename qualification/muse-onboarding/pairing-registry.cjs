@@ -11,10 +11,19 @@ const subject=v=>typeof v==='string'&&v.length>=8&&v.length<=128&&/^[a-zA-Z0-9:_
 const hex=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const eq=(a,b)=>hex(a)&&hex(b)&&timingSafeEqual(Buffer.from(a,'hex'),Buffer.from(b,'hex'));
 class Registry {
- #owners=new Map();#intents=new Map();#byKey=new Map();#verifyOwner;#clock;#max;
- constructor({verifyOwner,clock=Date.now,maxPairs=100}){
+ #owners=new Map();#intents=new Map();#byKey=new Map();#verifyOwner;#clock;#max;#store;
+ constructor({verifyOwner,clock=Date.now,maxPairs=100,store=null}){
   if(typeof verifyOwner!=='function'||!Number.isSafeInteger(maxPairs)||maxPairs<1||maxPairs>1000)throw Error('Verified owner adapter and bounded capacity required');
-  this.#verifyOwner=verifyOwner;this.#clock=clock;this.#max=maxPairs;
+  this.#verifyOwner=verifyOwner;this.#clock=clock;this.#max=maxPairs;this.#store=store;
+  if(store){const rows=store.read();if(rows.length>maxPairs)throw Error('Pairing capacity exceeded');for(const row of rows)this.#insert(row);}
+ }
+ #insert(row){
+  const {owner,deviceDigest,connectorDigest,connectorConfirmed}=row;
+  const pairing=new OwnerPairing({connectorDigest:Buffer.from(connectorDigest,'hex'),deviceDigest:Buffer.from(deviceDigest,'hex'),clock:this.#clock});
+  const rec={owner,pairing,deviceDigest,connectorDigest,connectorConfirmed};this.#owners.set(owner,rec);
+  this.#byKey.set(deviceDigest,{rec,role:'device'});this.#byKey.set(connectorDigest,{rec,role:'connector'});return rec;
+ }
+ #rows(){return [...this.#owners.values()].map(({owner,deviceDigest,connectorDigest,connectorConfirmed})=>({owner,deviceDigest,connectorDigest,connectorConfirmed}));
  }
  #prune(){for(const [k,intent] of this.#intents)if(intent.expires<=this.#clock())this.#intents.delete(k);}
  async #owner(assertion){const id=await this.#verifyOwner(assertion);if(!subject(id))throw Error('Authentication required');return id;}
@@ -36,10 +45,8 @@ class Registry {
   if(!intent||intent.owner!==owner)throw Error('Enrollment unavailable');
   if(this.#owners.has(owner))throw Error('Disconnect existing pairing first');
   if(this.#owners.size>=this.#max||this.#byKey.has(deviceDigest)||this.#byKey.has(connectorDigest))throw Error('Enrollment unavailable');
-  this.#intents.delete(key);
-  const pairing=new OwnerPairing({connectorDigest:Buffer.from(connectorDigest,'hex'),deviceDigest:Buffer.from(deviceDigest,'hex'),clock:this.#clock});
-  const rec={owner,pairing,deviceDigest,connectorDigest,connectorConfirmed:false};this.#owners.set(owner,rec);
-  this.#byKey.set(deviceDigest,{rec,role:'device'});this.#byKey.set(connectorDigest,{rec,role:'connector'});
+  const row={owner,deviceDigest,connectorDigest,connectorConfirmed:false};
+  this.#store?.write([...this.#rows(),row]);this.#intents.delete(key);this.#insert(row);
   return {paired:true};
  }
  // Lookup by digest; never select a different tenant using a request-supplied
@@ -55,7 +62,7 @@ class Registry {
   if(!valid(key))return null;
   const e=this.#byKey.get(digest(key));
   if(e?.role!=='connector'||!e.rec.pairing.authenticate('connector',key))return null;
-  e.rec.connectorConfirmed=true;return {linked:true};
+  if(!e.rec.connectorConfirmed){this.#store?.write(this.#rows().map(r=>r.owner===e.rec.owner?{...r,connectorConfirmed:true}:r));e.rec.connectorConfirmed=true;}return {linked:true};
  }
  async status(assertion,localDeviceDigest){
   const owner=await this.#owner(assertion),rec=this.#owners.get(owner);
@@ -66,7 +73,7 @@ class Registry {
   const owner=await this.#owner(assertion), rec=this.#owners.get(owner);
   for(const [k,i] of this.#intents)if(i.owner===owner)this.#intents.delete(k);
   if(!rec)return {disconnected:true};
-  rec.pairing.revoke();this.#byKey.delete(rec.deviceDigest);this.#byKey.delete(rec.connectorDigest);this.#owners.delete(owner);return {disconnected:true};
+  rec.pairing.revoke();this.#store?.write(this.#rows().filter(r=>r.owner!==owner));this.#byKey.delete(rec.deviceDigest);this.#byKey.delete(rec.connectorDigest);this.#owners.delete(owner);return {disconnected:true};
  }
 }
 module.exports={Registry,token,digest};
