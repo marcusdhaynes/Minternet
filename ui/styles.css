@@ -2404,7 +2404,10 @@ html.minternet-startup-armed .startup-curtain{
   display:flex!important;
   position:fixed!important;
   inset:var(--chrome-height) 0 0 0!important;
-  z-index:3000!important;
+  /* The native page still sits beneath this opaque trusted surface.
+     Browser menus, including Back/Undo, must remain above the curtain
+     so a slow/offline saved website can never block browser controls. */
+  z-index:4!important;
   align-items:center;justify-content:center;
   overflow:hidden;background:rgb(11,16,32)!important;
   color:#eae6ff!important;

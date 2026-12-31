@@ -38,5 +38,7 @@ test('native undo gate always verifies real previous portable before normal rele
  assert.match(fixture,/Durable close and normal restart/i);
  assert.match(fixture,/Primary undo discarded recovered independent-window tab/);
  assert.match(fixture,/Private fixture URL leaked/);
+ assert.match(fixture,/Actual trusted Undo is obstructed by stalled startup curtain/);
+ assert.match(fixture,/Closing trusted menu revealed unpainted website/);
  assert.match(fixture,/Native forward missing/);
 });

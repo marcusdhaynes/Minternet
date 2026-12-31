@@ -104,7 +104,7 @@ test('native startup selects restored tab before creating its hidden main window
  const source=main.slice(start,windowIndex+1200);
  assert.match(source,/visible_split\(app.handle\(\)\).len\(\)<2/);
  assert.match(source,/b\.active\(\)/);
- assert.match(source,/cache\.overlay_open=true/);
+ assert.match(source,/cache\.startup_overlay_open=true/);
  assert.match(source,/\.visible\(!startup_gate\)/);
  assert.match(main,/\.initialization_script\(format!\("window\.__minternetStartupArmed=\{startup_gate\};/);
  assert.match(main,/window\.show\(\)/);
@@ -121,7 +121,7 @@ test('only painted and loaded actual WebView2 pages remove the startup curtain',
  assert.match(health,/document\.readyState==='complete'/);
  assert.match(health,/finish_restored_chrome\(&on_main,id,&expected_url\)/);
  assert.match(main,/\*active==id && url\.as_str\(\)==expected_url && \*shown/);
- assert.match(main,/cache\.overlay_open=false/);
+ assert.match(main,/cache\.startup_overlay_open=false/);
  assert.match(main,/startup-painted/);
  assert.doesNotMatch(main,/window\.show\(\).*view\.reload\(\)/);
 });
@@ -131,5 +131,9 @@ test('visible restoration UI is opaque and has a retry button, never a white ove
  assert.match(html,/startup-curtain\.js/);
  assert.match(css,/html\.minternet-startup-armed \.startup-curtain/);
  assert.match(css,/background:rgb\(11,16,32\)!important/);
- assert.match(css,/z-index:3000!important/);
+ const curtain=css.slice(css.indexOf('html.minternet-startup-armed .startup-curtain{'),css.indexOf('.startup-curtain-content{'));
+ assert.match(curtain,/z-index:4!important/);
+ assert.match(css,/\.navigation-history-popup\{[^}]*z-index:470!important/);
+ assert.match(main,/self\.media_overlay_open \|\| self\.startup_overlay_open/);
+ assert.match(main,/fn startup_curtain_and_trusted_menu_leases_are_independent/);
 });

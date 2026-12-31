@@ -16,7 +16,7 @@
   let failureTimer=null;
   function failure(){
     if(completed)return;
-    if(status)status.textContent='The last tab has not rendered yet. You can retry without losing your session, or select another tab above.';
+    if(status)status.textContent='The last tab has not rendered yet. Retry without losing your session, or use any browser menu or choose another tab above.';
     if(retry)retry.hidden=false;
   }
   window.minternetStartup={

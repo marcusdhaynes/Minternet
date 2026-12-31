@@ -1033,6 +1033,9 @@ struct LayoutCache {
     shown: HashSet<String>,
     bookmark_bar_visible: bool,
     overlay_open: bool,
+    // The restored-page curtain is a separate trusted surface. Opening or
+    // closing a normal Back/Undo, settings or bookmark menu can't release it.
+    startup_overlay_open: bool,
     // Downloads own their native surface lifetime independently of generic
     // popup dismissals, including asynchronous autofill/history commands.
     downloads_overlay_open: bool,
@@ -1041,10 +1044,10 @@ struct LayoutCache {
 }
 impl LayoutCache {
     fn full_overlay_open(&self)->bool {
-        self.overlay_open || self.downloads_overlay_open || self.media_overlay_open
+        self.overlay_open || self.downloads_overlay_open || self.media_overlay_open || self.startup_overlay_open
     }
     fn any_overlay_open(&self)->bool {
-        self.overlay_open || self.downloads_overlay_open || self.media_overlay_open || self.address_overlay_height>0
+        self.overlay_open || self.downloads_overlay_open || self.media_overlay_open || self.startup_overlay_open || self.address_overlay_height>0
     }
     fn chrome_height(home:bool,full_overlay:bool,address_height:u32,top:f64,height:f64)->f64 {
         if home||full_overlay{height}else{top.max(address_height as f64).min(height)}
@@ -1067,6 +1070,20 @@ fn downloads_overlay_lease_is_independent() {
     assert!(cache.any_overlay_open());
 }
 
+#[cfg(test)]
+#[test]
+fn startup_curtain_and_trusted_menu_leases_are_independent(){
+    let mut cache=LayoutCache::default();
+    cache.startup_overlay_open=true;
+    cache.overlay_open=true;
+    cache.overlay_open=false;
+    assert!(cache.full_overlay_open());
+    cache.overlay_open=true;
+    cache.startup_overlay_open=false;
+    assert!(cache.full_overlay_open());
+    cache.overlay_open=false;
+    assert!(!cache.any_overlay_open());
+}
 #[cfg(test)]
 #[test]
 fn bounded_address_overlay_keeps_unrelated_site_controls_accessible(){
@@ -3104,7 +3121,7 @@ fn present_restored_chrome(app:&tauri::AppHandle)->Result<(),String>{
     // nested Windows events on the same thread.
     let window=app.get_window("main").ok_or("Browser window unavailable")?;
     if let Ok(mut cache)=app.state::<Mutex<LayoutCache>>().lock(){
-        cache.overlay_open=true;cache.size_and_home=None;
+        cache.startup_overlay_open=true;cache.size_and_home=None;
     }
     refresh_layout(app);
     raise_chrome_above_site(app);
@@ -3138,7 +3155,7 @@ fn finish_restored_chrome(app:&tauri::AppHandle,id:u32,expected_url:&str){
     // First resize the trusted chrome to its normal bar height. That
     // reveals the already-painted WebView2 site frame underneath.
     if let Ok(mut cache)=app.state::<Mutex<LayoutCache>>().lock(){
-        cache.overlay_open=false;cache.size_and_home=None;
+        cache.startup_overlay_open=false;cache.size_and_home=None;
     }
     refresh_layout(app);
     display_active(app);
@@ -3183,7 +3200,7 @@ fn dismiss_restored_chrome_for_navigation(app:&tauri::AppHandle){
         .is_ok_and(|mut pending|pending.take().is_some());
     if !dismissed{return;}
     if let Ok(mut cache)=app.state::<Mutex<LayoutCache>>().lock(){
-        cache.overlay_open=false;cache.size_and_home=None;
+        cache.startup_overlay_open=false;cache.size_and_home=None;
     }
     if let Some(window)=app.get_window("main"){let _=window.show();}
     refresh_layout(app);
@@ -3220,7 +3237,7 @@ fn align_restored_chrome_with_active_tab(app:&tauri::AppHandle){
     }
     if dismissed{
         if let Ok(mut cache)=app.state::<Mutex<LayoutCache>>().lock(){
-            cache.overlay_open=false;cache.size_and_home=None;
+            cache.startup_overlay_open=false;cache.size_and_home=None;
         }
         if let Some(chrome)=app.get_webview("chrome"){
             let _=chrome.eval("window.minternetStartup?.finish?.()");
@@ -11309,7 +11326,7 @@ fn main() {
                     *gate=Some((id,url,false));
                 }
                 if let Ok(mut cache)=app.state::<Mutex<LayoutCache>>().lock(){
-                    cache.overlay_open=true;cache.size_and_home=None;
+                    cache.startup_overlay_open=true;cache.size_and_home=None;
                 }
             }
             let builder = WindowBuilder::new(app, "main")
