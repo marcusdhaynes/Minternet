@@ -47,6 +47,26 @@ test('links opened from a private tab stay private in the background',async()=>{
   await Promise.resolve();
   assert.equal(commands[0].name,'new-private-background-url');
   listener({payload:{url:'https://example.org/',private:false}});
-  await Promise.resolve();
+  await new Promise(setImmediate);
   assert.equal(commands[1].name,'new-background-url');
+});
+
+test('ordinary UI undo and group changes are acknowledged before later tab changes and Undo status',async()=>{
+  const order=[];let releaseFirst;
+  const first=new Promise(resolve=>{releaseFirst=resolve;});
+  const window={__TAURI__:{event:{listen:async()=>()=>{}},core:{invoke:async(_name,args)=>{
+    order.push(args.name);
+    if(args.name==='undo-ui-checkpoint')await first;
+    return {ok:true};
+  }}}};
+  vm.runInNewContext(bridge,{window,document:{documentElement:{classList:{toggle(){}}}}});
+  const undo=window.minternet.command('undo-ui-checkpoint',{kind:'bookmarks'});
+  const group=window.minternet.command('group-session-checkpoint',{version:3});
+  const close=window.minternet.command('close',1);
+  const status=window.minternet.command('undo-status');
+  await Promise.resolve();
+  assert.deepEqual(order,['undo-ui-checkpoint']);
+  releaseFirst();
+  await Promise.all([undo,group,close,status]);
+  assert.deepEqual(order,['undo-ui-checkpoint','group-session-checkpoint','close','undo-status']);
 });

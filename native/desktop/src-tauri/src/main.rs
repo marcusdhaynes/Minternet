@@ -908,9 +908,12 @@ fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {
     if let Some(durable)=session_undo::action_scope(app,"split-drag",&Value::Null){remember_undo_for(app,ui,"split-drag",durable);}
 }
 fn remember_undo_for(app:&tauri::AppHandle, ui:Option<Value>, action:&str, persistable:bool) {
+    if record_undo_for(app,ui,action,persistable){let _=save_session_checkpoint(app);}
+}
+fn record_undo_for(app:&tauri::AppHandle, ui:Option<Value>, action:&str, persistable:bool)->bool {
     let (tabs,active_id,group_session)={
         let state=app.state::<Mutex<Browser>>();
-        let Ok(browser)=state.lock() else{return};
+        let Ok(browser)=state.lock() else{return false};
         let safe=browser.tabs.iter().filter(|tab|!undo_ephemeral(tab)).map(|tab|{
             let mut saved=tab.clone();
             // Undo cannot retain or restore an authenticated secret website.
@@ -943,13 +946,12 @@ fn remember_undo_for(app:&tauri::AppHandle, ui:Option<Value>, action:&str, persi
     let snapshot=UndoState{tabs,active_id,split_ids,split_left,ratios,archived,ui,
         group_session,action:session_undo::label(action).into(),created:session_undo::now(),disk_loaded:false,persistable};
     let history=app.state::<UndoHistory>();
-    if let Ok(mut list)=history.0.lock(){
+    let recorded=if let Ok(mut list)=history.0.lock(){
         if list.len()>=100{list.pop_front();}
         list.push_back(snapshot);
-    };
-    // Keep the pre-action snapshot durable even if the next action is a
-    // metadata-only mutation or the process is immediately interrupted.
-    let _=save_session_checkpoint(app);
+        true
+    }else{false};
+    recorded
 }
 fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
     let entry={
@@ -1348,6 +1350,9 @@ fn archive_update_session(app:&tauri::AppHandle)->Result<(),String>{
     write_session_file(&backup,&bytes)
 }
 static SESSION_WRITE:Mutex<()>=Mutex::new(());
+// Receipt stays in memory until the same process either acknowledges the
+// atomic group+Undo checkpoint or retries its write. It is not an account ID.
+static GROUP_UNDO_RECEIPTS:Mutex<VecDeque<String>>=Mutex::new(VecDeque::new());
 fn eligible_group_tabs(browser:&Browser)->HashMap<String,bool>{
     browser.tabs.iter().filter(|t|!t.private&&!t.tor&&t.secret_id.is_none())
         .map(|t|(t.sync_id.to_ascii_lowercase(),t.pinned)).collect()
@@ -1548,6 +1553,11 @@ fn save_session_inner(app: &tauri::AppHandle,sample_live:bool) -> Result<(),Stri
     // Checkpoint callers retry or retain ownership if the writer is busy.
     let _write=if sample_live{SESSION_WRITE.lock().map_err(|e|e.to_string())?}
         else{SESSION_WRITE.try_lock().map_err(|e|e.to_string())?};
+    save_session_locked(app,sample_live)
+}
+fn save_session_locked(app:&tauri::AppHandle,sample_live:bool)->Result<(),String>{
+    // Caller owns SESSION_WRITE: no intermediate group/Undo state can appear
+    // in an unrelated callback-driven save while a group edit is committed.
     // Capture live locations even for background tabs. ChatGPT and other SPAs
     // can change routes without a top-level WebView navigation callback.
     // Never query site DOM or save private / secret URLs.
@@ -7682,16 +7692,43 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             group_smoke_trace("checkpoint intentionally pending");
             return Err("Synthetic pending group checkpoint".into());
         }
+        let raw=value.get("snapshot").unwrap_or(&value);
+        // A trusted chrome ordinary-group edit supplies its before-state
+        // and unique retry receipt. Record Undo and apply V3 metadata before
+        // the single durable session write; the old checkpoint is untouched
+        // if writing fails. Repeating a failed response does not add Undo.
+        if !session_restore_ready(){return Err("Session has not restored safely".into());}
+        let _write=SESSION_WRITE.try_lock().map_err(|e|e.to_string())?;
+        let mut receipts=GROUP_UNDO_RECEIPTS.lock().map_err(|e|e.to_string())?;
+        let mut operation=None;
+        if let Some(undo)=value.get("undo"){
+            let id=undo["operationId"].as_str().filter(|s|s.len()==36&&s.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-')).ok_or("Group Undo receipt invalid")?;
+            let before=undo["before"].as_str().filter(|s|s.len()<=120000).ok_or("Group Undo before-state invalid")?;
+            if undo["kind"]!="groups"||undo["durableSafe"]!=true||serde_json::from_str::<Value>(before).is_err(){return Err("Group Undo checkpoint invalid".into());}
+            if receipts.iter().any(|v|v.as_str()==id){
+                // A delayed old retry must not overwrite a later acknowledged
+                // group state. Only the latest receipt may retry its disk save.
+                if receipts.back().is_some_and(|latest|latest.as_str()!=id){return Ok(json!({"ok":true,"replayed":true}));}
+            }else{operation=Some((id.to_owned(),undo.clone()));}
+        }
+        {
+            let store=app.state::<Mutex<Browser>>();
+            let b=store.lock().map_err(|e|e.to_string())?;
+            if session_persistence::sanitize_groups(raw,&eligible_group_tabs(&b)).is_null(){return Err("Invalid group checkpoint".into());}
+        }
+        if let Some((id,undo))=operation{
+            if !record_undo_for(&app,Some(undo),"groups",true){return Err("Could not record group Undo".into());}
+            if receipts.len()>=100{receipts.pop_front();}
+            receipts.push_back(id);
+        }
         {
             let store=app.state::<Mutex<Browser>>();
             let mut b=store.lock().map_err(|e|e.to_string())?;
-            let next=session_persistence::sanitize_groups(&value,&eligible_group_tabs(&b));
-            if next.is_null(){return Err("Invalid group checkpoint".into());}
-            b.group_session=next;
+            b.group_session=session_persistence::sanitize_groups(raw,&eligible_group_tabs(&b));
         }
         // A group mutation is only acknowledged after the complete native
         // session (all ordinary tabs and stable group IDs) is on disk.
-        let committed=save_session_checkpoint(&app);
+        let committed=save_session_locked(&app,false);
         if group_session_smoke(){group_smoke_trace(&format!("checkpoint result: {committed:?}"));}
         committed?;
         return Ok(json!({"ok":true}));
@@ -8941,7 +8978,15 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         if size>256_000{return Err("Undo change exceeds size budget".into());}
         let action=kind.to_owned();
         let durable=value["durableSafe"].as_bool()==Some(true);
-        remember_undo_for(&app,Some(value),&action,durable);
+        if !record_undo_for(&app,Some(value),&action,durable){return Err("Could not record Undo".into());}
+        return Ok(match save_session_checkpoint(&app){
+            Ok(())=>json!({"ok":true}),
+            Err(_)=>json!({"ok":false,"pending":true})
+        });
+    }
+    if name=="undo-flush-checkpoint"{
+        if webview.label()!="chrome"{return Err("Undo checkpoint belongs to trusted browser chrome".into());}
+        save_session_checkpoint(&app)?;
         return Ok(json!({"ok":true}));
     }
     if matches!(name.as_str(),

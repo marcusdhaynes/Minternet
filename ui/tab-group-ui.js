@@ -111,14 +111,15 @@
     red:'#ea5967',orange:'#f39b52',yellow:'#f1ce59',green:'#65c98a',blue:'#6b9ff0',purple:'#ad8df6',pink:'#e889c9',white:'#f2f0f8',black:'#202235',violet:'#ad9cf9',teal:'#69d4c9',amber:'#e8c16d',slate:'#a1adbf'
   };
   let initialRestore=true;
-  let groupCommitInFlight=false, queuedGroupCommit=null;
+  let groupCommitInFlight=false;
+  const queuedGroupCommits=[];
   async function commitGroups(){
-    if(groupCommitInFlight||!queuedGroupCommit)return;
+    if(groupCommitInFlight||!queuedGroupCommits.length)return;
     groupCommitInFlight=true;
-    const entry=queuedGroupCommit;
-    queuedGroupCommit=null;
+    const entry=queuedGroupCommits.shift();
     try {
-      const response=await api.command('group-session-checkpoint',entry.snapshot);
+      const payload=entry.undo?{snapshot:entry.snapshot,undo:entry.undo}:entry.snapshot;
+      const response=await api.command('group-session-checkpoint',payload);
       if(response?.ok!==true)throw Error(response?.message||'Group checkpoint was not saved');
       // Never clear the crash-recovery journal of a newer in-flight edit.
       if(!secondary)try{
@@ -126,12 +127,14 @@
       }catch{}
     }catch{
       // Keep the local journal until a later successful native commit.
-      if(!queuedGroupCommit)queuedGroupCommit=entry;
+      // Never drop a deliberate group edit/Undo checkpoint when a later
+      // edit is queued, or replay it twice after a transient save failure.
+      queuedGroupCommits.unshift(entry);
       lastStoredGroupJson='';
       window.minternetToast?.('Tab group save pending; will retry.');
     }finally{
       groupCommitInFlight=false;
-      if(queuedGroupCommit&&queuedGroupCommit!==entry)void commitGroups();
+      if(queuedGroupCommits.length&&queuedGroupCommits[0]!==entry)void commitGroups();
     }
   }
   async function flushGroupCheckpoint(){
@@ -140,14 +143,14 @@
     // A bounded retry keeps failed storage writes from silently reporting
     // success; ordinary browsing remains available for a retry.
     const deadline=Date.now()+2000;
-    while(groupCommitInFlight||queuedGroupCommit){
+    while(groupCommitInFlight||queuedGroupCommits.length){
       if(!groupCommitInFlight)void commitGroups();
       if(Date.now()>=deadline)return false;
       await new Promise(resolve=>setTimeout(resolve,30));
     }
     return true;
   }
-  function saveGroupSnapshot(tabs){
+  function saveGroupSnapshot(tabs,undo=null){
     // A transient empty startup snapshot must not overwrite restored membership.
     if(window.__minternetSessionRecoveryBlocked||undoApplying||initialRestore&&tabs.length===0)return;
     const stored=model.persistentSnapshot(state,tabs);
@@ -158,13 +161,19 @@
       if(window.__TAURI__&&stored.version===3)localStorage.setItem(PENDING_KEY,updated);
     }catch{}
     if(window.__TAURI__&&stored.version===3){
-      queuedGroupCommit={snapshot:stored,json:updated};
+      const entry={snapshot:stored,json:updated,undo};
+      // Only passive metadata snapshots are coalesced; every explicit
+      // ordinary change keeps its own pre-action Undo record in FIFO order.
+      const tail=queuedGroupCommits.at(-1);
+      if(!undo&&tail&&!tail.undo)queuedGroupCommits[queuedGroupCommits.length-1]=entry;
+      else queuedGroupCommits.push(entry);
       void commitGroups();
     }
     lastStoredGroupJson=updated;
   }
   function persist(skipUndo=false) {
     const current=groupUndoJson();
+    let undo=null;
     if(!skipUndo&&current!==lastGroupUndoJson&&(!colorUndoActive||!colorUndoRecorded)){
       if(window.__TAURI__){
         let durableSafe=false;
@@ -175,13 +184,17 @@
           before.order=Array.isArray(previous.order)?previous.order:[];
           durableSafe=JSON.stringify(model.persistentSnapshot(before,latest.tabs))!==JSON.stringify(model.persistentSnapshot(state,latest.tabs));
         }catch{}
-        void api.command('undo-ui-checkpoint',{kind:'groups',before:lastGroupUndoJson,durableSafe});
+        if(durableSafe){
+          // Group model and its Undo must commit to the same native
+          // generation, rather than racing as unrelated IPC calls.
+          undo={kind:'groups',before:lastGroupUndoJson,durableSafe:true,operationId:crypto.randomUUID()};
+        }else void api.command('undo-ui-checkpoint',{kind:'groups',before:lastGroupUndoJson,durableSafe:false});
       }
       if(colorUndoActive)colorUndoRecorded=true;
     }
     lastGroupUndoJson=current;
     initialRestore=false;
-    try {saveGroupSnapshot(latest.tabs);}
+    try {saveGroupSnapshot(latest.tabs,undo);}
     catch { window.minternetToast?.('Cannot save tab groups locally.');}
     repaint();
     if(!skipUndo)window.dispatchEvent(new CustomEvent('minternet:local-change',{detail:{kind:'group'}}));

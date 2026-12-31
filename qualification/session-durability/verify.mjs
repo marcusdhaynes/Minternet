@@ -271,6 +271,29 @@ let phase='start';try{
  await until(async()=>((await snap(c)).groupSession?.groups.find(g=>g.id===e.groups.a)?.name==='Expanded fixture'),'Durable group rename undo missing');
  assert.equal((await command(c,'undo-status')).log.at(-1).action,'Change tab group');
  console.log('PASS ordinary bookmark and group rename Undo persisted through normal restart and used genuine Back-menu Undo');
+ // Three immediate ordinary group edits must each produce a distinct atomic
+ // checkpoint, retaining its own prior name after abrupt shutdown.
+ phase='rapid atomic group edits and durable Undo after forced close';
+ await c.evaluate(gid=>{
+   for(const name of ['Rapid A','Rapid B','Rapid C'])if(!window.minternetGroups.updateGroup(gid,{name}))throw Error('Group rename failed');
+ },e.groups.a);
+ assert(await c.evaluate(()=>window.minternetGroups.flushGroupCheckpoint()));
+ assert.equal((await command(c,'undo-status')).next,'Change tab group');
+ assert.equal(readPrimary().groupSession.groups.find(g=>g.id===e.groups.a).name,'Rapid C');
+ const groupRecords=readPrimary().undoHistory.slice(-3);
+ assert.equal(groupRecords.length,3);
+ assert.deepEqual(groupRecords.map(v=>v.groupSession.groups.find(g=>g.id===e.groups.a).name),['Expanded fixture','Rapid A','Rapid B']);
+ process.kill(pid);await until(()=>!live(pid),'Forced group-edit process still alive');
+ reopened=launch(target);pid=reopened.pid;c=(await getChrome(candidateVersionSuffix)).chrome;
+ await assertSession(c,e);
+ assert.equal((await snap(c)).groupSession.groups.find(g=>g.id===e.groups.a).name,'Rapid C');
+ for(const name of ['Rapid B','Rapid A','Expanded fixture']){
+   await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+   await until(async()=>((await snap(c)).groupSession.groups.find(g=>g.id===e.groups.a)?.name===name),'Atomic rapid group Undo did not restore '+name);
+   assert.equal((await command(c,'undo-status')).log.at(-1).action,'Change tab group');
+ }
+ console.log('PASS three rapid acknowledged group edits retained distinct atomic prior states through forced close; real Undo restored each in reverse order');
+
  // Native navigation remains independent: a normal open, navigate, back,
  // forward and pin each retains its pre-action ordinary snapshot.
  phase='ordinary tab open/navigation/pin durable undo';

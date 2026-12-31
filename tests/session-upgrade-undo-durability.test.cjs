@@ -24,6 +24,15 @@ test('ordinary undo log and stable tab IDs are atomically checkpointed; protecte
  assert.match(undo,/durableSafe/);
  assert.match(undo,/if !entry\.persistable\{continue;\}/);
  assert.match(main,/session_undo::preserve_recovered_tabs/);
+ const groupStart=main.indexOf('if name=="group-session-checkpoint"');
+ const atomic=main.slice(groupStart,main.indexOf('if matches!(name.as_str(),"window-transfer-strip"',groupStart));
+ assert.match(atomic,/SESSION_WRITE\.try_lock/);
+ assert.match(atomic,/record_undo_for\(&app,Some\(undo\),"groups",true\)/);
+ assert.match(atomic,/receipts\.back/);
+ assert.match(atomic,/save_session_locked\(&app,false\)/);
+ const groupUI=read('ui/tab-group-ui.js');
+ assert.match(groupUI,/queuedGroupCommits\.unshift\(entry\)/);
+ assert.match(groupUI,/snapshot:entry\.snapshot,undo:entry\.undo/);
 });
 test('native undo gate always verifies real previous portable before normal release publish',()=>{
  const workflow=read('.github/workflows/native-windows.yml');
