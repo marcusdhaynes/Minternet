@@ -48,6 +48,7 @@ const server=(other,video)=>createServer((req,res)=>{
  }
  res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
  if(path==='/frame'){res.end(`<button id="reloadFrame" onclick="document.querySelector('iframe').src+='?new=1'">Reload player</button><iframe width="500" height="270" allow="autoplay" src="${other()}/video"></iframe>`);return;}
+ if(path==='/cors'){res.end(`<audio src="${other()}/quiet.wav" preload="auto" loop controls></audio><button id="play">Play</button><button id="pause">Pause</button><script>document.querySelector('audio').volume=.2;</script><script>${proofScript}</script>`);return;}
  if(path==='/shadow'){res.end(`<!doctype html><title>Open shadow audio fixture</title><div id="shadowHost"></div><button id="play">Play</button><button id="pause">Pause</button><script>const root=document.querySelector('#shadowHost').attachShadow({mode:'open'});root.innerHTML='<audio controls loop preload="auto" src="/quiet.wav"></audio>';</script><script>${proofScript}</script>`);return;}
  const tag=path==='/video'?'video':'audio',src=path==='/video'?'/synthetic.mp4':path==='/loud'?'/loud.wav':'/quiet.wav';
  res.end(`<!doctype html><title>Minternet synthetic audio fixture</title><${tag} src="${src}" preload="auto" controls loop style="width:300px"></${tag}><button id="play">Play</button><button id="pause">Pause</button><script>${proofScript}</script>`);
@@ -108,6 +109,14 @@ try{
  assert(ceiling.rms>.05&&ceiling.peak<.85&&ceiling.connections===1,JSON.stringify(ceiling));
  console.log('PASS loud input soft peak guard',ceiling);
  await volume(100);
+ await site.goto(base+'/cors');await play(site);await volume(600);
+ assert.equal(await site.evaluate(()=>window.player().volume),1);
+ assert.equal((await sample(site)).connections,0,'Unsafe cross-origin source must not be attached to a DSP graph');
+ await volume(100);
+ assert.equal(await site.evaluate(()=>window.player().volume),.2);
+ assert(await site.evaluate(()=>window.player().currentTime>0&&!window.player().paused));
+ console.log('PASS restricted-CORS playback retained, ordinary media headroom only, original volume restored');
+ await site.goto(base+'/loud');await play(site);
  // Open a second tab using genuine chrome, exercise background setting, then
  // resume the existing tab after selecting it via the trusted chrome.
  await chrome.locator('#newTab').click();await chrome.locator('#address').fill(base+'/audio?second=1');await chrome.locator('#address').press('Enter');

@@ -67,7 +67,7 @@ test('drag threshold sends completed native file ID, closes covering overlay and
   assert.equal(h.body.querySelector('.downloads-popup'),null);
   h.resolveDrag();await tick();h.flushTimers();
 });
-test('ineligible cross-origin audio is attenuated without graph, remembers the site volume and restores at unity',()=>{
+test('ineligible cross-origin audio uses only native element headroom without graph, then restores at unity',()=>{
   const handlers={},media={volume:.8,readyState:1,crossOrigin:null,mediaKeys:null,currentSrc:'https://other.test/audio.ogg'};
   let calls=0;
   const window={AudioContext:function(){return {state:'running',createMediaElementSource(){calls++;throw Error('must not route unsafe CORS media');}};}};
@@ -78,7 +78,10 @@ test('ineligible cross-origin audio is attenuated without graph, remembers the s
   media.volume=.6;handlers.volumechange({target:media});assert.equal(media.volume,.3);
   gain.setLevel(0);assert.equal(media.volume,0);
   gain.setLevel(1);assert.equal(media.volume,.6);
-  gain.setLevel(6);assert.equal(media.volume,.6);
+  gain.setLevel(6);assert.equal(media.volume,1);
+  gain.setLevel(1);assert.equal(media.volume,.6);
+  media.volume=1;gain.setLevel(6);assert.equal(media.volume,1);
+  gain.setLevel(1);assert.equal(media.volume,1);
   assert.equal(calls,0);
 });
 test('trusted in-page gesture retries a pre-gesture pending AudioContext resume',()=>{

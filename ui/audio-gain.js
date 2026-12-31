@@ -81,19 +81,20 @@
     state.graph=graph;
     return graph;
   }
-  // Native element attenuation works even for media that cannot be routed
-  // through Web Audio (cross-origin without CORS, already-owned or DRM).
-  // Remember site volume, never alter its mute state, and restore it when
-  // the browser slider returns to unity. The direct path cannot amplify.
+  // Native element volume works even when Web Audio cannot safely own a
+  // player (cross-origin without CORS, already-owned or DRM). Use its
+  // available headroom only: never change CORS, DRM or the media source.
+  // A player already at full volume cannot be boosted through this path.
+  // Remember site volume/mute and restore the original volume at unity.
   function direct(media,ratio){
     if(typeof media.volume!=='number')return;
     let item=state.fallback.get(media);
-    if(!item){if(ratio>=1)return;item={base:media.volume,last:media.volume};state.fallback.set(media,item);}
+    if(!item){if(ratio===1)return;item={base:media.volume,last:media.volume};state.fallback.set(media,item);}
     if(Math.abs(media.volume-item.last)>1e-5)item.base=media.volume;
-    const next=Math.max(0,Math.min(1,item.base*Math.min(1,ratio)));
+    const next=Math.max(0,Math.min(1,item.base*loudnessGain(ratio)));
     item.last=next;
     if(Math.abs(media.volume-next)>1e-5){try{media.volume=next;}catch{}}
-    if(ratio>=1)state.fallback.delete(media);
+    if(ratio===1)state.fallback.delete(media);
   }
   function connect(media){
     if(state.sources.has(media))return;
