@@ -11362,7 +11362,7 @@ fn main() {
             }
             let chrome_ready_app=app.handle().clone();
             let chrome_builder=WebviewBuilder::new("chrome",WebviewUrl::App("index.html".into()))
-                .initialization_script(format!("window.__minternetStartupArmed={startup_gate};window.__minternetSecondaryWindow={};window.__minternetGroupSmoke={groups_smoke};",session_is_secondary(app.handle())));
+                .initialization_script(format!("window.__minternetStartupArmed={startup_gate};window.__minternetSecondaryWindow={};window.__minternetGroupSmoke={groups_smoke};window.__minternetSessionRecoveryBlocked={};",session_is_secondary(app.handle()),!session_restore_ready()));
             // Each synthetic close mode uses a distinct WebView2 profile so
             // neither another test's local journal nor real browsing storage
             // can manufacture or influence a recovery result.

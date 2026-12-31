@@ -149,7 +149,7 @@
   }
   function saveGroupSnapshot(tabs){
     // A transient empty startup snapshot must not overwrite restored membership.
-    if(undoApplying||initialRestore&&tabs.length===0)return;
+    if(window.__minternetSessionRecoveryBlocked||undoApplying||initialRestore&&tabs.length===0)return;
     const stored=model.persistentSnapshot(state,tabs);
     const updated=JSON.stringify(stored);
     if(updated===lastStoredGroupJson)return;
@@ -446,7 +446,7 @@
       }
     }
     latest=data;
-    if(initialRestore&&data.tabs.length){
+    if(initialRestore&&(data.tabs.length||data.groupSession?.version===3)){
       // Native session wins where available, including merged closed window
       // groups; local v2/v3 remains a migration fallback.
       if(pendingRestore?.version===3){
@@ -1051,4 +1051,7 @@
   // app.js is loaded before this module. Replay its already delivered native
   // snapshot; a restored suspended/blank session may emit no further state.
   window.minternetRenderTabs?.();
+  if(window.__minternetSessionRecoveryBlocked){
+    setTimeout(()=>window.minternetToast?.('Saved browser session could not be safely restored. Original session files were preserved; no session data will be overwritten.'),500);
+  }
 })();

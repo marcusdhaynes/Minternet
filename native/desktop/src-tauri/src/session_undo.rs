@@ -177,14 +177,16 @@ pub(super) fn encode_history(app:&tauri::AppHandle)->Value{
 }
 pub(super) fn encode_audit(app:&tauri::AppHandle)->Value{
     let state=app.state::<UndoAudit>();
-    state.0.lock().map(|l|json!(*l)).unwrap_or(json!([]))
+    let encoded=state.0.lock().map(|l|json!(*l)).unwrap_or(json!([]));
+    encoded
 }
 pub(super) fn decode(data:&Value)->(VecDeque<UndoState>,VecDeque<Value>){
     let mut entries=VecDeque::new();let mut bytes=2usize;
     for raw in data["undoHistory"].as_array().into_iter().flatten().rev().take(MAX_RECORDS){
         let Ok(size)=serde_json::to_vec(raw).map(|v|v.len()+1)else{break};
         if bytes.saturating_add(size)>MAX_UNDO_BYTES{break;}
-        if let Some(entry)=decode_record(raw){bytes+=size;entries.push_front(entry);}
+        let Some(entry)=decode_record(raw)else{break};
+        bytes+=size;entries.push_front(entry);
     }
     let mut audit=VecDeque::new();
     for raw in data["undoAudit"].as_array().into_iter().flatten().rev().take(MAX_RECORDS){

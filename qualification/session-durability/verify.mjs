@@ -128,12 +128,12 @@ let phase='start';try{
  // Any empty secondary HOME record recovered from old race is a separate tab;
  // remove it before qualifying exact five original identities.
  let actual=await snap(c);for(const extra of ordinary(actual).filter(t=>!Object.values(e.stable).includes(t.syncId)))await ok(c,'close',extra.id);
- await assertSession(c,e);
+ await await assertSession(c,e);
  // Force old primary to remain running while new helper starts: the exact
  // condition that caused the reported lost groups after the old update.
  phase='1578 to new candidate helper waits old primary';
  let next=await forceUpgrade(c,oldNew[0],candidate,hash);c=next.chrome;let pid=next.pid;
- await assertSession(c,e);console.log('PASS fixed helper survived delayed primary exit and preserved all exact stable groups/pins/unloaded tabs.');
+ await await assertSession(c,e);console.log('PASS fixed helper survived delayed primary exit and preserved all exact stable groups/pins/unloaded tabs.');
  assert(readdirSync(roaming).some(f=>/^browser-session\.update-generation-\d+\.json$/.test(f)),'Expected immutable pre-update session backup');
  // Ordinary closes are deliberate and persisted. Restart and another in-place
  // replacement may never resurrect the closed tab except explicit Undo.
@@ -153,7 +153,7 @@ let phase='start';try{
  assert.equal((await command(c,'undo-status')).next,'Close tab(s)');
  await c.locator('#back').click({button:'right'});
  await c.getByRole('button',{name:'Undo last change'}).click();
- await assertSession(c,e);
+ await await assertSession(c,e);
  assert.equal((await command(c,'undo-status')).log.at(-1).action,'Close tab(s)');
  assert((await snap(c)).tabs.some(t=>t.syncId===e.stable.alpha&&t.id===alpha.id),'Undo did not restore exact durable tab ID');
  console.log('PASS Undo after normal restart and in-place update restored closed tab into exact group, audit logged.');
@@ -167,10 +167,41 @@ let phase='start';try{
  const betaClosed={...e,stable:{...e.stable}};delete betaClosed.stable.beta;
  await assertSession(c,betaClosed);assert.equal((await command(c,'undo-status')).next,'Close tab(s)');
  await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
- await assertSession(c,e);assert.equal((await command(c,'undo-status')).log.at(-1).action,'Close tab(s)');
+ await await assertSession(c,e);assert.equal((await command(c,'undo-status')).log.at(-1).action,'Close tab(s)');
  // Close/reopen once more to prove audit persists, not merely RAM.
- await quit(c,pid);const last=launch(target);pid=last.pid;c=(await getChrome()).chrome;await assertSession(c,e);
+ await quit(c,pid);const last=launch(target);pid=last.pid;c=(await getChrome()).chrome;await await assertSession(c,e);
  assert((await command(c,'undo-status')).log.filter(x=>x.action==='Close tab(s)').length>=2);
  console.log('PASS forced-termination recovery; undo restored exact membership, two audit records persisted over restart');
+ // A genuine second window must not rewrite primary state. Its closed
+ // checkpoint is merged on primary restart, while earlier primary undo
+ // actions cannot discard the newly recovered window's ordinary tabs.
+ phase='independent second window and primary undo';
+ const secondary=launch(target,['--minternet-open-window',url('secondary')]);
+ const secondaryChrome=await until(async()=>{
+   const b=await chromium.connectOverCDP(cdp,{timeout:3000});
+   for(const p of b.contexts().flatMap(x=>x.pages())){
+     if(await p.evaluate(()=>window.__minternetSecondaryWindow===true&&!!window.minternetGroups).catch(()=>false))return p;
+   }
+   return null;
+ },'Real secondary chrome not found',30000);
+ const secSnap=await until(async()=>{const s=await snap(secondaryChrome);return ordinary(s).length===1&&ordinary(s)[0].url===url('secondary')?s:null;},'Secondary tab actual navigation not ready'),secTab=ordinary(secSnap)[0];
+ assert.equal(secTab.url,url('secondary'));
+ const group=await secondaryChrome.evaluate(id=>window.minternetGroups.createGroup('Secondary fixture','teal',id).id,secTab.id);
+ assert(await secondaryChrome.evaluate(()=>window.minternetGroups.flushGroupCheckpoint()));
+ await assertSession(c,e);
+ await quit(secondaryChrome,secondary.pid);
+ // Add one deliberate primary action before restart, so its next Undo
+ // snapshot predates recovery of the independent secondary checkpoint.
+ const mainSnap=await snap(c),mainAlpha=mainSnap.tabs.find(t=>t.syncId===e.stable.alpha);
+ await ok(c,'close',mainAlpha.id);assert(await c.evaluate(()=>window.minternetGroups.flushGroupCheckpoint()));
+ await quit(c,pid);const merged=launch(target);pid=merged.pid;c=(await getChrome()).chrome;
+ const ordinaryMerged=await assertSession(c,closedE,true);
+ assert(ordinaryMerged.tabs.some(t=>t.syncId===secTab.syncId));
+ assert(ordinaryMerged.groupSession.groups.some(g=>g.id===group));
+ await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ const undoMerged=await assertSession(c,e,true);
+ assert(undoMerged.tabs.some(t=>t.syncId===secTab.syncId),'Primary undo discarded recovered independent-window tab');
+ assert(undoMerged.groupSession.tabState.some(t=>t.syncId===secTab.syncId&&t.groupId===group),'Primary undo discarded recovered group assignment');
+ console.log('PASS separate real second-window checkpoint merged and retained across primary undo');
  await quit(c,pid);
 }catch(e){console.error('UPGRADE QUALIFICATION FAILED phase='+phase,e);throw e;}
