@@ -83,23 +83,49 @@ test('Android distribution fails closed on missing signing identity and verifies
   assert.match(read('.github/workflows/android-emulator.yml'),/:app:assembleDebug/);
 });
 
-test('Android publishes only to its own permanent latest release and cannot be superseded by an older build',()=>{
+test('Android publishes only to a verified immutable release and cannot be superseded by an older build',()=>{
   const workflow=read('.github/workflows/native-android.yml');
+  const resolver=read('native/android/scripts/android-release-identity.sh');
+  const publish=read('native/android/scripts/publish-android-release.sh');
+  const candidate=read('native/android/scripts/qualify-signed-candidate.sh');
   assert.match(workflow,/concurrency:[\s\S]*group: native-android-/);
-  assert.match(workflow,/cancel-in-progress: true/);
-  assert.match(workflow,/Publish verified APK to permanent android-latest release/);
-  assert.match(workflow,/gh release download android-latest/);
-  assert.match(workflow,/prev_code" -gt "\$new_code/);
-  assert.match(workflow,/feed_code" -gt "\$new_code/);
-  assert.match(workflow,/prev_code" -eq "\$new_code/);
-  assert.match(workflow,/cmp "\$apk" "\$tmp\/current\/Minternet-Android\.apk"/);
-  assert.match(workflow,/cmp "\$apk" "\$immutable_dir\/Minternet-Android\.apk"/);
-  const retry=workflow.slice(workflow.indexOf('if [[ "$equal" == true ]]; then'), workflow.indexOf('notes_file="$tmp'));
-  assert.match(retry,/cmp "\$tmp\/published\.json" "\$tmp\/expected\.json"/);
-  assert.match(retry,/gh release upload android-latest "release\/android\/\$manifest" --repo/);
-  assert.doesNotMatch(retry,/gh release (edit|create)|gh release upload[^\n]*--clobber/);
-  assert.match(workflow,/releases\/download\/android-latest\/Minternet-Android\.apk/);
-  assert.match(workflow,/sha256sum Minternet-Android\.apk/);
+  // Do not cancel an in-flight asset-name promotion. Version monotonicity and
+  // the current-main check prevent stale releases, independently of queueing.
+  assert.match(workflow,/cancel-in-progress: false/);
+  assert.match(workflow,/needs: \[build-android, qualify-signed-android\]/);
+  assert.match(workflow,/github.ref == 'refs\/heads\/main' && github.event_name != 'create'/);
+  assert.match(workflow,/gh api "repos\/\$GITHUB_REPOSITORY\/git\/ref\/heads\/main"/);
+  assert.match(workflow,/\{ api: 34, image: default \}/);
+  assert.match(workflow,/\{ api: 36, image: google_apis \}/);
+  assert.match(workflow,/qualify-signed-candidate\.sh/);
+  assert.match(candidate,/adb install qualified\/current\/immutable\/Minternet-Android\.apk/);
+  assert.match(candidate,/adb install -r release\/android\/Minternet-Android\.apk/);
+  assert.match(candidate,/install_time\)" = "\$before"/);
+  assert.match(candidate,/minternet-retained-data/);
+  // A stable release contains only a pointer. Trust the exact immutable
+  // predecessor's package, version, size, hash, archive and unchanged signer.
+  assert.match(resolver,/gh release download android-latest[^\n]*--pattern "\$android_manifest_name"/);
+  assert.doesNotMatch(resolver,/gh release download android-latest[^\n]*--pattern Minternet-Android\.apk/);
+  assert.match(resolver,/\.tag == \("android-" \+ \(\.versionCode\|tostring\)\)/);
+  assert.match(resolver,/gh release download "\$tag"[^\n]*--pattern Minternet-Android\.apk --pattern SHA256SUMS\.txt/);
+  assert.match(resolver,/sha256sum "\$apk"/);
+  assert.match(resolver,/aapt" dump badging/);
+  assert.match(resolver,/apksigner" verify --verbose --print-certs/);
+  assert.match(resolver,/actual" = "\$pinned" && "\$actual" = "\$expected"/);
+  assert.match(publish,/prev_code" -gt "\$new_code/);
+  assert.match(publish,/prev_code" -eq "\$new_code/);
+  assert.match(publish,/cmp "\$apk" "\$tmp\/current\/immutable\/Minternet-Android\.apk"/);
+  assert.match(publish,/cmp "\$apk" "\$tmp\/new\/Minternet-Android\.apk"/);
+  assert.match(publish,/stage_name="minternet-android-update\.next-/);
+  assert.match(publish,/old_name="minternet-android-update\.previous-/);
+  assert.match(publish,/rename_asset "\$old_id" "\$old_name"/);
+  assert.match(publish,/rename_asset "\$stage_id" "\$manifest"/);
+  assert.match(publish,/rename_asset "\$old_id" "\$manifest"/);
+  assert.match(publish,/cmp "\$tmp\/current\/\$manifest" "\$tmp\/rollback\/\$manifest"/);
+  assert.match(publish,/cmp "release\/android\/\$manifest" "\$tmp\/final\/\$manifest"/);
+  assert.doesNotMatch(publish,/gh release upload[^\n]*--clobber/);
+  assert.doesNotMatch(publish,/gh release delete|gh release delete-asset/);
+  assert.match(workflow,/test-android-release-publisher\.sh/);
   // The permanent-release publish step lives only in the Android workflow.
   for(const other of ['native-windows.yml','native-unix.yml','native-ios.yml','desktop-build.yml','pages.yml']){
     assert.doesNotMatch(read('.github/workflows/'+other),/android-latest/);

@@ -28,6 +28,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Verify all cross-platform source contracts before Android signing
+        run: node --test
       - name: Verify updater trust policy
         run: |
           bash native/android/scripts/test-update-policy.sh
