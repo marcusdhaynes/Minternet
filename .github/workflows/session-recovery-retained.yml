@@ -1,0 +1,31 @@
+name: Retained exact Windows recovery candidate qualification
+on:
+  create:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/recovery-retained-')
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: marcusdhaynes/Minternet
+          run-id: 52902214345
+          name: exact-session-candidate-unqualified
+          path: native/desktop/src-tauri/target/release
+      - name: Requalify retained identical R2 native EXE with corrected strict actual Windows fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MNTR_UPGRADE_CANDIDATE_SHA: e3b7847d63941d1357a3f9d9ae4d4202462d8e60
+        run: |
+          & qualification/session-durability/run.ps1 -ProductionGate
