@@ -122,6 +122,17 @@ async function assertSession(c,e,allowExtra=false){
  assert(await c.evaluate(()=>window.minternetGroups.flushGroupCheckpoint()),'Actual group checkpoint not acknowledged');
  return s;
 }
+async function diagnosticDismissOldCurtain(c){
+ // Round6-only mechanic diagnostic: use its actual documented regular tab
+ // selection command, not a DOM edit, force click or hidden state write.
+ // Round7 separately MUST pass genuine stalled-curtain controls itself.
+ const state=await command(c,'startup-status');
+ if(state.armed){
+   const selected=(await snap(c)).activeId;assert(selected>0);
+   await ok(c,'activate',selected);
+   await until(async()=>!(await command(c,'startup-status')).armed,'Existing tab selection did not dismiss old curtain');
+ }
+}
 async function quit(c,pid){await c.evaluate(()=>{void window.minternet.command('quit')}).catch(()=>{});await until(()=>!live(pid),'Browser did not exit',20000);}
 async function waitInstalled(expected){await until(()=>existsSync(target)&&hashFile(target)===expected,'Exact EXE replacement did not occur',120000);}
 async function forceUpgrade(c,pid,helperPath,expected){
@@ -224,7 +235,7 @@ let phase='start';try{
  await quit(c,pid);let reopened=launch(target);pid=reopened.pid;c=(await getChrome()).chrome;
  await assertSession(c,e);assert(await bookmark(),'Ordinary bookmark lost across restart');
  assert.equal((await command(c,'undo-status')).next,'Change bookmark');
- await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ await diagnosticDismissOldCurtain(c);await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
  await until(async()=>!await bookmark(),'Ordinary bookmark undo did not restore previous tree');
  assert.equal((await command(c,'undo-status')).log.at(-1).action,'Change bookmark');
  await c.evaluate(gid=>window.minternetGroups.updateGroup(gid,{name:'Renamed fixture'}),e.groups.a);
@@ -233,7 +244,7 @@ let phase='start';try{
  await quit(c,pid);reopened=launch(target);pid=reopened.pid;c=(await getChrome()).chrome;
  await assertSession(c,e);
  assert.equal((await snap(c)).groupSession.groups.find(g=>g.id===e.groups.a).name,'Renamed fixture');
- await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ await diagnosticDismissOldCurtain(c);await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
  await until(async()=>((await snap(c)).groupSession?.groups.find(g=>g.id===e.groups.a)?.name==='Expanded fixture'),'Durable group rename undo missing');
  assert.equal((await command(c,'undo-status')).log.at(-1).action,'Change tab group');
  console.log('PASS ordinary bookmark and group rename Undo persisted through normal restart and used genuine Back-menu Undo');
@@ -249,10 +260,10 @@ let phase='start';try{
  await ok(c,'pin',nav.id);assert.equal((await command(c,'undo-status')).next,'Pin/unpin tab');
  await quit(c,pid);reopened=launch(target);pid=reopened.pid;c=(await getChrome()).chrome;
  assert((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.pinned);
- await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ await diagnosticDismissOldCurtain(c);await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
  await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.pinned===false),'Durable pin Undo did not restore unpinned tab');
  assert.equal((await command(c,'undo-status')).next,'Navigate tab');
- await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ await diagnosticDismissOldCurtain(c);await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
  await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.url===url('navA')),'Durable navigation Undo missing');
  await ok(c,'close',nav.id);await assertSession(c,e);
  console.log('PASS normal Back/Forward are not redo; existing navigation and pin Undo persisted through restart');
@@ -282,7 +293,7 @@ let phase='start';try{
  next=await forceUpgrade(c,pid,candidate,hash);c=next.chrome;pid=next.pid;
  await assertSession(c,closedE);
  assert.equal((await command(c,'undo-status')).next,'Close tab(s)');
- await c.locator('#back').click({button:'right'});
+ await diagnosticDismissOldCurtain(c);await c.locator('#back').click({button:'right'});
  await c.getByRole('button',{name:'Undo last change'}).click();
  await assertSession(c,e);
  assert.equal((await command(c,'undo-status')).log.at(-1).action,'Close tab(s)');
@@ -297,7 +308,7 @@ let phase='start';try{
  const force=launch(target);pid=force.pid;c=(await getChrome()).chrome;
  const betaClosed={...e,stable:{...e.stable}};delete betaClosed.stable.beta;
  await assertSession(c,betaClosed);assert.equal((await command(c,'undo-status')).next,'Close tab(s)');
- await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ await diagnosticDismissOldCurtain(c);await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
  await assertSession(c,e);assert.equal((await command(c,'undo-status')).log.at(-1).action,'Close tab(s)');
  // Close/reopen once more to prove audit persists, not merely RAM.
  await quit(c,pid);const last=launch(target);pid=last.pid;c=(await getChrome()).chrome;await assertSession(c,e);
@@ -329,7 +340,7 @@ let phase='start';try{
  const ordinaryMerged=await assertSession(c,closedE,true);
  assert(ordinaryMerged.tabs.some(t=>t.syncId===secTab.syncId));
  assert(ordinaryMerged.groupSession.groups.some(g=>g.id===group));
- await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ await diagnosticDismissOldCurtain(c);await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
  const undoMerged=await assertSession(c,e,true);
  assert(undoMerged.tabs.some(t=>t.syncId===secTab.syncId),'Primary undo discarded recovered independent-window tab');
  assert(undoMerged.groupSession.tabState.some(t=>t.syncId===secTab.syncId&&t.groupId===group),'Primary undo discarded recovered group assignment');
