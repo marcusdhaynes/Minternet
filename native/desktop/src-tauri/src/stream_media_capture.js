@@ -24,8 +24,12 @@
         if(!win||!doc.documentElement)return 0;
         for(let node=el,count=0;node&&count<100;node=node.parentElement||node.getRootNode?.()?.host,count++){
           const style=win.getComputedStyle(node);
-          if(style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse'||Number(style.opacity)<=.01)return 0;
-          if(node!==el&&typeof node.getBoundingClientRect==='function'){
+          // visibility is inherited but can be explicitly restored by the
+          // child. Ancestor opacity/display, by contrast, hide descendants.
+          const opacity=Number.parseFloat(style.opacity);
+          if(style.display==='none'||(node===el&&(style.visibility==='hidden'||style.visibility==='collapse'))||
+             (Number.isFinite(opacity)&&opacity<=.01))return 0;
+          if(node!==el&&style.display!=='contents'&&typeof node.getBoundingClientRect==='function'){
             const box=node.getBoundingClientRect(),clips=v=>['hidden','clip','auto','scroll'].includes(v);
             if(clips(style.overflowX)){left=Math.max(left,box.left);right=Math.min(right,box.right);}
             if(clips(style.overflowY)){top=Math.max(top,box.top);bottom=Math.min(bottom,box.bottom);}
@@ -46,26 +50,81 @@
     }catch{}
     return 0;
   };
+  const framePermitted=frame=>{
+    // No traversal of an explicitly sandboxed frame without both ordinary
+    // script execution and same-origin access. Opaque native frame contexts
+    // are separately rejected above.
+    if(!frame?.hasAttribute?.('sandbox'))return true;
+    return Boolean(frame.sandbox?.contains('allow-same-origin')&&frame.sandbox?.contains('allow-scripts'));
+  };
   const videos=()=>{
-    const out=[],seen=new Set();
-    function scan(root,depth){
-      if(!root||depth>5||seen.has(root)||seen.size>64)return;
-      seen.add(root);
-      for(const v of root.querySelectorAll('video'))out.push(v);
-      for(const element of root.querySelectorAll('*')){
-        if(element.shadowRoot)scan(element.shadowRoot,depth+1);
-        if(element.tagName==='IFRAME')try{scan(element.contentDocument,depth+1);}catch{}
+    const out=new Set(),seen=new Set(),roots=[];
+    const started=Date.now();let examined=0;
+    // Discover standard HTML video first, including Media Source/blob and
+    // URL-backed videos. No URL extraction, network requests or page-specific
+    // selector. Do not walk the entire site before testing its obvious player.
+    function direct(root,depth){
+      if(!root||depth>8||seen.has(root)||seen.size>=64||Date.now()-started>100)return;
+      seen.add(root);roots.push({root,depth});
+      for(const v of root.querySelectorAll('video')){
+        if(out.size>=128)break;
+        out.add(v);
+      }
+      for(const frame of root.querySelectorAll('iframe,frame')){
+        if(seen.size>=64||Date.now()-started>100)break;
+        if(framePermitted(frame))try{direct(frame.contentDocument,depth+1);}catch{}
       }
     }
-    scan(document,0);
-    return [...new Set(out)].filter(v=>!v.paused&&!v.ended&&v.readyState>=2&&v.videoWidth>0&&v.videoHeight>0)
+    direct(document,0);
+    // Standard media inside open shadow roots remains eligible. Bound the
+    // walk/time rather than materializing every element on massive SPA pages.
+    // Closed shadow roots and inaccessible frame documents stay inaccessible.
+    for(let index=0;index<roots.length&&examined<12000&&out.size<128&&Date.now()-started<=100;index++){
+      const {root,depth}=roots[index];
+      const owner=root.ownerDocument||root;
+      if(typeof owner.createTreeWalker==='function'){
+        const walker=owner.createTreeWalker(root,1);let element;
+        while(examined<12000&&out.size<128&&Date.now()-started<=100&&(element=walker.nextNode())){
+          examined++;
+          if(element.shadowRoot)direct(element.shadowRoot,depth+1);
+        }
+      }else{
+        // Small test/older nonstandard document fallback; still bounded.
+        for(const element of root.querySelectorAll('*')){
+          if(examined++>=12000||out.size>=128||Date.now()-started>100)break;
+          if(element.shadowRoot)direct(element.shadowRoot,depth+1);
+        }
+      }
+    }
+    return [...out].filter(v=>!v.paused&&!v.ended&&v.readyState>=2&&v.videoWidth>0&&v.videoHeight>0)
       .map(v=>({v,area:viewportArea(v)})).filter(x=>x.area>0)
       .sort((a,b)=>b.area-a.area);
   };
-  const allowed=v=>!v.mediaKeys&&!v.disablePictureInPicture&&typeof v.captureStream==='function';
+  const restriction=v=>{
+    if(v.mediaKeys||v.disablePictureInPicture)return 'restricted';
+    try{
+      const policy=v.ownerDocument.permissionsPolicy||v.ownerDocument.featurePolicy;
+      if(policy&&typeof policy.allowsFeature==='function'&&!policy.allowsFeature('picture-in-picture'))
+        return 'restricted';
+      // Check each same-origin frame boundary that is accessible, in
+      // addition to the native frame epoch and opaque-origin guards.
+      let win=v.ownerDocument.defaultView;
+      for(let depth=0;win&&depth<8;depth++){
+        const frame=win.frameElement;
+        if(!frame)break;
+        if(!framePermitted(frame))return 'restricted';
+        win=frame.ownerDocument.defaultView;
+      }
+    }catch{return 'restricted';}
+    if(typeof v.captureStream!=='function')return 'unavailable';
+    return null;
+  };
+  const allowed=v=>restriction(v)===null;
   if(operation==='probe'){
-    const candidate=videos().find(({v})=>allowed(v));
-    if (!candidate) return {playing:false};
+    const playing=videos();
+    const candidate=playing.find(({v})=>allowed(v));
+    if (!candidate) return {playing:false,reason:playing.some(({v})=>restriction(v)==='restricted')?'restricted':
+      playing.length?'unavailable':'none'};
     const {v:selected,area}=candidate;
     // A start in any document must be preceded by an exact one-use native
     // probe on that same document. No frame URL leaves the native bridge
@@ -145,7 +204,7 @@
     if(candidate!==key)return {error:'The source video is no longer available.'};
     if(action==='stop'){s.stop('Stopped.');return {ok:true,tracksStopped:mirrorTrack.readyState==='ended',sourcePlaying:!video.paused&&!video.ended&&(typeof video.srcObject?.getTracks!=='function'||video.srcObject.getTracks().every(t=>t.readyState==='live'))};}
     if(action!=='poll'&&action!=='control')return {error:'Unknown video operation.'};
-    if(s.video.mediaKeys||s.video.disablePictureInPicture||!s.video.isConnected||s.video.ended)
+    if(!allowed(s.video)||!s.video.isConnected||s.video.ended)
       s.stop('The source video ended or no longer permits capture.');
     if(Date.now()-s.lease>8000)s.stop("The live preview lease expired.");
     if(s.error)return {error:s.error};
@@ -236,7 +295,7 @@
     }).catch(()=>s.stop('Live preview encoding failed.')).finally(()=>s.pending--);
   });
   interval=setInterval(()=>{
-    if(Date.now()-s.lease>8000||video.mediaKeys||video.disablePictureInPicture||!video.isConnected||video.ended)
+    if(Date.now()-s.lease>8000||!allowed(video)||!video.isConnected||video.ended)
       s.stop('The live preview closed or its source ended.');
   },500);
   try{recorder.start(100);}catch{ s.stop('The browser could not start live encoding.');return {error:s.error};}

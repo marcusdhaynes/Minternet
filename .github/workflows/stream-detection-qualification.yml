@@ -1,0 +1,144 @@
+name: Minternet exact active SPA media qualification
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/stream-detection-')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: node --test
+  build:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/stream-detection-')
+    runs-on: windows-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+          cache-on-failure: true
+      - run: |
+          npm install --no-fund --no-audit
+          python -m pip install --disable-pip-version-check --quiet pillow
+          python scripts/generate_icons.py
+          cargo check --release --manifest-path src-tauri/Cargo.toml
+          npm run build
+          cargo test --release --manifest-path src-tauri/Cargo.toml
+        working-directory: native/desktop
+        env:
+          MINTERNET_BUILD_RUN_ID: ${{ github.run_number }}
+          MINTERNET_BUILD_SHA: ${{ github.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-stream-detection-held-candidate
+          path: native/desktop/src-tauri/target/release/minternet_native.exe
+          if-no-files-found: error
+  media:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: exact-stream-detection-held-candidate
+          path: native/desktop/src-tauri/target/release
+      - name: Exact portable candidate (never publish)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'minternet-portable'
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item 'native/desktop/src-tauri/target/release/minternet_native.exe' (Join-Path $dir 'Minternet-Portable-x64.exe')
+          if ((Get-Item (Join-Path $dir 'Minternet-Portable-x64.exe')).Length -ge 50000000) {throw 'Portable candidate exceeds size budget'}
+      - name: Actual local file and existing live direct and cross-origin Stream regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          # Run exact production gate bodies, preserving the real decoded
+          # frame, bounded latency, and source/receiver cleanup assertions.
+          $lines=@(Get-Content '.github/workflows/native-windows.yml')
+          foreach($name in @('Verify native media asset playback in actual Windows WebView2','Verify live Stream mini-player with moving synthetic WebView2 video','Verify embedded cross-origin video Stream mini-player in native WebView2')){
+            $anchor=[Array]::IndexOf($lines,('      - name: '+$name))
+            if ($anchor -lt 0){throw "Expected exact production gate: $name"}
+            $start=$anchor+1
+            while($start -lt $lines.Length -and $lines[$start] -ne '        run: |') {$start++}
+            if($start -ge $lines.Length){throw "Missing production gate body: $name"}
+            $start++
+            $end=$start
+            while($end -lt $lines.Length -and $lines[$end].StartsWith('          ')) {$end++}
+            $body=(($lines[$start..($end-1)] | ForEach-Object {$_.Substring(10)}) -join [Environment]::NewLine)
+            & ([scriptblock]::Create($body))
+          }
+      - name: Actual foreground URL blob and MSE with stale native address-bar route
+        shell: pwsh
+        run: |
+          & qualification/stream-detection/run.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-stream-detection-qualified-candidate
+          path: native/desktop/src-tauri/target/release/minternet_native.exe
+          if-no-files-found: error
+
+  regression:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: exact-stream-detection-held-candidate
+          path: native/desktop/src-tauri/target/release
+      - name: Exact existing download, amplifier, previous-release and grouped-close gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $dir=Join-Path $env:RUNNER_TEMP 'minternet-portable'
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item 'native/desktop/src-tauri/target/release/minternet_native.exe' (Join-Path $dir 'Minternet-Portable-x64.exe')
+          $lines=@(Get-Content '.github/workflows/native-windows.yml')
+          foreach($name in @('Qualify exact built EXE actual download open and OS file-copy drag','Qualify actual browser sound amplifier across repeated decoded PCM, direct and embedded players','Require actual prior-release in-place update preservation of grouped tabs and durable Undo','Verify actual grouped windows survive immediate quit, native close with pending journal and forced process termination')){
+            $anchor=[Array]::IndexOf($lines,('      - name: '+$name))
+            if ($anchor -lt 0){throw "Missing exact production gate: $name"}
+            $start=$anchor+1
+            while($start -lt $lines.Length -and $lines[$start] -ne '        run: |') {$start++}
+            if($start -ge $lines.Length){throw "Missing production gate body: $name"}
+            $start++
+            $end=$start
+            while($end -lt $lines.Length -and $lines[$end].StartsWith('          ')) {$end++}
+            $body=(($lines[$start..($end-1)] | ForEach-Object {$_.Substring(10)}) -join [Environment]::NewLine)
+            & ([scriptblock]::Create($body))
+          }

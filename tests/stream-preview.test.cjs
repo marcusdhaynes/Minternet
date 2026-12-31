@@ -141,3 +141,30 @@ test('visible screen area selects the displayed player rather than a hidden or h
  assert.equal(h.request('probe').area,320*180);h.video.testStyle={display:'block',visibility:'hidden',opacity:'1'};
  assert.ok(h.request('start').error);assert.equal(h.request('probe').playing,false);
 });
+
+test('playing restriction and unavailable-capture diagnostics do not silently list blocked or paused video',()=>{
+ const h=harness();
+ h.video.mediaKeys={};assert.equal(h.request('probe').reason,'restricted');
+ h.video.mediaKeys=null;h.video.disablePictureInPicture=true;assert.equal(h.request('probe').reason,'restricted');
+ h.video.disablePictureInPicture=false;h.video.ownerDocument.featurePolicy={allowsFeature:()=>false};
+ assert.equal(h.request('probe').reason,'restricted');
+ h.video.ownerDocument.featurePolicy={allowsFeature:()=>true};h.video.captureStream=undefined;
+ assert.equal(h.request('probe').reason,'unavailable');
+ h.video.paused=true;assert.equal(h.request('probe').reason,'none');
+});
+test('native SPA discovery is bound to actual URL and rechecks the ordinary tab and selected document',()=>{
+ const source=read('native/desktop/src-tauri/src/stream_media.rs');
+ const workflow=read('.github/workflows/native-windows.yml');
+ const fixture=read('qualification/stream-detection/run.ps1');
+ assert.match(source,/fn source_address\(actual:&tauri::Url/);
+ assert.match(source,/previous==Some\(address\)&&cached!=address/);
+ assert.match(source,/let actual=view\.url\(\)/);
+ assert.match(source,/let \(current,cached,previous\)=tab_identity/);
+ assert.match(source,/now\.label!=s\.label\|\|now\.url!=s\.url/);
+ assert.match(source,/view\.url\(\).*s\.url/);
+ assert.match(source,/native-source-spa-cache-stale/);
+ assert.match(fixture,/native-source-spa-cache-stale/);
+ assert.match(fixture,/foreach \(\$format in @\('url','blob','mse'\)\)/);
+ assert.match(fixture,/seek checked true/);
+ assert.match(workflow,/Verify active SPA URL blob and MSE Stream mini-player on exact native WebView2/);
+});
