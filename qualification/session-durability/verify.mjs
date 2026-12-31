@@ -10,6 +10,7 @@ const root=process.env.MNTR_UPGRADE_ROOT,target=process.env.MNTR_UPGRADE_TARGET,
  candidate=process.env.MNTR_UPGRADE_CANDIDATE,hash=process.env.MNTR_UPGRADE_HASH,roaming=process.env.MNTR_UPGRADE_ROAMING,cdp=process.env.MNTR_UPGRADE_CDP;
 assert(root&&target&&previous&&candidate&&hash&&roaming&&/^http:\/\/127\.0\.0\.1:\d+$/.test(cdp));
 const hashFile=f=>createHash('sha256').update(readFileSync(f)).digest('hex');
+const candidateVersionSuffix='g'+(process.env.MNTR_UPGRADE_CANDIDATE_SHA||process.env.GITHUB_SHA).slice(0,8);
 const production=process.env.MNTR_UPGRADE_PRODUCTION==='1';
 const old1577=production?process.env.MNTR_UPGRADE_START_SHA:'ea9f8218b10a30a1158799e14db46f61440f71ac929bf94edef25333bd43a889',
  old1578='166d12e131004e744053a9cfabb7ceb9814afaf0693ca29ec7b9a68f6670e5ad';
@@ -34,12 +35,18 @@ async function uniqueTargetPid(){
  let ids=[];
  return await until(()=>{ids=targetPids();return ids.length===1?ids[0]:null;},'Expected one live exact random-name browser process, saw '+ids.length,25000);
 }
-async function getChrome(){
+async function getChrome(requireVersion){
  for(let i=0;i<80;i++){
   try{
    const browser=await chromium.connectOverCDP(cdp,{timeout:2000});
    const chrome=await until(async()=>{for(const p of browser.contexts().flatMap(c=>c.pages())){
-      if(await p.locator('#address').count().catch(()=>0)&&await p.evaluate(()=>!!window.minternetGroups).catch(()=>false))return p;
+      if(await p.locator('#address').count().catch(()=>0)&&await p.evaluate(()=>!!window.minternetGroups).catch(()=>false)){
+        if(requireVersion){
+          const v=await Promise.race([command(p,'app-version').catch(()=>null),delay(2500).then(()=>null)]);
+          if(typeof v?.version!=='string'||!v.version.endsWith(requireVersion))continue;
+        }
+        return p;
+      }
     }},'Trusted native chrome did not become ready',10000);
    return {browser,chrome};
   }catch{}await delay(300);
@@ -127,10 +134,21 @@ async function forceUpgrade(c,pid,helperPath,expected){
  assert(live(h.pid),'Helper unexpectedly exited while waiting for old app');
  await quit(c,pid);await waitInstalled(expected);
  const status=await until(()=>h.exitCode!==null?h:null,'Update helper did not finish',90000);assert.equal(status.exitCode,0);
- const result=await getChrome();
- const freshPid=await uniqueTargetPid();
- const disk=await until(()=>{if(!existsSync(primary))return null;const s=readPrimary();return s.windowPid===freshPid?s:null;},'Relaunched app failed to become session primary',20000);
+ // Confirmation must belong to the new executable's responsive native
+ // IPC bridge, not a leftover WebView document from the previous process.
+ const result=await getChrome(candidateVersionSuffix);
+ const version=await command(result.chrome,'app-version');assert(version.version.endsWith(candidateVersionSuffix));
+ assert.equal(await result.chrome.evaluate(()=>window.__minternetSecondaryWindow),false,'New executable opened as secondary');
+ const statusNow=await command(result.chrome,'undo-status');assert(Number.isInteger(statusNow.count),'Candidate native Undo IPC missing');
+ const disk=await until(()=>{if(!existsSync(primary))return null;const s=readPrimary();return Number.isSafeInteger(s.windowPid)&&s.windowPid>0&&s.windowPid!==pid?s:null;},'New primary checkpoint did not acquire a different native PID',30000);
+ const freshPid=disk.windowPid;
+ const proc=execFileSync('pwsh',['-NoProfile','-Command',`Get-Process -Id ${freshPid} -ErrorAction Stop | ForEach-Object { [PSCustomObject]@{Id=$_.Id;Path=$_.Path;Name=$_.ProcessName} } | ConvertTo-Json -Compress`],{encoding:'utf8',timeout:15000}).trim();
+ const actual=JSON.parse(proc);
+ assert.equal(actual.Id,freshPid);assert(live(freshPid),'Checkpoint owner process not active');
+ if(actual.Path){assert.equal(hashFile(actual.Path),expected,'Live checkpoint owner path has different executable bytes');}
+ assert.equal(hashFile(target),expected);
  assert(disk.tabs.length>0,'Relaunched primary wrote blank session');
+ console.log('PASS actual candidate native IPC version, primary checkpoint PID, verified live process file',{version:version.version,pid:freshPid,processName:actual.Name,pathVerified:!!actual.Path,count:disk.tabs.length});
  return {...result,pid:freshPid};
 }
 let phase='start';try{

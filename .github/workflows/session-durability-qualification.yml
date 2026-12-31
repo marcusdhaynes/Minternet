@@ -3,9 +3,10 @@ on:
   create:
 permissions:
   contents: read
+  actions: read
 jobs:
   source:
-    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-')
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-') && !contains(github.event.ref, 'artifact-diagnostic')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -16,7 +17,7 @@ jobs:
           node-version: '22'
       - run: node --test
   native:
-    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-')
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-') && !contains(github.event.ref, 'artifact-diagnostic')
     runs-on: windows-latest
     timeout-minutes: 55
     steps:
@@ -63,3 +64,27 @@ jobs:
           name: exact-session-qualified-candidate
           path: native/desktop/src-tauri/target/release/minternet_native.exe
           if-no-files-found: error
+
+  artifact-diagnostic:
+    if: github.event.ref_type == 'branch' && contains(github.event.ref, 'qualification/session-durability-artifact-diagnostic')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: exact-session-candidate-unqualified
+          run-id: 52885378256
+          github-token: ${{ github.token }}
+          repository: marcusdhaynes/Minternet
+          path: native/desktop/src-tauri/target/release
+      - name: Use exact candidate from final Round6 artifact and run all acceptance checks
+        env:
+          MNTR_UPGRADE_CANDIDATE_SHA: 40ba621e7e71eaf3774c6a7a49b2a4f2b9dd97e9
+        run: |
+          & qualification/session-durability/run.ps1
