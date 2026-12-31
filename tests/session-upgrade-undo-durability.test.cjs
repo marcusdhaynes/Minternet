@@ -30,7 +30,10 @@ test('native undo gate always verifies real previous portable before normal rele
  const gate=workflow.indexOf('id: native_session_upgrade'),audio=workflow.indexOf('id: native_amplifier'),publish=workflow.indexOf('Publish verified portable EXE as a GitHub Release');
  assert(audio>0&&gate>audio&&publish>gate);
  const fixture=read('qualification/session-durability/verify.mjs');
- assert.match(fixture,/old updater race did not occur this run/i);
+ assert.match(fixture,/old updater race did not occur naturally/i);
+ assert.match(fixture,/REPRODUCED old update-confirm launch acknowledges EMPTY secondary/);
+ assert.match(fixture,/uniqueTargetPid/);
+ assert.match(fixture,/hashFile\(o\.Path\)===hashFile\(target\)/);
  assert.match(fixture,/Helper replaced EXE before old primary process went away/);
  assert.match(fixture,/Durable close and normal restart/i);
  assert.match(fixture,/Primary undo discarded recovered independent-window tab/);
