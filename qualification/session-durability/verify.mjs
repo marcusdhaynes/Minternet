@@ -289,7 +289,9 @@ let phase='start';try{
    assert(!JSON.stringify(previous).includes('example.com'),'Recovery list exposed raw history');
    const before=await snap(c);
    assert(!before.tabs.some(t=>t.url===url('recovery-old-alpha')||t.url===url('recovery-old-pinned')));
-   await c.locator('#back').click({button:'right'});
+   const refused=await command(c,'session-recovery-restore',{id:legacy.id,confirmed:false});
+   assert.match(refused.message,/confirm/i);await assertSession(c,e);
+   await c.locator('#back').click({delay:600});
    await c.getByRole('button',{name:'Recover previous sessions'}).click();
    const rowDate=await c.evaluate(at=>new Date(at).toLocaleString(),legacy.at);
    const row=c.locator('.navigation-history-list button').filter({hasText:rowDate});
@@ -300,6 +302,7 @@ let phase='start';try{
    assert(recovered.tabs.some(t=>t.syncId==='00000000000000000000000000000091'&&t.pinned));
    assert(recovered.groupSession.groups.some(g=>g.id==='recovery-legacy-group'&&g.collapsed));
    assert(recovered.groupSession.tabState.some(t=>t.syncId===olderAlpha.syncId&&t.groupId==='recovery-legacy-group'));
+   await until(()=>c.evaluate(id=>{const g=window.minternetGroups.getState(),t=window.minternetGroups.getLatest().tabs.find(t=>t.syncId===id);return g.groups.some(x=>x.id==='recovery-legacy-group'&&x.collapsed)&&t&&g.assignments[String(t.id)]==='recovery-legacy-group';},olderAlpha.syncId),'Recovered group missing from actual trusted chrome');
    assert.equal(recovered.activeId,before.activeId);
    const stored=await until(()=>readPrimary().tabs.some(t=>t.syncId===olderAlpha.syncId),'Recovered variant did not commit');
    assert(stored);
@@ -530,6 +533,31 @@ let phase='start';try{
    const identical=await command(c,'session-recovery-list');assert.equal(identical.sessions.length,10);
    assert(identical.sessions.every(r=>ids.has(r.id)));
    console.log('PASS eleven real restarts bound ten distinct ordinary snapshots; identical restart dedupes; deliberately closed previous tab remains absent');
+   phase='explicit archive recovery after all current primary checkpoints corrupt';
+   const recovery=identical.sessions[0],old=await snap(c);
+   await quit(c,pid);
+   // Synthetic profile only: make every normal primary candidate invalid.
+   // Recovery must not overwrite, delete or silently load any old record.
+   const corrupt=Buffer.from('intentionally torn synthetic current checkpoint');
+   for(const name of ['browser-session.v1.json','browser-session.v1.tmp','browser-session.v1.bak','browser-session.v1.bak-tmp','browser-session.v1.json.writing','browser-session.v1.tmp.writing','browser-session.v1.bak.writing','browser-session.v1.bak-tmp.writing']){
+     const file=join(roaming,name);if(existsSync(file))writeFileSync(file,corrupt);
+   }
+   const lost=launch(target);pid=lost.pid;c=(await getChrome()).chrome;
+   assert.equal(await c.evaluate(()=>window.__minternetSessionRecoveryBlocked),true);
+   const empty=await snap(c);assert(!empty.tabs.some(t=>Object.values(e.stable).includes(t.syncId)));
+   assert(readFileSync(primary).equals(corrupt),'Corrupt checkpoint automatically overwritten');
+   const list=await command(c,'session-recovery-list');assert(list.sessions.some(r=>r.id===recovery.id));
+   await c.locator('#back').click({delay:600});await c.getByRole('button',{name:'Recover previous sessions'}).click();
+   const label=await c.evaluate(at=>new Date(at).toLocaleString(),recovery.at);
+   await c.locator('.navigation-history-list button').filter({hasText:label}).click();
+   await c.getByRole('button',{name:'Recover missing tabs'}).click();
+   const restored=await until(async()=>{const s=await snap(c);return Object.values(e.stable).every(id=>s.tabs.some(t=>t.syncId===id))?s:null;},'Ordinary session not recoverable after corrupted primary');
+   const selected=old.tabs.find(t=>t.id===old.activeId);
+   assert.equal(restored.tabs.find(t=>t.id===restored.activeId)?.syncId,selected?.syncId);
+   assert(readdirSync(roaming).filter(n=>/^browser-session\.unreadable-.*\.preserved$/.test(n)).some(n=>readFileSync(join(roaming,n)).equals(corrupt)));
+   assert.equal(await c.evaluate(()=>window.__minternetSessionRecoveryBlocked),false);
+   await until(()=>readPrimary().tabs.some(t=>t.syncId===e.stable.alpha),'Restored session was not committed');
+   console.log('PASS explicitly selected recovery after genuine synthetic corrupt-checkpoint startup preserved original corrupt bytes and restored active/groups');
  }
  await quit(c,pid);
 }catch(e){console.error('UPGRADE QUALIFICATION FAILED phase='+phase,e);throw e;}

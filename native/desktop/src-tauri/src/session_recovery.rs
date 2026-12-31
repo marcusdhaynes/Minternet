@@ -89,6 +89,9 @@ fn sanitize(raw:&Value)->Option<Value>{
     // Exclude labels from groups with no accepted ordinary tabs.
     let groups=raw_groups["groups"].as_array().into_iter().flatten()
         .filter(|g|g["id"].as_str().is_some_and(|id|used.contains(id))).cloned().collect::<Vec<_>>();
+    // An empty default landing tab is not a historical browsing session.
+    // Multiple, pinned, or deliberately grouped blank tabs are meaningful.
+    if tabs.len()==1&&tabs[0]["url"]==HOME&&tabs[0]["pinned"]==false&&groups.is_empty(){return None;}
     Some(json!({"version":1,"active":active,"tabs":tabs,"groupSession":{"version":3,"groups":groups,"tabState":tab_state}}))
 }
 fn identity(session:&Value)->String{

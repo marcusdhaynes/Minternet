@@ -1804,6 +1804,8 @@ fn recover_previous_session(app:&tauri::AppHandle,id:&str)->Result<Value,String>
         let state=app.state::<Mutex<Browser>>();
         let mut b=state.lock().map_err(|e|e.to_string())?;
         let previous_active=b.active_id;
+        let home_only=b.tabs.len()==1&&b.tabs[0].url==HOME&&!b.tabs[0].private&&!b.tabs[0].tor&&b.tabs[0].secret_id.is_none()&&!b.tabs[0].pinned&&
+            !b.group_session["tabState"].as_array().into_iter().flatten().any(|t|t["groupId"].is_string());
         if b.next_id.checked_add(count as u32).is_none(){return Err("Recovery would exhaust tab identities; current tabs retained".into());}
         let limit=b.tab_limit;b.tab_limit=0;
         let recovery_result=(||->Result<Option<u32>,String>{
@@ -1825,10 +1827,11 @@ fn recover_previous_session(app:&tauri::AppHandle,id:&str)->Result<Value,String>
         let restored=recovery_result?;
         // An already selected ordinary, private or Tor tab stays selected.
         // New restored tabs remain unloaded unless the prior window was home.
-        b.active_id=if previous_active==0{restored.unwrap_or(0)}else{previous_active};
+        let select_recovered=previous_active==0||home_only;
+        b.active_id=if select_recovered{restored.unwrap_or(previous_active)}else{previous_active};
         b.group_session=session_persistence::sanitize_groups(&plan.groups,&eligible_group_tabs(&b));
         b.last_notified=None;
-        previous_active==0
+        select_recovered
     };
     // Same atomic generation includes additions, stable group assignments
     // and the pre-recovery Undo. Existing tabs and controller state stay put.
