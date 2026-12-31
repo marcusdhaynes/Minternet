@@ -88,6 +88,7 @@ test('Android publishes only to a verified immutable release and cannot be super
   const resolver=read('native/android/scripts/android-release-identity.sh');
   const publish=read('native/android/scripts/publish-android-release.sh');
   const candidate=read('native/android/scripts/qualify-signed-candidate.sh');
+  const live=read('.github/workflows/native-android-update-qualification.yml');
   assert.match(workflow,/concurrency:[\s\S]*group: native-android-/);
   // Do not cancel an in-flight asset-name promotion. Version monotonicity and
   // the current-main check prevent stale releases, independently of queueing.
@@ -126,6 +127,12 @@ test('Android publishes only to a verified immutable release and cannot be super
   assert.doesNotMatch(publish,/gh release upload[^\n]*--clobber/);
   assert.doesNotMatch(publish,/gh release delete|gh release delete-asset/);
   assert.match(workflow,/test-android-release-publisher\.sh/);
+  assert.match(live,/android_read_predecessor qualified\/current/);
+  assert.match(live,/minternet-android-update\\.previous-\[0-9\]\+-\$target-/);
+  assert.match(live,/select\(length==1\)/);
+  assert.match(live,/android_validate_manifest "\$prior_manifest"/);
+  assert.match(live,/android_read_immutable[^\n]*qualified\/prior-immutable/);
+  assert.doesNotMatch(live,/gh release list/);
   // The permanent-release publish step lives only in the Android workflow.
   for(const other of ['native-windows.yml','native-unix.yml','native-ios.yml','desktop-build.yml','pages.yml']){
     assert.doesNotMatch(read('.github/workflows/'+other),/android-latest/);
