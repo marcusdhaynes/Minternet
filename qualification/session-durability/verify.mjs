@@ -538,25 +538,30 @@ let phase='start';try{
    await quit(c,pid);
    // Synthetic profile only: make every normal primary candidate invalid.
    // Recovery must not overwrite, delete or silently load any old record.
-   const corrupt=Buffer.from('intentionally torn synthetic current checkpoint');
+   const corrupt=Buffer.from('intentionally torn synthetic current checkpoint');let originalCount=0;
    for(const name of ['browser-session.v1.json','browser-session.v1.tmp','browser-session.v1.bak','browser-session.v1.bak-tmp','browser-session.v1.json.writing','browser-session.v1.tmp.writing','browser-session.v1.bak.writing','browser-session.v1.bak-tmp.writing']){
-     const file=join(roaming,name);if(existsSync(file))writeFileSync(file,corrupt);
+     const file=join(roaming,name);if(existsSync(file)){writeFileSync(file,corrupt);originalCount++;}
    }
    const lost=launch(target);pid=lost.pid;c=(await getChrome()).chrome;
    assert.equal(await c.evaluate(()=>window.__minternetSessionRecoveryBlocked),true);
    const empty=await snap(c);assert(!empty.tabs.some(t=>Object.values(e.stable).includes(t.syncId)));
    assert(readFileSync(primary).equals(corrupt),'Corrupt checkpoint automatically overwritten');
-   const list=await command(c,'session-recovery-list');assert(list.sessions.some(r=>r.id===recovery.id));
+   const list=await command(c,'session-recovery-list');const available=list.sessions.find(r=>r.id===recovery.id);assert(available);
+   // The ordinary final close dedupes the same stable ID while updating its
+   // last-seen date. Select its freshly observed date, never the stale label.
    await c.locator('#back').click({delay:600});await c.getByRole('button',{name:'Recover previous sessions'}).click();
-   const label=await c.evaluate(at=>new Date(at).toLocaleString(),recovery.at);
+   const label=await c.evaluate(at=>new Date(at).toLocaleString(),available.at);
    await c.locator('.navigation-history-list button').filter({hasText:label}).click();
    await c.getByRole('button',{name:'Recover missing tabs'}).click();
    const restored=await until(async()=>{const s=await snap(c);return Object.values(e.stable).every(id=>s.tabs.some(t=>t.syncId===id))?s:null;},'Ordinary session not recoverable after corrupted primary');
    const selected=old.tabs.find(t=>t.id===old.activeId);
    assert.equal(restored.tabs.find(t=>t.id===restored.activeId)?.syncId,selected?.syncId);
-   assert(readdirSync(roaming).filter(n=>/^browser-session\.unreadable-.*\.preserved$/.test(n)).some(n=>readFileSync(join(roaming,n)).equals(corrupt)));
+   assert.equal(readdirSync(roaming).filter(n=>/^browser-session\.unreadable-.*\.preserved$/.test(n)).filter(n=>readFileSync(join(roaming,n)).equals(corrupt)).length,originalCount,'One or more original app-owned corrupt checkpoints was not preserved byte-for-byte');
    assert.equal(await c.evaluate(()=>window.__minternetSessionRecoveryBlocked),false);
    await until(()=>readPrimary().tabs.some(t=>t.syncId===e.stable.alpha),'Restored session was not committed');
+   await assertSession(c,e,true);
+   await quit(c,pid);const recoveredRestart=launch(target);pid=recoveredRestart.pid;c=(await getChrome()).chrome;
+   await assertSession(c,e,true);assert.equal(await c.evaluate(()=>window.__minternetSessionRecoveryBlocked),false);
    console.log('PASS explicitly selected recovery after genuine synthetic corrupt-checkpoint startup preserved original corrupt bytes and restored active/groups');
  }
  await quit(c,pid);
