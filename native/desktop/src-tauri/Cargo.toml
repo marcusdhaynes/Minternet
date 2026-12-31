@@ -5,6 +5,11 @@ description = "Minternet lightweight native system-webview browser"
 authors = ["Minternet"]
 edition = "2021"
 
+[features]
+# Opt-in qualification only; ordinary release builds expose no agent commands.
+lightweight-agent-lab = []
+muse-enrollment-lab = ["lightweight-agent-lab"]
+
 [build-dependencies]
 tauri-build = "2"
 

@@ -1,0 +1,62 @@
+name: Combined Arlo disposable native tab qualification
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-lightweight-agent-combined-')
+    runs-on: windows-latest
+    timeout-minutes: 65
+    steps:
+      - name: Preserve canonical LF source on disposable Windows runner
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+          shared-key: minternet-agent-device-check
+          cache-on-failure: true
+      - name: Install Tauri CLI and prepare standard icon assets
+        working-directory: native/desktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference=$true
+          npm install --no-fund --no-audit
+          python -m pip install --disable-pip-version-check --quiet pillow
+          python scripts/generate_icons.py
+      - name: Build actual Minternet with opt-in lab gate and fixed disposable fixture relay
+        working-directory: native/desktop
+        env:
+          MINTERNET_AGENT_RELAY_ORIGIN: https://minternet-relay.somniel.com
+          MINTERNET_AGENT_FIXTURE_ONLY: https://minternet-relay.somniel.com/fixture
+          MINTERNET_BUILD_RUN_ID: ${{ github.run_number }}
+          MINTERNET_BUILD_SHA: ${{ github.sha }}
+        run: npm run build -- --features lightweight-agent-lab
+      - name: Verify exact single executable and size limit
+        working-directory: native/desktop
+        run: |
+          $ErrorActionPreference='Stop'
+          $source=(Resolve-Path 'src-tauri/target/release/minternet_native.exe').Path
+          $bytes=(Get-Item -LiteralPath $source).Length
+          if($bytes -lt 100000 -or $bytes -ge 50000000){throw 'Lightweight candidate exceeded size limits'}
+          $sha=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+          Copy-Item -LiteralPath $source -Destination 'Minternet-Portable-x64.exe'
+          if((Get-FileHash -LiteralPath 'Minternet-Portable-x64.exe' -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha){throw 'Candidate copy differs'}
+          Write-Host "AGENT_PACKAGE_BYTES=$bytes"
+          Write-Host "AGENT_PACKAGE_SHA256=$sha"
+      - name: Qualify actual packaged tab through scoped relay
+        timeout-minutes: 35
+        run: |
+          & ./tests/native-agent-combined/run.ps1
+      - name: Qualification branch only
+        run: Write-Host 'No artifact publication, updater, production branch, or deployment changes'

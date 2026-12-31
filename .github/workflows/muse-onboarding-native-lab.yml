@@ -1,0 +1,56 @@
+name: One-time Muse native setup qualification
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  typecheck:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-muse-onboarding-native-')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Preserve LF source
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+          shared-key: minternet-agent-device-check
+          cache-on-failure: true
+      - name: Typecheck native enrollment and ordinary lab feature
+        working-directory: native/desktop/src-tauri
+        env:
+          MINTERNET_AGENT_RELAY_ORIGIN: https://minternet-agent.invalid
+        run: |
+          cargo check --release --features muse-enrollment-lab
+          cargo check --release --features lightweight-agent-lab
+      - name: Qualify native enrollment key and code checks
+        working-directory: native/desktop/src-tauri
+        run: cargo test --release --features muse-enrollment-lab muse_enrollment::tests
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Run one-time setup tests and existing source regression tests
+        run: |
+          node --test qualification/muse-onboarding/*.test.cjs tests/agent-native-device-wiring.test.cjs
+          npm test
+      - name: No live enrollment or production release
+        run: Write-Host 'Compile and synthetic tests only; no secret, live enrollment, publishing or updater changes'
+  linux-store:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-muse-onboarding-native-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Run actual Linux persistence and enrollment qualification
+        run: node --test qualification/muse-onboarding/*.test.cjs

@@ -1,0 +1,74 @@
+name: Rebased Muse device-first exact synthetic-only Windows package
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  package:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualify-muse-device-first-package-')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+          shared-key: minternet-agent-device-check
+          cache-on-failure: true
+      - name: Full existing source tests with held feature
+        run: npm test
+      - name: Build actual lightweight Windows feature with exact pinned synthetic-only scope
+        working-directory: native/desktop
+        env:
+          MINTERNET_AGENT_RELAY_ORIGIN: https://minternet-relay.somniel.com
+          MINTERNET_MUSE_ENROLLMENT_ORIGIN: https://minternet-relay.somniel.com
+          MINTERNET_MUSE_SETUP_MODE: device-first
+          MINTERNET_AGENT_FIXTURE_ONLY: https://minternet-relay.somniel.com/fixture
+          MINTERNET_BUILD_RUN_ID: ${{ github.run_number }}
+          MINTERNET_BUILD_SHA: ${{ github.sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference=$true
+          npm install --no-fund --no-audit
+          python -m pip install --disable-pip-version-check --quiet pillow
+          python scripts/generate_icons.py
+          cargo check --release --manifest-path src-tauri/Cargo.toml --features muse-enrollment-lab
+          cargo test --release --manifest-path src-tauri/Cargo.toml --features muse-enrollment-lab
+          npm run build -- --features muse-enrollment-lab
+      - name: Verify exact single executable under 50MB
+        run: |
+          $ErrorActionPreference='Stop'
+          $src=(Resolve-Path 'native/desktop/src-tauri/target/release/minternet_native.exe').Path
+          $bytes=(Get-Item -LiteralPath $src).Length
+          if($bytes -lt 100000 -or $bytes -ge 50000000){throw 'Lightweight candidate exceeded size limits'}
+          $hash=(Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant()
+          Copy-Item -LiteralPath $src -Destination 'native/desktop/Minternet-Portable-x64.exe'
+          if((Get-FileHash -LiteralPath 'native/desktop/Minternet-Portable-x64.exe' -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash){throw 'Candidate copy differs'}
+          Write-Host "DEVICE_FIRST_PACKAGE_BYTES=$bytes"
+          Write-Host "DEVICE_FIRST_PACKAGE_SHA256=$hash"
+      - name: Require actual public predecessor upgrade, ten-session recovery, durable Undo and ordinary group regressions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & qualification/session-durability/run.ps1 -ProductionGate
+      - name: Require actual native download and OS file-copy drag
+        run: |
+          & ./tests/native-download-ci/run.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: held-synthetic-only-device-first-minternet
+          path: native/desktop/Minternet-Portable-x64.exe
+          retention-days: 2
+          if-no-files-found: error
+      - name: No public release or live service
+        run: Write-Host 'Held synthetic-only qualification artifact; no live connector, endpoint provisioning, publisher or updater changes.'

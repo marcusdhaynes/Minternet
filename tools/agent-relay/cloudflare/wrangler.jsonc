@@ -1,0 +1,11 @@
+{
+  "name": "minternet-agent-synthetic-pilot",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {"enabled": false},
+  "durable_objects": {"bindings": [{"name": "PILOT_RELAY", "class_name": "PilotRelay"}]},
+  "migrations": [{"tag":"v1","new_sqlite_classes":["PilotRelay"]}]
+}
