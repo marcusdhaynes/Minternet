@@ -31,6 +31,7 @@ def targets(process):
 
 class Page:
     def __init__(self,process=PACKAGE):
+        self.process=process
         def connect():
             port,rows=targets(process)
             for row in rows:
@@ -45,6 +46,7 @@ class Page:
                     except Exception:pass
             adb("forward","--remove","tcp:"+port)
             return False
+        self._connect=connect
         retry(connect)
         retry(lambda:self.eval("document.documentElement.classList.contains('android-shared-chrome') && !!window.minternetMenus && !!document.querySelector('#tabs .tab')"))
     def eval(self,expression):
@@ -56,6 +58,22 @@ class Page:
             if "error" in result or result.get("result",{}).get("exceptionDetails"):
                 raise AssertionError(result)
             return result.get("result",{}).get("result",{}).get("value")
+    def read_private_with_reconnect(self,expression):
+        # Only idempotent inspection of the exact isolated private process.
+        # A WebView renderer can replace its DevTools socket while Android
+        # finishes the activity handoff. Never retry real clicks or connect
+        # to the ordinary process as a fallback.
+        assert self.process==PACKAGE+":minternet_private"
+        try:
+            return self.eval(expression)
+        except (websocket.WebSocketTimeoutException,websocket.WebSocketConnectionClosedException,OSError):
+            print("Reconnecting the exact isolated private WebView read-only CDP query",flush=True)
+            try:self.conn.close()
+            except Exception:pass
+            try:adb("forward","--remove","tcp:"+self.port)
+            except Exception:pass
+            retry(self._connect,timeout=15)
+            return self.eval(expression)
     def click(self,selector):
         assert self.eval(f"(()=>{{const e=document.querySelector({json.dumps(selector)});if(!e)return false;e.click();return true}})()"),selector
     def visible(self,selector):
@@ -90,7 +108,7 @@ screenshot("desktop-context")
 page.eval("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
 page.click("#newPrivate")
 private=Page(PACKAGE+":minternet_private")
-assert private.eval("document.querySelector('#newPrivate').getAttribute('aria-label')==='Close isolated private window'")
+assert retry(lambda:private.read_private_with_reconnect("document.querySelector('#newPrivate').getAttribute('aria-label')==='Close isolated private window'"),timeout=45)
 screenshot("private")
 private.click("#newPrivate")
 private.close()
