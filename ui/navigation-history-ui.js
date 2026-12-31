@@ -5,9 +5,9 @@
   const api=window.minternet;
   const back=document.getElementById('back'),forward=document.getElementById('forward');
   if(!api||!back||!forward)return;
-  let panel=null,entries=[],shown=0,direction='',request=0;
+  let panel=null,entries=[],shown=0,direction='',request=0,viewingRecovery=false;
   function close(){
-    request++;
+    request++;viewingRecovery=false;
     panel?.remove();panel=null;
     document.removeEventListener('pointerdown',outside,true);
     document.removeEventListener('keydown',escape,true);
@@ -22,7 +22,7 @@
     try{return new URL(item.url).hostname;}catch{return item.url;}
   }
   function nextTen(){
-    if(!panel)return;
+    if(!panel||viewingRecovery)return;
     const list=panel.querySelector('.navigation-history-list');
     for(const item of entries.slice(shown,shown+10)){
       const option=document.createElement('button');
@@ -37,6 +37,62 @@
       list.append(option);
     }
     shown=Math.min(entries.length,shown+10);
+  }
+  function recoveryButton(text,handler){
+    const button=document.createElement('button');button.type='button';
+    button.className='navigation-history-entry';button.textContent=text;
+    button.addEventListener('click',handler);return button;
+  }
+  function recoveryNote(text){
+    const note=document.createElement('small');note.className='navigation-history-entry';
+    note.textContent=text;return note;
+  }
+  async function showRecoveryChoices(title,list,token){
+    if(!panel||token!==request)return;
+    viewingRecovery=true;title.textContent='Recover previous sessions';
+    const returnToBack=()=>{close();void open('back');};
+    list.replaceChildren(recoveryButton('← Back',returnToBack),recoveryNote('Loading saved sessions…'));
+    const result=await api.command('session-recovery-list').catch(()=>null);
+    if(!panel||token!==request)return;
+    list.replaceChildren(recoveryButton('← Back',returnToBack));
+    if(result?.available===false){list.append(recoveryNote('Open the primary browser window to recover sessions.'));return;}
+    if(result?.message){list.append(recoveryNote(result.message));return;}
+    const sessions=Array.isArray(result?.sessions)?result.sessions.slice(0,10):[];
+    if(!sessions.length){list.append(recoveryNote('No previous ordinary sessions are saved yet.'));return;}
+    const reasonLabel={'closed':'Closed session','backup':'Previous backup','update':'Before update','recovered-window':'Previous window','before-restore':'Before recovery','previous':'Previous session'};
+    for(const item of sessions){
+      if(typeof item?.id!=='string'||!/^[a-f0-9]{64}$/.test(item.id)||!Number.isSafeInteger(item.at))continue;
+      const date=new Date(item.at);
+      const label=Number.isNaN(date.getTime())?'Previous session':date.toLocaleString();
+      const details=(Number(item.tabs)||0)+' tabs · '+(Number(item.groups)||0)+' groups';
+      const select=recoveryButton(label,()=>{
+        if(!panel||token!==request)return;
+        title.textContent='Recover selected session';
+        const confirm=recoveryButton('Recover missing tabs',async()=>{
+          if(!panel||token!==request)return;
+          confirm.disabled=true;
+          const groups=window.minternetGroups;
+          if(groups?.beginDurableUndo&&!await groups.beginDurableUndo()){
+            confirm.disabled=false;window.minternetToast?.('Tab groups are still saving. Please retry.');return;
+          }
+          try{
+            const restored=await api.command('session-recovery-restore',{id:item.id,confirmed:true});
+            if(restored?.recoveryReady)window.__minternetSessionRecoveryBlocked=false;
+            if(restored?.restored>0&&restored.groupSession){
+              if(!await groups?.restoreUndoGroupV3?.(restored.groupSession))window.minternetToast?.('Recovered tabs opened; group display is refreshing.');
+            }
+            close();
+            window.minternetToast?.(restored?.message||(restored?.ok?'Recovered '+(restored.restored||0)+' tabs without closing existing tabs.':'Recovery could not finish.'));
+          }catch(error){close();window.minternetToast?.('Recovery could not finish: '+String(error?.message||error));}
+          finally{groups?.endDurableUndo?.();}
+        });
+        list.replaceChildren(recoveryNote(label+' · '+details),
+          recoveryNote('Keeps your current tabs and groups. Missing tabs and older page copies open alongside them.'),
+          confirm,recoveryButton('Cancel',()=>void showRecoveryChoices(title,list,token)));
+      });
+      const detail=recoveryNote(details+' · '+(reasonLabel[item.reason]||'Previous session'));
+      select.append(detail);list.append(select);
+    }
   }
   async function open(side){
     if(panel&&direction===side){close();return;}
@@ -68,6 +124,7 @@
       undo.addEventListener('click',()=>{close();void Promise.resolve(window.minternetUndoLast?.()).catch(()=>{});});
       // Undo is the first actionable option, even when no Back history exists.
       list.append(undo);
+      if(window.__TAURI__)list.append(recoveryButton('Recover previous sessions',()=>void showRecoveryChoices(title,list,token)));
       const archived=Array.isArray(undoStatus?.archivedWindows)?undoStatus.archivedWindows:[];
       if(archived.length){
         const row=document.createElement('small');row.className='navigation-history-entry';

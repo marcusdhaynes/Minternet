@@ -33,6 +33,7 @@ mod portable_updater;
 mod session_lifecycle;
 mod session_persistence;
 mod session_undo;
+mod session_recovery;
 mod auth_popup;
 mod popup_blocker;
 mod passkey_support;
@@ -1340,9 +1341,20 @@ fn session_file(app: &tauri::AppHandle) -> Result<PathBuf,String> {
 static SESSION_CLOSING:AtomicBool=AtomicBool::new(false);
 static SESSION_RESTORE_READY:AtomicBool=AtomicBool::new(false);
 fn session_restore_ready()->bool{SESSION_RESTORE_READY.load(Ordering::Acquire)}
+fn recovery_enabled(app:&tauri::AppHandle)->bool{
+    !session_is_secondary(app)&&!std::env::args().any(|arg|arg.starts_with("--minternet-")&&
+        (arg.ends_with("-smoke")||arg.ends_with("-reopen")))
+}
 fn archive_update_session(app:&tauri::AppHandle)->Result<(),String>{
     let file=session_file(app)?;
     let data=read_session_data(&file).ok_or("No complete session checkpoint available")?;
+    if recovery_enabled(app){
+        if let Some(dir)=file.parent(){
+            if session_recovery::record(dir,&data,"update",session_recovery::now_ms()).is_err(){
+                eprintln!("Previous-session recovery archive could not be refreshed; immutable update checkpoint remains authoritative");
+            }
+        }
+    }
     let generation=data["checkpointGeneration"].as_u64().unwrap_or(0);
     let backup=file.with_file_name(format!("browser-session.update-generation-{generation}.json"));
     if backup.exists(){return Ok(());}
@@ -1637,6 +1649,13 @@ fn save_session_locked(app:&tauri::AppHandle,sample_live:bool)->Result<(),String
     std::fs::rename(&temp,&file).map_err(|e|e.to_string())?;
     #[cfg(unix)]
     if let Some(dir)=file.parent(){if let Ok(parent)=std::fs::File::open(dir){let _=parent.sync_all();}}
+    if SESSION_CLOSING.load(Ordering::Acquire)&&recovery_enabled(app){
+        if let Some(dir)=file.parent(){
+            if session_recovery::record(dir,&data,"closed",session_recovery::now_ms()).is_err(){
+                eprintln!("Previous-session recovery archive could not be refreshed; primary checkpoint is intact");
+            }
+        }
+    }
     Ok(())
 }
 fn restore_session(app: &tauri::AppHandle) {
@@ -1648,6 +1667,14 @@ fn restore_session(app: &tauri::AppHandle) {
     let smoke=std::env::args().any(|a|a.starts_with("--minternet-")&&(a.ends_with("-smoke")||a.ends_with("-reopen")));
     let recovered=if !smoke&&!session_is_secondary(app){path.parent().map(recoverable_window_sessions).unwrap_or_default()}else{Vec::new()};
     let primary=read_session_data(&path);
+    if !smoke&&recovery_enabled(app){
+        // Snapshot and migrate historical locally owned backup variants
+        // before restoration overwrites or consumes any native checkpoint.
+        // This never changes the live tabs or selects an older generation.
+        if session_recovery::import_boundaries(&path,primary.as_ref(),&recovered).is_err(){
+            eprintln!("Previous-session recovery archive could not be read or refreshed; original checkpoints are untouched");
+        }
+    }
     if primary.is_none()&&session_candidate_paths(&path).iter().any(|p|p.exists()){
         // A corrupt checkpoint is not a deliberate closure. Do not write
         // an empty or partial browser over it or any recoverable backup.
@@ -1740,6 +1767,80 @@ fn restore_session(app: &tauri::AppHandle) {
     // Only retire recovered checkpoint files AFTER the merged primary session
     // has been durably written. A failed write leaves every recovery record.
     if !recovered.is_empty()&&save_session_checkpoint(app).is_ok(){consume_window_checkpoints(&recovered);}
+}
+
+// Current ordinary native state only. Recovery archives do not copy the
+// ordinary browser history, Undo stack, cookies, credentials or protected
+// tabs. The snapshot-before-merge operation remains local and non-destructive.
+fn recovery_current(app:&tauri::AppHandle)->Result<(Value,HashSet<String>),String>{
+    let lock=app.state::<Mutex<Browser>>();
+    let b=lock.lock().map_err(|e|e.to_string())?;
+    let ordinary=b.tabs.iter().filter(|t|!t.private&&!t.tor&&t.secret_id.is_none()).collect::<Vec<_>>();
+    let tabs=ordinary.iter().map(|t|json!({"syncId":t.sync_id,"url":t.url,"pinned":t.pinned})).collect::<Vec<_>>();
+    let active=ordinary.iter().position(|t|t.id==b.active_id);
+    let all_ids=b.tabs.iter().map(|t|t.sync_id.to_ascii_lowercase()).collect();
+    Ok((json!({"version":1,"tabs":tabs,"active":active,"groupSession":session_persistence::sanitize_groups(&b.group_session,&eligible_group_tabs(&b))}),all_ids))
+}
+fn recover_previous_session(app:&tauri::AppHandle,id:&str)->Result<Value,String>{
+    if !recovery_enabled(app){return Err("Previous-session recovery is available in the primary browser window".into());}
+    if SESSION_CLOSING.load(Ordering::Acquire){return Err("Browser is closing; reopen before recovering".into());}
+    let path=session_file(app)?;let dir=path.parent().ok_or("Recovery profile directory unavailable")?;
+    let saved=session_recovery::lookup(dir,id)?;
+    let _write=SESSION_WRITE.try_lock().map_err(|_|"Session is being saved; retry recovery".to_string())?;
+    let (current,all_ids)=recovery_current(app)?;
+    let plan=session_recovery::plan_merge(&current,&saved,&all_ids)?;
+    let count=plan.tabs.len();
+    if count==0{return Ok(json!({"ok":true,"restored":0,"message":"All eligible tabs from this session are already open."}));}
+    // First protect the current session as a distinct recovery choice. If the
+    // primary was unreadable, preserve every app-owned candidate byte-for-byte
+    // in immutable sibling files before enabling any new primary write.
+    session_recovery::record(dir,&current,"before-restore",session_recovery::now_ms())?;
+    if !session_restore_ready(){
+        session_recovery::preserve_unreadable(&path)?;
+        SESSION_RESTORE_READY.store(true,Ordering::Release);
+    }else{save_session_locked(app,false)?;}
+    if !record_undo_for(app,None,"recover-session",true){return Err("Could not record pre-recovery Undo".into());}
+    let selected={
+        let state=app.state::<Mutex<Browser>>();
+        let mut b=state.lock().map_err(|e|e.to_string())?;
+        let previous_active=b.active_id;
+        if b.next_id.checked_add(count as u32).is_none(){return Err("Recovery would exhaust tab identities; current tabs retained".into());}
+        let limit=b.tab_limit;b.tab_limit=0;
+        let recovery_result=(||->Result<Option<u32>,String>{
+            let mut preferred=None;let mut first=None;
+            for item in &plan.tabs{
+                let tab_id=b.add(false)?;
+                if let Some(tab)=b.tabs.iter_mut().find(|t|t.id==tab_id){
+                    let url=item["url"].as_str().ok_or("Recovery address missing")?;
+                    let stable=item["syncId"].as_str().ok_or("Recovery identity missing")?;
+                    tab.url=url.to_owned();tab.title=title_for(url);tab.history=vec![url.to_owned()];
+                    tab.at=0;tab.sync_id=stable.to_owned();tab.pinned=item["pinned"].as_bool()==Some(true);
+                    if first.is_none(){first=Some(tab_id);}
+                    if plan.active.as_deref()==Some(stable){preferred=Some(tab_id);}
+                }
+            }
+            Ok(preferred.or(first))
+        })();
+        b.tab_limit=limit;
+        let restored=recovery_result?;
+        // An already selected ordinary, private or Tor tab stays selected.
+        // New restored tabs remain unloaded unless the prior window was home.
+        b.active_id=if previous_active==0{restored.unwrap_or(0)}else{previous_active};
+        b.group_session=session_persistence::sanitize_groups(&plan.groups,&eligible_group_tabs(&b));
+        b.last_notified=None;
+        previous_active==0
+    };
+    // Same atomic generation includes additions, stable group assignments
+    // and the pre-recovery Undo. Existing tabs and controller state stay put.
+    let committed=save_session_locked(app,false);
+    drop(_write);
+    let _=save_pinned(app);
+    if selected{let _=activated(app);}else{notify(app);}
+    if committed.is_err(){
+        return Ok(json!({"ok":false,"restored":count,"pending":true,"groupSession":plan.groups,
+            "message":"Recovered tabs are open and your earlier snapshot is safe; saving is pending. Retry before closing.","recoveryReady":true}));
+    }
+    Ok(json!({"ok":true,"restored":count,"groupSession":plan.groups,"recoveryReady":true}))
 }
 
 static SNAPSHOT_REVISION:AtomicU64=AtomicU64::new(0);
@@ -8954,6 +9055,18 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         let discovered=tauri::async_runtime::spawn_blocking(move||lookup_site_icons(&target))
             .await.map_err(|e|e.to_string())?;
         return Ok(json!(discovered));
+    }
+    if name=="session-recovery-list"{
+        if webview.label()!="chrome"{return Err("Previous-session recovery belongs to trusted browser chrome".into());}
+        if !recovery_enabled(&app){return Ok(json!({"available":false,"sessions":[]}));}
+        let file=session_file(&app)?;let dir=file.parent().ok_or("Recovery profile directory unavailable")?;
+        return Ok(json!({"available":true,"sessions":session_recovery::list(dir)?}));
+    }
+    if name=="session-recovery-restore"{
+        if webview.label()!="chrome"{return Err("Previous-session recovery belongs to trusted browser chrome".into());}
+        if value["confirmed"].as_bool()!=Some(true){return Err("Select and confirm a previous session before recovering".into());}
+        let id=value["id"].as_str().ok_or("Recovery choice required")?;
+        return recover_previous_session(&app,id);
     }
     if name=="undo-status" {
         if webview.label()!="chrome"{return Err("Undo status belongs to trusted browser chrome".into());}

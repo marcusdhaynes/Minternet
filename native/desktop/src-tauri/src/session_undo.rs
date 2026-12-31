@@ -57,7 +57,7 @@ pub(super) fn action_scope(app:&tauri::AppHandle,action:&str,value:&Value)->Opti
     if action=="navigate"&&value.as_str().or_else(||value["address"].as_str()).is_some_and(credential_url){return Some(false);}
     Some(true)
 }
-fn safe_url(url:&str)->bool{
+pub(super) fn safe_url(url:&str)->bool{
     if url==HOME{return true;}
     if url.len()>16384||credential_url(url){return false;}
     tauri::Url::parse(url).ok().is_some_and(|u|
@@ -74,12 +74,13 @@ pub(super) fn label(action:&str)->&'static str{
         "navigate"|"home"|"back"|"forward"=>"Navigate tab",
         "split-add"|"split-remove"|"split-clear"|"split-drag"=>"Change split view",
         "groups"=>"Change tab group",
+        "recover-session"=>"Recover previous session",
         "bookmarks"=>"Change bookmark",
         _=>"Change tabs",
     }
 }
 fn clean_label(s:&str)->String{
-    for known in ["Open tab","Close tab(s)","Pin/unpin tab","Duplicate tab","Navigate tab","Change split view","Change tab group","Change bookmark","Change tabs"]{
+    for known in ["Open tab","Close tab(s)","Pin/unpin tab","Duplicate tab","Navigate tab","Change split view","Change tab group","Change bookmark","Recover previous session","Change tabs"]{
         if s==known{return known.to_owned();}
     }
     "Change tabs".into()

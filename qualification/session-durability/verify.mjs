@@ -6,7 +6,7 @@ import {spawn,execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createServer} from 'node:net';
 import {createServer as createHttpServer} from 'node:http';
-import {readFileSync,existsSync,readdirSync,copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
+import {readFileSync,existsSync,readdirSync,copyFileSync,mkdirSync,writeFileSync,utimesSync} from 'node:fs';
 import {join,basename} from 'node:path';
 const root=process.env.MNTR_UPGRADE_ROOT,target=process.env.MNTR_UPGRADE_TARGET,previous=process.env.MNTR_UPGRADE_PREVIOUS,
  candidate=process.env.MNTR_UPGRADE_CANDIDATE,hash=process.env.MNTR_UPGRADE_HASH,roaming=process.env.MNTR_UPGRADE_ROAMING,cdp=process.env.MNTR_UPGRADE_CDP;
@@ -74,6 +74,17 @@ function seedRealProfile(){
  mkdirSync(roaming,{recursive:true});
  const data={version:1,checkpointGeneration:1,active:1,tabs:fixture.map((key,i)=>({url:key==='blank'?'about:blank':url(key),syncId:(i+1).toString(16).padStart(32,'0'),pinned:false})),groupSession:{version:3,groups:[],tabState:[]}};
  writeFileSync(primary,JSON.stringify(data));
+ if(production){
+   // A genuine app-owned prior generation. Current native restore must not
+   // resurrect this old variant; it is selectable only in the recovery menu.
+   const older={version:1,checkpointGeneration:0,active:1,tabs:[
+     {url:url('recovery-old-alpha'),syncId:data.tabs[1].syncId,pinned:false},
+     {url:url('recovery-old-pinned'),syncId:'00000000000000000000000000000091',pinned:true}],
+     groupSession:{version:3,groups:[{id:'recovery-legacy-group',name:'Legacy recovery fixture',color:'amber',collapsed:true}],
+       tabState:[{syncId:data.tabs[1].syncId,groupId:'recovery-legacy-group'}]}};
+   const legacy=join(roaming,'browser-session.update-generation-0.json');
+   writeFileSync(legacy,JSON.stringify(older));utimesSync(legacy,new Date('2001-01-01T00:00:00Z'),new Date('2001-01-01T00:00:00Z'));
+ }
 }
 async function seed(c){
  // Actual unmodified old release restored the normal profile from disk.
@@ -269,6 +280,34 @@ let phase='start';try{
  phase='1578 to new candidate helper waits old primary';
  let next=await forceUpgrade(c,oldNew[0],candidate,hash);c=next.chrome;let pid=next.pid;
  await assertSession(c,e);console.log('PASS fixed helper survived delayed primary exit and preserved all exact stable groups/pins/unloaded tabs.');
+ if(production){
+   phase='explicit migrated recovery choice in real Back menu';
+   const previous=await command(c,'session-recovery-list');
+   assert(previous.available);assert(previous.sessions.length<=10);
+   const legacy=previous.sessions.find(s=>s.at===Date.parse('2001-01-01T00:00:00Z')&&s.reason==='backup'&&s.tabs===2&&s.groups===1);
+   assert(legacy,'Valid older app-owned snapshot was not migrated');
+   assert(!JSON.stringify(previous).includes('example.com'),'Recovery list exposed raw history');
+   const before=await snap(c);
+   assert(!before.tabs.some(t=>t.url===url('recovery-old-alpha')||t.url===url('recovery-old-pinned')));
+   await c.locator('#back').click({button:'right'});
+   await c.getByRole('button',{name:'Recover previous sessions'}).click();
+   const rowDate=await c.evaluate(at=>new Date(at).toLocaleString(),legacy.at);
+   const row=c.locator('.navigation-history-list button').filter({hasText:rowDate});
+   await row.click();await c.getByRole('button',{name:'Recover missing tabs'}).click();
+   const recovered=await snapshotReady(c,7);await assertSession(c,e,true);
+   const olderAlpha=recovered.tabs.find(t=>t.url===url('recovery-old-alpha'));
+   assert(olderAlpha&&olderAlpha.syncId!==e.stable.alpha);
+   assert(recovered.tabs.some(t=>t.syncId==='00000000000000000000000000000091'&&t.pinned));
+   assert(recovered.groupSession.groups.some(g=>g.id==='recovery-legacy-group'&&g.collapsed));
+   assert(recovered.groupSession.tabState.some(t=>t.syncId===olderAlpha.syncId&&t.groupId==='recovery-legacy-group'));
+   assert.equal(recovered.activeId,before.activeId);
+   const stored=await until(()=>readPrimary().tabs.some(t=>t.syncId===olderAlpha.syncId),'Recovered variant did not commit');
+   assert(stored);
+   const info=await command(c,'undo-status');assert.equal(info.next,'Recover previous session');
+   await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+   await assertSession(c,e);
+   console.log('PASS actual explicit migrated recovery menu preserved five live originals, restored old colliding page/group+pin, then real Undo removed only restored additions');
+ }
  assert(readdirSync(roaming).some(f=>/^browser-session\.update-generation-\d+\.json$/.test(f)),'Expected immutable pre-update session backup');
  // Deterministic offline/stalled restored website: real loopback HTTPS
  // negotiation starts but TCP fixture withholds the TLS response. Keep
@@ -455,6 +494,7 @@ let phase='start';try{
  const archive=await command(c,'undo-status');
  assert(archive.archivedWindows.some(w=>w.pending>0&&w.actions.some(a=>a.action==='Change tab group')),'Independent secondary group Undo history was not durably archived and visible');
  console.log('PASS separate real second-window checkpoint merged and retained across primary undo; independent secondary Undo timeline archived and inspectable');
+ if(production){const choices=await command(c,'session-recovery-list');assert(choices.sessions.some(r=>r.reason==='recovered-window'&&r.tabs===1&&r.groups===1));}
  // An immediate direct reopen while the previous primary is in its final
  // close must acquire the same lease; explicit new-window launches above
  // still stay separate. No default launch is misclassified as empty.
@@ -466,5 +506,30 @@ let phase='start';try{
  assert.equal(await c.evaluate(()=>window.__minternetSecondaryWindow),false);
  await assertSession(c,e,true);
  console.log('PASS rapid direct reopen while old primary still closing retained all tabs/groups');
+ if(production){
+   phase='bounded real close/reopen archive and no protected state';
+   // Eleven genuine distinct close/reopen boundaries. Current native state
+   // remains intact; the bounded archive never accumulates more than ten.
+   for(let i=0;i<11;i++){
+     const s=await snap(c);const prior=s.tabs.find(t=>t.url===url('archive-cycle-'+(i-1)));
+     if(prior)await ok(c,'close',prior.id);
+     await ok(c,'new-background-url',url('archive-cycle-'+i));
+     await until(async()=>readPrimary().tabs.some(t=>t.url===url('archive-cycle-'+i)),'Boundary tab not saved');
+     await quit(c,pid);const next=launch(target);pid=next.pid;c=(await getChrome()).chrome;
+     await assertSession(c,e,true);
+     const list=await command(c,'session-recovery-list');assert(list.available&&list.sessions.length<=10);
+     const reopened=await snap(c);assert(reopened.tabs.some(t=>t.url===url('archive-cycle-'+i)));
+     if(i>0)assert(!reopened.tabs.some(t=>t.url===url('archive-cycle-'+(i-1))));
+   }
+   const choices=await command(c,'session-recovery-list');assert.equal(choices.sessions.length,10);
+   const ids=new Set(choices.sessions.map(r=>r.id));assert.equal(ids.size,10);
+   assert(!JSON.stringify(choices).includes('https://'));
+   const disk=readFileSync(join(roaming,'browser-session.recovery.v1.json'),'utf8');
+   assert(!disk.includes('private-not-stored')&&!disk.includes('synthetic-secret'));
+   await quit(c,pid);const next=launch(target);pid=next.pid;c=(await getChrome()).chrome;
+   const identical=await command(c,'session-recovery-list');assert.equal(identical.sessions.length,10);
+   assert(identical.sessions.every(r=>ids.has(r.id)));
+   console.log('PASS eleven real restarts bound ten distinct ordinary snapshots; identical restart dedupes; deliberately closed previous tab remains absent');
+ }
  await quit(c,pid);
 }catch(e){console.error('UPGRADE QUALIFICATION FAILED phase='+phase,e);throw e;}

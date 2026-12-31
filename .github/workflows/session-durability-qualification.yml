@@ -5,7 +5,7 @@ permissions:
   contents: read
 jobs:
   source:
-    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-')
+    if: github.event.ref_type == 'branch' && (startsWith(github.event.ref, 'qualification/session-durability-') || startsWith(github.event.ref, 'qualification/session-recovery-'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -16,7 +16,7 @@ jobs:
           node-version: '22'
       - run: node --test
   native:
-    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-')
+    if: github.event.ref_type == 'branch' && (startsWith(github.event.ref, 'qualification/session-durability-') || startsWith(github.event.ref, 'qualification/session-recovery-'))
     runs-on: windows-latest
     timeout-minutes: 55
     steps:
@@ -51,7 +51,8 @@ jobs:
           path: native/desktop/src-tauri/target/release/minternet_native.exe
           if-no-files-found: error
           retention-days: 2
-      - run: |
+      - if: startsWith(github.event.ref, 'qualification/session-durability-')
+        run: |
           & qualification/session-durability/run.ps1
       - name: Qualify permanent dynamic previous-release gate on same exact candidate
         env:

@@ -9,7 +9,7 @@ if (window.__TAURI__ && !window.minternet) {
   // Keep visible ordinary actions and metadata checkpoints in their actual
   // user order. Read-only/media operations stay independent and responsive.
   const orderedActions=new Set(['undo-ui-checkpoint','group-session-checkpoint',
-    'undo-status','undo','quit','update-install','new','new-private','new-url',
+    'undo-status','undo','session-recovery-restore','quit','update-install','new','new-private','new-url',
     'new-private-url','new-background-url','new-private-background-url','pin',
     'unpin','toggle-pin','duplicate','close','close-many','navigate','home',
     'privacy','back','forward','split-add','split-remove','split-clear']);
@@ -61,7 +61,7 @@ if (window.__TAURI__ && !window.minternet) {
           // close) must never be blocked. The journal is retained and stable
           // IDs are reconciled against live tabs. Quit/update/Undo are strict
           // and wait for the actual acknowledged group generation first.
-          const strict=name==='quit'||name==='update-install'||name==='undo'||name==='undo-status';
+          const strict=name==='quit'||name==='update-install'||name==='undo'||name==='undo-status'||name==='session-recovery-restore';
           const saved=await window.minternetGroups.flushGroupCheckpoint(strict?2000:350);
           if(!saved&&strict)return {message:'Tab groups could not be saved yet. Please retry to preserve your session.'};
         }
