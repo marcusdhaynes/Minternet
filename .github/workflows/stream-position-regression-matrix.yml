@@ -1,0 +1,78 @@
+name: Minternet exact held artifact parallel regression qualification
+on:
+  create:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  regressions:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/pip-regress-parallel-')
+    strategy:
+      fail-fast: false
+      matrix:
+        gate:
+          - 'Qualify exact built EXE actual download open and OS file-copy drag'
+          - 'Qualify actual browser sound amplifier across repeated decoded PCM, direct and embedded players'
+          - 'Require actual prior-release in-place update preservation of grouped tabs and durable Undo'
+          - 'Verify actual grouped windows survive immediate quit, native close with pending journal and forced process termination'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require exact original held artifact provenance and unchanged product sources
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $delta=@(git diff --name-only cc14e7275a505f23dae1c6e44c72e829132209ed HEAD)
+          if($delta.Count -ne 1 -or $delta[0] -ne '.github/workflows/stream-position-regression-matrix.yml'){throw 'Held source or test code differs'}
+          $a=gh api repos/marcusdhaynes/Minternet/actions/artifacts/18336458273 | ConvertFrom-Json
+          if($a.name -ne 'exact-stream-position-held-candidate' -or $a.expired -or $a.workflow_run.id -ne 52981473598 -or $a.workflow_run.head_sha -ne 'cc14e7275a505f23dae1c6e44c72e829132209ed' -or $a.digest -ne 'sha256:19706e54927907241337f0ebe7c378130a1a57c00229c82b00d28124192adb61'){throw 'Held artifact provenance mismatch'}
+      - uses: actions/download-artifact@v4
+        with:
+          name: exact-stream-position-held-candidate
+          path: native/desktop/src-tauri/target/release
+          run-id: 52981473598
+          github-token: ${{ github.token }}
+      - name: Run exact unchanged named production regression gate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROD_GATE: ${{ matrix.gate }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $dir=Join-Path $env:RUNNER_TEMP 'minternet-portable'
+          New-Item -ItemType Directory $dir | Out-Null
+          $source=(Resolve-Path 'native/desktop/src-tauri/target/release/minternet_native.exe').Path
+          $hash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+          if($hash -ne '38E1AD80DE348FE9FADC4E49F7E5BE662D0F089F1AC68207DFB0CCC57C0AC197'){throw 'Artifact EXE differs from the exact media-qualified bytes'}
+          $packaging=Join-Path (Get-Location) 'native/desktop/Minternet-Portable-x64.exe'
+          $temporary=Join-Path $dir 'Minternet-Portable-x64.exe'
+          Copy-Item $source $packaging
+          Copy-Item $source $temporary
+          foreach($copy in @($packaging,$temporary)){if((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $hash){throw 'Packaging copy differs'}}
+          Write-Host "Exact held candidate: SHA256=$hash bytes=$((Get-Item $source).Length)"
+          $lines=@(Get-Content '.github/workflows/native-windows.yml')
+          $anchor=[Array]::IndexOf($lines,('      - name: '+$env:PROD_GATE))
+          if($anchor -lt 0){throw "Missing exact production gate: $env:PROD_GATE"}
+          $start=$anchor+1
+          while($start -lt $lines.Length -and $lines[$start] -ne '        run: |'){$start++}
+          if($start -ge $lines.Length){throw 'Missing production gate body'}
+          $start++
+          $end=$start
+          while($end -lt $lines.Length -and $lines[$end].StartsWith('          ')){$end++}
+          $body=(($lines[$start..($end-1)]|ForEach-Object {$_.Substring(10)})-join [Environment]::NewLine)
+          & ([scriptblock]::Create($body))
+          Write-Host "PASS exact production gate: $env:PROD_GATE"
