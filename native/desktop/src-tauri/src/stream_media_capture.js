@@ -22,17 +22,40 @@
       for(let depth=0;doc&&depth<8;depth++){
         const win=doc.defaultView;
         if(!win||!doc.documentElement)return 0;
+        // Overflow clips only descendants that are in its containing-block
+        // chain. Fixed/floating/theater players and absolutely positioned
+        // players can legitimately paint outside a static overflow wrapper.
+        // Chromium's actual offsetParent identifies the containing block; a
+        // viewport-fixed element has no offsetParent. Resume clipping at that
+        // containing block, never exempt its hidden styles or paint bounds.
+        let escaping=false,containingBlock=null;
         for(let node=el,count=0;node&&count<100;node=node.parentElement||node.getRootNode?.()?.host,count++){
           const style=win.getComputedStyle(node);
+          if(escaping&&node===containingBlock){escaping=false;containingBlock=null;}
           // visibility is inherited but can be explicitly restored by the
           // child. Ancestor opacity/display, by contrast, hide descendants.
           const opacity=Number.parseFloat(style.opacity);
-          if(style.display==='none'||(node===el&&(style.visibility==='hidden'||style.visibility==='collapse'))||
+          if(style.display==='none'||style.contentVisibility==='hidden'||(node===el&&(style.visibility==='hidden'||style.visibility==='collapse'))||
              (Number.isFinite(opacity)&&opacity<=.01))return 0;
-          if(node!==el&&style.display!=='contents'&&typeof node.getBoundingClientRect==='function'){
+          if(node!==el&&style.display!=='contents'&&style.display!=='inline'&&typeof node.getBoundingClientRect==='function'){
             const box=node.getBoundingClientRect(),clips=v=>['hidden','clip','auto','scroll'].includes(v);
-            if(clips(style.overflowX)){left=Math.max(left,box.left);right=Math.min(right,box.right);}
-            if(clips(style.overflowY)){top=Math.max(top,box.top);bottom=Math.min(bottom,box.bottom);}
+            const paintContained=String(style.contain||'').split(/\s+/).some(v=>['paint','strict','content'].includes(v));
+            // Unlike ordinary overflow, clip-path, masking and paint
+            // containment can clip a positioned descendant even outside
+            // its containing-block chain. Never treat a clipped/hidden
+            // fixed video as a visible candidate.
+            const graphicClip=[style.clipPath,style.maskImage,style.webkitMaskImage].some(v=>v&&v!=='none')||
+              Boolean(style.clip&&style.clip!=='auto');
+            if(paintContained||graphicClip||(!escaping&&clips(style.overflowX))){left=Math.max(left,box.left);right=Math.min(right,box.right);}
+            if(paintContained||graphicClip||(!escaping&&clips(style.overflowY))){top=Math.max(top,box.top);bottom=Math.min(bottom,box.bottom);}
+          }
+          if(!escaping&&(style.position==='absolute'||style.position==='fixed')){
+            const block=node.offsetParent;
+            // Only a real HTMLElement offsetParent or a fixed viewport
+            // establishes this escape. Do not infer it for other elements.
+            if(block||style.position==='fixed'&&block===null){
+              escaping=true;containingBlock=block||null;
+            }
           }
         }
         let width=win.innerWidth||doc.documentElement.clientWidth,height=win.innerHeight||doc.documentElement.clientHeight;
@@ -96,7 +119,7 @@
         }
       }
     }
-    return [...out].filter(v=>!v.paused&&!v.ended&&v.readyState>=2&&v.videoWidth>0&&v.videoHeight>0)
+    return [...out].filter(v=>!v.paused&&!v.ended&&v.videoWidth>0&&v.videoHeight>0)
       .map(v=>({v,area:viewportArea(v)})).filter(x=>x.area>0)
       .sort((a,b)=>b.area-a.area);
   };
@@ -121,10 +144,12 @@
   };
   const allowed=v=>restriction(v)===null;
   if(operation==='probe'){
-    const playing=videos();
-    const candidate=playing.find(({v})=>allowed(v));
-    if (!candidate) return {playing:false,reason:playing.some(({v})=>restriction(v)==='restricted')?'restricted':
-      playing.length?'unavailable':'none'};
+    const visible=videos();
+    const eligible=visible.filter(({v})=>allowed(v));
+    const candidate=eligible.find(({v})=>v.readyState>=2);
+    if (!candidate) return {playing:false,reason:eligible.length?'waiting':
+      visible.some(({v})=>restriction(v)==='restricted')?'restricted':
+      visible.length?'unavailable':'none'};
     const {v:selected,area}=candidate;
     // A start in any document must be preceded by an exact one-use native
     // probe on that same document. No frame URL leaves the native bridge

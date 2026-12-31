@@ -64,9 +64,11 @@
       const candidates=Array.isArray(result?.tabs)?result.tabs:[];
       if(!candidates.length){
         const checks=result?.diagnostics||{};
-        if(checks.restricted)hint.textContent='A playing video is restricted by its player or protection policy. Stream respects that restriction.';
+        if(checks.waiting)hint.textContent='A visible video is buffering. Try Stream again after playback resumes.';
+        else if(checks.restricted)hint.textContent='A playing video is restricted by its player or protection policy. Stream respects that restriction.';
         else if(checks.unavailable)hint.textContent='A playing video does not expose compatible live capture. If its own player offers Picture in Picture, use that option.';
         else if(checks.slow)hint.textContent='Some tabs did not respond in time. Keep the desired video playing and choose Stream again.';
+        else if(checks.changed)hint.textContent='A video tab changed while being checked. Keep the video playing and choose Stream again.';
         else hint.textContent='No eligible playing video found in loaded ordinary tabs. Play a video and try again. Private, protected and unsupported players are excluded.';
         return;
       }
