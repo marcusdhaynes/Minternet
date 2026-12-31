@@ -5,6 +5,7 @@ import { chromium } from 'playwright';
 import {spawn,execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createServer} from 'node:net';
+import {createServer as createHttpServer} from 'node:http';
 import {readFileSync,existsSync,readdirSync,copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
 import {join,basename} from 'node:path';
 const root=process.env.MNTR_UPGRADE_ROOT,target=process.env.MNTR_UPGRADE_TARGET,previous=process.env.MNTR_UPGRADE_PREVIOUS,
@@ -136,6 +137,45 @@ async function assertSession(c,e,allowExtra=false){
  }
  return s;
 }
+async function localNavigationFixture(){
+ const server=createHttpServer((req,res)=>{
+   const marker=req.url==='/navigation-B'?'B':'A';
+   res.writeHead(200,{'content-type':'text/html;charset=utf-8','cache-control':'no-store'});
+   res.end('<!doctype html><html><head><title>Native navigation '+marker+'</title></head><body data-fixture="'+marker+'"><h1>Real ordinary native navigation '+marker+'</h1></body></html>');
+ });
+ await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+ const origin='http://127.0.0.1:'+server.address().port;
+ return {a:origin+'/navigation-A',b:origin+'/navigation-B',async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};
+}
+async function actualNavigation(c,stable,dest,marker,label,canForward=false){
+ let last;
+ try{
+   return await until(async()=>{
+     last=(await snap(c)).tabs.find(t=>t.syncId===stable);
+     if(last?.url!==dest||last.loading||(canForward&&!last.canForward))return null;
+     const browser=await chromium.connectOverCDP(cdp,{timeout:3000});
+     for(const page of browser.contexts().flatMap(x=>x.pages())){
+       if(page.url()===dest&&await page.evaluate(m=>document.readyState==='complete'&&document.body?.dataset.fixture===m,marker).catch(()=>false))return last;
+     }
+     return null;
+   },label,30000);
+ }catch(error){console.error('Actual synthetic native navigation snapshot',last);throw error;}
+}
+async function navigateFixture(c,fixture,expectedCount){
+ // new-url is HTTPS-only; ordinary address submission explicitly supports
+ // HTTP loopback. Use that genuine existing navigation path and prove actual
+ // document paint/state before moving through native Back/Forward, not merely
+ // the optimistic address bar URL during an in-flight network navigation.
+ await ok(c,'new');
+ await ok(c,'navigate',fixture.a);
+ const first=(await snapshotReady(c,expectedCount)).tabs.find(t=>t.url===fixture.a);assert(first);
+ await actualNavigation(c,first.syncId,fixture.a,'A','Native initial navigation missing');
+ await ok(c,'navigate',fixture.b);
+ await actualNavigation(c,first.syncId,fixture.b,'B','Native navigation B missing');
+ await ok(c,'back');await actualNavigation(c,first.syncId,fixture.a,'A','Native back missing',true);
+ await ok(c,'forward');await actualNavigation(c,first.syncId,fixture.b,'B','Native forward missing');
+ return first;
+}
 async function quit(c,pid){await c.evaluate(()=>{void window.minternet.command('quit')}).catch(()=>{});await until(()=>!live(pid),'Browser did not exit',20000);}
 async function waitInstalled(expected){await until(()=>existsSync(target)&&hashFile(target)===expected,'Exact EXE replacement did not occur',120000);}
 async function forceUpgrade(c,pid,helperPath,expected){
@@ -217,6 +257,12 @@ let phase='start';try{
    // synthetic extra tab, never actual user data.
    let actual=await snap(c);for(const extra of ordinary(actual).filter(t=>!Object.values(e.stable).includes(t.syncId)))await ok(c,'close',extra.id);
    await assertSession(c,e);
+   const baselineNavigation=await localNavigationFixture();
+   try{
+     const baselineTab=await navigateFixture(c,baselineNavigation,6);
+     await ok(c,'close',baselineTab.id);await assertSession(c,e);
+     console.log('PASS actual public 1578 baseline native Back/Forward on fully loaded ordinary loopback pages.');
+   }finally{await baselineNavigation.close();}
  }
  // Force old primary to remain running while new helper starts: the exact
  // condition that caused the reported lost groups after the old update.
@@ -315,22 +361,20 @@ let phase='start';try{
  // Native navigation remains independent: a normal open, navigate, back,
  // forward and pin each retains its pre-action ordinary snapshot.
  phase='ordinary tab open/navigation/pin durable undo';
- await ok(c,'new-url',url('navA'));
- let nav=(await snapshotReady(c,6)).tabs.find(t=>t.url===url('navA'));assert(nav);
- await ok(c,'navigate',url('navB'));
- await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.url===url('navB')),'Navigation B missing');
- await ok(c,'back');await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.url===url('navA')),'Native back missing');
- await ok(c,'forward');await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.url===url('navB')),'Native forward missing');
- await ok(c,'pin',nav.id);assert.equal((await command(c,'undo-status')).next,'Pin/unpin tab');
- await quit(c,pid);reopened=launch(target);pid=reopened.pid;c=(await getChrome()).chrome;
- assert((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.pinned);
- await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
- await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.pinned===false),'Durable pin Undo did not restore unpinned tab');
- assert.equal((await command(c,'undo-status')).next,'Navigate tab');
- await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
- await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.url===url('navA')),'Durable navigation Undo missing');
- await ok(c,'close',nav.id);await assertSession(c,e);
- console.log('PASS normal Back/Forward are not redo; existing navigation and pin Undo persisted through restart');
+ const navigation=await localNavigationFixture();
+ try{
+   const nav=await navigateFixture(c,navigation,6);
+   await ok(c,'pin',nav.id);assert.equal((await command(c,'undo-status')).next,'Pin/unpin tab');
+   await quit(c,pid);reopened=launch(target);pid=reopened.pid;c=(await getChrome(candidateVersionSuffix)).chrome;
+   assert((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.pinned);
+   await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+   await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.pinned===false),'Durable pin Undo did not restore unpinned tab');
+   assert.equal((await command(c,'undo-status')).next,'Navigate tab');
+   await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+   await actualNavigation(c,nav.syncId,navigation.a,'A','Durable navigation Undo missing');
+   await ok(c,'close',nav.id);await assertSession(c,e);
+   console.log('PASS normal Back/Forward are not redo; existing navigation and pin Undo persisted through restart and real restored page rendered');
+ }finally{await navigation.close();}
  // Actual private-tab actions must never enter the durable undo history,
  // metadata audit, banked session snapshot or update checkpoint.
  phase='protected private tab exclusion';
