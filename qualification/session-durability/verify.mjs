@@ -186,6 +186,7 @@ let phase='start';try{
    let actual=await snap(c);for(const extra of ordinary(actual).filter(t=>!Object.values(e.stable).includes(t.syncId)))await ok(c,'close',extra.id);
    await assertSession(c,e);
  }
+ if(process.env.MNTR_UPGRADE_PREVIOUS_ONLY==='1'){await quit(c,oldNew[0]);console.log('PASS exact public 1577/1578 predecessor-only diagnostic');process.exit(0);}
  // Force old primary to remain running while new helper starts: the exact
  // condition that caused the reported lost groups after the old update.
  phase='1578 to new candidate helper waits old primary';

@@ -5,7 +5,7 @@ permissions:
   contents: read
 jobs:
   source:
-    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-')
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-') && !contains(github.event.ref, 'predecessor-only')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -16,7 +16,7 @@ jobs:
           node-version: '22'
       - run: node --test
   native:
-    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-')
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-') && !contains(github.event.ref, 'predecessor-only')
     runs-on: windows-latest
     timeout-minutes: 55
     steps:
@@ -63,3 +63,17 @@ jobs:
           name: exact-session-qualified-candidate
           path: native/desktop/src-tauri/target/release/minternet_native.exe
           if-no-files-found: error
+
+  predecessor-only:
+    if: github.event.ref_type == 'branch' && contains(github.event.ref, 'qualification/session-durability-predecessor-only')
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: |
+          & qualification/session-durability/run.ps1 -PreviousOnly

@@ -1,4 +1,4 @@
-param([switch]$ProductionGate)
+param([switch]$ProductionGate,[switch]$PreviousOnly)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 if($env:RUNNER_ENVIRONMENT -ne 'github-hosted'){throw 'Disposable GitHub-hosted Windows runner only'}
@@ -14,8 +14,8 @@ $exeName='Minternet-Session-Candidate-'+[guid]::NewGuid().ToString('N')+'.exe'
 $target=Join-Path $root $exeName
 $old1577=Join-Path $root 'published-1577.exe'
 $old1578=Join-Path $root 'published-1578.exe'
-$candidate=(Resolve-Path 'native/desktop/src-tauri/target/release/minternet_native.exe').Path
-$hash=(Get-FileHash $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+$candidate=if($PreviousOnly){$old1578}else{(Resolve-Path 'native/desktop/src-tauri/target/release/minternet_native.exe').Path}
+$hash=if($PreviousOnly){'166d12e131004e744053a9cfabb7ceb9814afaf0693ca29ec7b9a68f6670e5ad'}else{(Get-FileHash $candidate -Algorithm SHA256).Hash.ToLowerInvariant()}
 $expected1577='ea9f8218b10a30a1158799e14db46f61440f71ac929bf94edef25333bd43a889'
 $expected1578='166d12e131004e744053a9cfabb7ceb9814afaf0693ca29ec7b9a68f6670e5ad'
 $policy='HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
@@ -63,6 +63,7 @@ try{
   $env:MNTR_UPGRADE_ROAMING=$roaming
   $env:MNTR_UPGRADE_CDP="http://127.0.0.1:$debugPort"
   if(!(Test-Path 'node_modules/playwright/package.json')){npm install --no-save --no-package-lock playwright@1.56.1}
+  if($PreviousOnly){$env:MNTR_UPGRADE_PREVIOUS_ONLY='1'}
   node qualification/session-durability/verify.mjs
   if($LASTEXITCODE -ne 0){throw 'Exact upgrade session verification failed'}
   "PASS exact candidate session/undo upgrade SHA256=$hash bytes=$((Get-Item $candidate).Length)" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
