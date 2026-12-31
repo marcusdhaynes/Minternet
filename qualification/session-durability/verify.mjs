@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import {spawn,execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {createServer} from 'node:http';
+import {createServer} from 'node:net';
 import {readFileSync,existsSync,readdirSync,copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
 import {join,basename} from 'node:path';
 const root=process.env.MNTR_UPGRADE_ROOT,target=process.env.MNTR_UPGRADE_TARGET,previous=process.env.MNTR_UPGRADE_PREVIOUS,
@@ -211,15 +211,20 @@ let phase='start';try{
  let next=await forceUpgrade(c,oldNew[0],candidate,hash);c=next.chrome;let pid=next.pid;
  await assertSession(c,e);console.log('PASS fixed helper survived delayed primary exit and preserved all exact stable groups/pins/unloaded tabs.');
  assert(readdirSync(roaming).some(f=>/^browser-session\.update-generation-\d+\.json$/.test(f)),'Expected immutable pre-update session backup');
- // Deterministic offline/stalled restored website: real loopback HTTP
- // retrieval starts but the fixture intentionally never sends a frame. This
+ // Deterministic offline/stalled restored website: real loopback HTTPS
+ // negotiation starts but TCP fixture withholds the TLS response. Keep
+ // normal HTTPS-only browser policy and certificate validation unchanged. This
  // must never cover trusted Back/Undo or reveal an unpainted white website
  // merely because the menu opens and closes. No renderer mocks or forced clicks.
  phase='native stalled startup curtain and trusted Undo';
- const stallServer=createServer((_request,_response)=>{/* no response until fixture cleanup */});
+ const stallSockets=new Set();
+ const stallServer=createServer(socket=>{
+   stallSockets.add(socket);socket.on('data',()=>{/* deliberately withhold TLS response */});
+   socket.on('error',()=>{});socket.on('close',()=>stallSockets.delete(socket));
+ });
  await new Promise((resolve,reject)=>{stallServer.once('error',reject);stallServer.listen(0,'127.0.0.1',resolve);});
  try{
-   const stallURL='http://127.0.0.1:'+stallServer.address().port+'/minternet-stalled-fixture';
+   const stallURL='https://127.0.0.1:'+stallServer.address().port+'/minternet-stalled-fixture';
    await ok(c,'new-url',stallURL);
    const stall=(await snapshotReady(c,6)).tabs.find(t=>t.url===stallURL);assert(stall);
    const closeAlpha=(await snap(c)).tabs.find(t=>t.syncId===e.stable.alpha);
@@ -243,7 +248,8 @@ let phase='start';try{
    assert.deepEqual(await curtain(),{visible:true,opaque:true,menuReady:true},'Closing trusted menu revealed unpainted website');
    await ok(c,'close',stall.id);await assertSession(c,e);
    console.log('PASS real stalled native restore retains opaque cover; visible user Undo worked, restored exact group/tab, and independent startup lease remained until navigation');
- }finally{stallServer.closeAllConnections();await new Promise(resolve=>stallServer.close(resolve));}
+ }finally{for(const socket of stallSockets)socket.destroy();await new Promise(resolve=>stallServer.close(resolve));}
+ if(process.env.MNTR_CURTAIN_DIAGNOSTIC_ONLY==='1'){await quit(c,pid);console.log('PASS exact Round7 deterministic curtain regression only');process.exit(0);}
  // Existing visible ordinary bookmark and group Undo paths must survive
  // real restart. Browser-wide redo is not a Minternet feature; Back/Forward
  // remain per-tab navigation, separately verified below.
