@@ -202,6 +202,8 @@ test('Stream distinguishes restrictions, unsupported capture and delayed tab res
    [{restricted:true},/restricted by its player or protection policy/],
    [{unavailable:true},/does not expose compatible live capture/],
    [{slow:true},/did not respond in time/],
+   [{waiting:true},/visible video is buffering/],
+   [{changed:true},/changed while being checked/],
    [{},/No eligible playing video found/]
  ]){
   const nodes=launchHarness(async(name,payload)=>payload.name==='stream-media-list'?{ok:true,tabs:[],diagnostics}:{ok:true});

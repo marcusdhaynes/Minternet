@@ -15,7 +15,10 @@ try {
   node tests/fixtures/generate-stream-format-fixture.cjs $movie
   $env:MINTERNET_STREAM_SMOKE_SPA = '1'
   $env:MINTERNET_STREAM_SMOKE_FILE = $movie
+  foreach ($layout in @('normal','fixed','absolute','root')) {
+  $env:MINTERNET_STREAM_SMOKE_LAYOUT = $layout
   foreach ($format in @('url','blob','mse')) {
+    if (($layout -eq 'fixed' -and $format -ne 'mse') -or ($layout -eq 'absolute' -and $format -ne 'url') -or ($layout -eq 'root' -and $format -ne 'url')) {continue}
     $env:MINTERNET_STREAM_SMOKE_FORMAT = $format
     $urlMarker = Join-Path $env:RUNNER_TEMP ('minternet-stream-format-' + [guid]::NewGuid().ToString('N'))
     $server = Start-Process node -ArgumentList @('tests/fixtures/stream-video-fixture.cjs',$urlMarker) -PassThru -WindowStyle Hidden
@@ -46,7 +49,8 @@ try {
           $cleanup -notmatch 'original source video still playing') {throw "Incorrect active SPA $format proof"}
       if ($stageLog -notmatch 'native-source-spa-cache-stale') { throw "Did not observe the actual SPA URL race for $format" }
       if ((Get-Content "$urlMarker.requests" -Raw) -notmatch 'spa-route-changed') {throw 'Missing actual same-document route change'}
-      "PASS active SPA $format (including stale address-bar model): $proof; $cleanup" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      if ($layout -ne 'normal' -and (Get-Content "$urlMarker.requests" -Raw) -notmatch 'source layout-visible') {throw 'Missing actual visible layout hit-test proof'}
+      "PASS active SPA $format $layout (including stale address-bar model): $proof; $cleanup" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
     } finally {
       if ($stages -and (Test-Path $stages)) {Write-Host "Synthetic $format stages:";Get-Content $stages -Tail 160}
       if (Test-Path "$urlMarker.requests") {Get-Content "$urlMarker.requests" -Tail 32}
@@ -57,7 +61,9 @@ try {
       Remove-Item Env:MINTERNET_STREAM_SMOKE_URL -ErrorAction SilentlyContinue
     }
   }
+  }
 } finally {
+  Remove-Item Env:MINTERNET_STREAM_SMOKE_LAYOUT -ErrorAction SilentlyContinue
   Remove-Item Env:MINTERNET_STREAM_SMOKE_SPA,Env:MINTERNET_STREAM_SMOKE_FILE,Env:MINTERNET_STREAM_SMOKE_FORMAT -ErrorAction SilentlyContinue
   Remove-Item $movie -Force -ErrorAction SilentlyContinue
 }
