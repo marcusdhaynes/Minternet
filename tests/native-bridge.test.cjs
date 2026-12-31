@@ -70,3 +70,15 @@ test('ordinary UI undo and group changes are acknowledged before later tab chang
   await Promise.all([undo,group,close,status]);
   assert.deepEqual(order,['undo-ui-checkpoint','group-session-checkpoint','close','undo-status']);
 });
+
+test('unacknowledged group journal never prevents deliberate ordinary close; quit, update and Undo stay strict',async()=>{
+  const invoked=[],timeouts=[];
+  const window={minternetGroups:{flushGroupCheckpoint:async timeout=>{timeouts.push(timeout);return false;}},
+    __TAURI__:{event:{listen:async()=>()=>{}},core:{invoke:async(_name,args)=>{invoked.push(args.name);return {ok:true};}}}};
+  vm.runInNewContext(bridge,{window,document:{documentElement:{classList:{toggle(){}}}}});
+  assert.equal((await window.minternet.command('close',7)).ok,true);
+  assert.equal((await window.minternet.command('navigate','https://example.invalid/')).ok,true);
+  for(const name of ['quit','update-install','undo','undo-status'])assert.match((await window.minternet.command(name)).message,/Tab groups could not be saved/);
+  assert.deepEqual(invoked,['close','navigate']);
+  assert.deepEqual(timeouts,[350,350,2000,2000,2000,2000]);
+});

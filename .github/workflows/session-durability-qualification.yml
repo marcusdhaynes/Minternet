@@ -58,6 +58,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           & qualification/session-durability/run.ps1 -ProductionGate
+      - name: Re-run unchanged production group close and pending-journal native failure injection
+        shell: pwsh
+        run: |
+          # Execute the exact existing production gate, not a weaker duplicate.
+          $ErrorActionPreference = 'Stop'
+          $portableDir = Join-Path $env:RUNNER_TEMP 'minternet-portable'
+          if (Test-Path $portableDir) { throw 'Unexpected pre-existing portable fixture directory' }
+          New-Item -ItemType Directory $portableDir | Out-Null
+          Copy-Item 'native/desktop/src-tauri/target/release/minternet_native.exe' (Join-Path $portableDir 'Minternet-Portable-x64.exe')
+          $lines = @(Get-Content '.github/workflows/native-windows.yml')
+          $anchor = [Array]::IndexOf($lines,'      - name: Verify actual grouped windows survive immediate quit, native close with pending journal and forced process termination')
+          if ($anchor -lt 0 -or $lines[$anchor+2] -ne '        run: |') { throw 'Production group regression gate changed unexpectedly' }
+          $start = $anchor + 3
+          $end = $start
+          while ($end -lt $lines.Length -and $lines[$end].StartsWith('          ')) { $end++ }
+          $body = (($lines[$start..($end-1)] | ForEach-Object { $_.Substring(10) }) -join [Environment]::NewLine)
+          if ($body -notmatch "native-close" -or $body -notmatch "forced" -or $body -notmatch "Wait-GroupProof") { throw 'Production group gate incomplete' }
+          try { & ([scriptblock]::Create($body)) } finally { Remove-Item $portableDir -Recurse -Force }
       - uses: actions/upload-artifact@v4
         with:
           name: exact-session-qualified-candidate

@@ -50,4 +50,7 @@ test('native undo gate always verifies real previous portable before normal rele
  assert.match(fixture,/Actual trusted Undo is obstructed by stalled startup curtain/);
  assert.match(fixture,/Closing trusted menu revealed unpainted website/);
  assert.match(fixture,/Native forward missing/);
+ const qualification=read('.github/workflows/session-durability-qualification.yml');
+ assert.match(qualification,/Re-run unchanged production group close and pending-journal native failure injection/);
+ assert.match(qualification,/\[scriptblock\]::Create\(\$body\)/);
 });

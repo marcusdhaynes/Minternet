@@ -56,9 +56,14 @@ if (window.__TAURI__ && !window.minternet) {
     command:async (name,value)=>{
       try {
         if(orderedActions.has(name)&&name!=='group-session-checkpoint'&&window.minternetGroups?.flushGroupCheckpoint){
-          if(!await window.minternetGroups.flushGroupCheckpoint()){
-            return {message:'Tab groups could not be saved yet. Please retry to preserve your session.'};
-          }
+          // While a local group journal is pending because disk/IPC is
+          // contended, ordinary browser actions (especially intentional tab
+          // close) must never be blocked. The journal is retained and stable
+          // IDs are reconciled against live tabs. Quit/update/Undo are strict
+          // and wait for the actual acknowledged group generation first.
+          const strict=name==='quit'||name==='update-install'||name==='undo'||name==='undo-status';
+          const saved=await window.minternetGroups.flushGroupCheckpoint(strict?2000:350);
+          if(!saved&&strict)return {message:'Tab groups could not be saved yet. Please retry to preserve your session.'};
         }
         // Search choice is transported with each navigation, avoiding a race
         // between restoring preferences and the first typed query.

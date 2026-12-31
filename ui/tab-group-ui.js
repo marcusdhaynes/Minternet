@@ -137,12 +137,12 @@
       if(queuedGroupCommits.length&&queuedGroupCommits[0]!==entry)void commitGroups();
     }
   }
-  async function flushGroupCheckpoint(){
+  async function flushGroupCheckpoint(timeoutMs=2000){
     if(!window.__TAURI__)return true;
     // The normal Quit/Update controls wait for the newest group commit.
     // A bounded retry keeps failed storage writes from silently reporting
     // success; ordinary browsing remains available for a retry.
-    const deadline=Date.now()+2000;
+    const deadline=Date.now()+Math.max(0,Math.min(2000,Number(timeoutMs)||0));
     while(groupCommitInFlight||queuedGroupCommits.length){
       if(!groupCommitInFlight)void commitGroups();
       if(Date.now()>=deadline)return false;
