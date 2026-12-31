@@ -1,0 +1,55 @@
+name: Minternet exact held artifact session upgrade replay
+on:
+  create:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  session:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/pip-session-replay-')
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require exact original media-qualified artifact and unchanged product sources
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $delta=@(git diff --name-only cc14e7275a505f23dae1c6e44c72e829132209ed HEAD)
+          if($delta.Count -ne 1 -or $delta[0] -ne '.github/workflows/stream-position-session-replay.yml'){throw 'Held source or test code differs'}
+          $a=gh api repos/marcusdhaynes/Minternet/actions/artifacts/18336458273 | ConvertFrom-Json
+          if($a.name -ne 'exact-stream-position-held-candidate' -or $a.expired -or $a.workflow_run.id -ne 52981473598 -or $a.workflow_run.head_sha -ne 'cc14e7275a505f23dae1c6e44c72e829132209ed' -or $a.digest -ne 'sha256:19706e54927907241337f0ebe7c378130a1a57c00229c82b00d28124192adb61'){throw 'Held artifact provenance mismatch'}
+      - uses: actions/download-artifact@v4
+        with:
+          name: exact-stream-position-held-candidate
+          path: native/desktop/src-tauri/target/release
+          run-id: 52981473598
+          github-token: ${{ github.token }}
+      - name: Run exact prior-release upgrade production gate on actual compiled candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MNTR_UPGRADE_CANDIDATE_SHA: 'cc14e7275a505f23dae1c6e44c72e829132209ed'
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $source=(Resolve-Path 'native/desktop/src-tauri/target/release/minternet_native.exe').Path
+          $hash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+          if($hash -ne '38E1AD80DE348FE9FADC4E49F7E5BE662D0F089F1AC68207DFB0CCC57C0AC197'){throw 'Artifact EXE differs from exact media-qualified bytes'}
+          Write-Host "Exact held candidate SHA256=$hash bytes=$((Get-Item $source).Length); enforced app version suffix gcc14e727"
+          # The existing fixture expressly accepts the original compiled
+          # candidate SHA for immutable artifact replays, without changing its
+          # native app-version, file hash, process identity or session checks.
+          & qualification/session-durability/run.ps1 -ProductionGate
