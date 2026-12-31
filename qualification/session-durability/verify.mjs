@@ -5,7 +5,7 @@ import { chromium } from 'playwright';
 import {spawn,execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync,existsSync,readdirSync,copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {join,basename} from 'node:path';
 const root=process.env.MNTR_UPGRADE_ROOT,target=process.env.MNTR_UPGRADE_TARGET,previous=process.env.MNTR_UPGRADE_PREVIOUS,
  candidate=process.env.MNTR_UPGRADE_CANDIDATE,hash=process.env.MNTR_UPGRADE_HASH,roaming=process.env.MNTR_UPGRADE_ROAMING,cdp=process.env.MNTR_UPGRADE_CDP;
 assert(root&&target&&previous&&candidate&&hash&&roaming&&/^http:\/\/127\.0\.0\.1:\d+$/.test(cdp));
@@ -19,7 +19,21 @@ const readPrimary=()=>JSON.parse(readFileSync(primary,'utf8'));
 const live=pid=>{try{process.kill(pid,0);return true;}catch{return false;}};
 async function until(fn,desc,ms=45000){let error;const stop=Date.now()+ms;while(Date.now()<stop){try{const value=await fn();if(value)return value;}catch(e){error=e;}await delay(250);}throw Error(desc+(error?': '+error.message:''));}
 function launch(path,args=[]){const p=spawn(path,args,{windowsHide:false,stdio:'ignore'});assert(p.pid);return p;}
-function targetPids(){const q=target.replaceAll("'","''");let v=execFileSync('pwsh',['-NoProfile','-Command',`Get-CimInstance Win32_Process | Where-Object {$_.ExecutablePath -eq '${q}'} | ForEach-Object { $_.ProcessId }`],{encoding:'utf8',timeout:15000});return v.trim().split(/\s+/).filter(Boolean).map(Number);}
+function targetPids(){
+ // The normal EXE is given a random unique basename. Win32_Process may
+ // report the expanded profile directory while TEMP uses DOS 8.3 aliases.
+ // Use exact basename (unique to this qualification) instead of comparing
+ // un-normalized paths, and still check the actual EXE hash/version/owner.
+ const name=basename(target,'.exe');assert(/^Minternet-Session-Candidate-[0-9a-f]{32}$/.test(name));
+ const output=execFileSync('pwsh',['-NoProfile','-Command',`Get-Process -Name '${name}' -ErrorAction SilentlyContinue | ForEach-Object { [PSCustomObject]@{Id=$_.Id;Path=$_.Path} } | ConvertTo-Json -Compress`],{encoding:'utf8',timeout:15000}).trim();
+ if(!output)return [];
+ const parsed=JSON.parse(output),rows=Array.isArray(parsed)?parsed:[parsed];
+ return rows.filter(o=>Number.isSafeInteger(o.Id)&&o.Id>0&&live(o.Id)&&(!o.Path||(basename(o.Path).toLowerCase()===basename(target).toLowerCase()&&hashFile(o.Path)===hashFile(target)))).map(o=>o.Id);
+}
+async function uniqueTargetPid(){
+ let ids=[];
+ return await until(()=>{ids=targetPids();return ids.length===1?ids[0]:null;},'Expected one live exact random-name browser process, saw '+ids.length,25000);
+}
 async function getChrome(){
  for(let i=0;i<80;i++){
   try{
@@ -114,10 +128,10 @@ async function forceUpgrade(c,pid,helperPath,expected){
  await quit(c,pid);await waitInstalled(expected);
  const status=await until(()=>h.exitCode!==null?h:null,'Update helper did not finish',90000);assert.equal(status.exitCode,0);
  const result=await getChrome();
- const freshPids=targetPids();assert.equal(freshPids.length,1,'One relaunched native process expected');
- const disk=await until(()=>{if(!existsSync(primary))return null;const s=readPrimary();return s.windowPid===freshPids[0]?s:null;},'Relaunched app failed to become session primary',20000);
+ const freshPid=await uniqueTargetPid();
+ const disk=await until(()=>{if(!existsSync(primary))return null;const s=readPrimary();return s.windowPid===freshPid?s:null;},'Relaunched app failed to become session primary',20000);
  assert(disk.tabs.length>0,'Relaunched primary wrote blank session');
- return {...result,pid:freshPids[0]};
+ return {...result,pid:freshPid};
 }
 let phase='start';try{
  assert.equal(hashFile(target),old1577);seedRealProfile();let old=launch(target),c=(await getChrome()).chrome;phase='seed exact previous released browser';
@@ -131,7 +145,7 @@ let phase='start';try{
    const update=await c.evaluate(()=>window.minternet.command('update-install'));assert(update?.started===true,JSON.stringify(update));
    await waitInstalled(old1578);await until(()=>!live(old.pid),'Old released app did not exit',20000);await delay(2000);
    c=(await getChrome()).chrome;assert.match((await command(c,'app-version')).version,/1578-g17a85675/);
-   oldNew=targetPids();assert.equal(oldNew.length,1);
+   oldNew=[await uniqueTargetPid()];
    const post=await snap(c);
    const intact=Object.values(e.stable).every(id=>ordinary(post).some(t=>t.syncId===id));
    if(!intact){
@@ -141,7 +155,31 @@ let phase='start';try{
      console.log('REPRODUCED old update launch as empty secondary; primary still retains all original tabs/groups',shards.length);
      await quit(c,oldNew[0]);old=launch(target);c=(await getChrome()).chrome;oldNew=[old.pid];
      await assertSession(c,e,true);
-   }else console.log('Old updater race did not occur this run; actual released 1577→1578 retained session.');
+   }else {
+     console.log('Old updater race did not occur naturally; actual released 1577→1578 retained session.');
+     // Reproduce precisely the old helper's premature new-process handoff:
+     // launch the same exact public release with its real confirmation flag
+     // before the current primary releases the lease. Do not modify profiles
+     // or fake process locks. Old code falsely acknowledges secondary startup.
+     phase='controlled old updater launch before primary exit';
+     const markerDir=join(root,'old-lock-race');mkdirSync(markerDir);const marker=join(markerDir,'startup-confirmed');
+     const premature=launch(target,['--minternet-update-confirm',marker]);
+     const secondaryChrome=await until(async()=>{
+       const b=await chromium.connectOverCDP(cdp,{timeout:3000});
+       for(const p of b.contexts().flatMap(x=>x.pages()))if(await p.evaluate(()=>window.__minternetSecondaryWindow===true&&!!window.minternetGroups).catch(()=>false))return p;
+       return null;
+     },'Old premature startup did not create isolated secondary chrome',30000);
+     await until(()=>existsSync(marker),'Old startup did not incorrectly acknowledge secondary',30000);
+     const sec=await snap(secondaryChrome),saved=readPrimary();
+     assert(!Object.values(e.stable).some(id=>ordinary(sec).some(t=>t.syncId===id)),'Unexpected secondary original tab');
+     assert(Object.values(e.stable).every(id=>saved.tabs.some(t=>t.syncId===id)),'Controlled old launch damaged primary checkpoint');
+     assert.equal(saved.groupSession.groups.length,2);
+     assert.equal(saved.windowPid,oldNew[0]);
+     console.log('REPRODUCED old update-confirm launch acknowledges EMPTY secondary while actual old primary still owns lease; every original tab/group is intact on disk.');
+     await quit(secondaryChrome,premature.pid);
+     await quit(c,oldNew[0]);old=launch(target);c=(await getChrome()).chrome;oldNew=[old.pid];
+     await assertSession(c,e,true);
+   }
    // A new blank secondary HOME record may be recovered after the old race.
    // Keep every expected original identity and explicitly close only this
    // synthetic extra tab, never actual user data.

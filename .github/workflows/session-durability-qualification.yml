@@ -45,6 +45,12 @@ jobs:
         env:
           MINTERNET_BUILD_RUN_ID: ${{ github.run_number }}
           MINTERNET_BUILD_SHA: ${{ github.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-session-candidate-unqualified
+          path: native/desktop/src-tauri/target/release/minternet_native.exe
+          if-no-files-found: error
+          retention-days: 2
       - run: |
           & qualification/session-durability/run.ps1
       - name: Qualify permanent dynamic previous-release gate on same exact candidate

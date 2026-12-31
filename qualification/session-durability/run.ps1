@@ -67,14 +67,26 @@ try{
   if($LASTEXITCODE -ne 0){throw 'Exact upgrade session verification failed'}
   "PASS exact candidate session/undo upgrade SHA256=$hash bytes=$((Get-Item $candidate).Length)" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 } finally {
-  Get-CimInstance Win32_Process | Where-Object {
-    ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) -or
-    ($_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -like "*$profile*") -or
-    ($_.CommandLine -like "*--minternet-apply-update*" -and $_.CommandLine -like "*$target*")
-  } | ForEach-Object {Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue}
-  Start-Sleep -Seconds 1
+  # Use only the qualification's unique executable basename and temp root
+  # GUID: Windows process paths can report long names instead of TEMP aliases.
+  $rootLeaf=Split-Path $root -Leaf
+  for($i=0;$i -lt 5;$i++){
+    Get-Process -Name ([System.IO.Path]::GetFileNameWithoutExtension($exeName)) -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process | Where-Object {
+      ($_.ExecutablePath -and $_.ExecutablePath -like "*$rootLeaf*") -or
+      ($_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -like "*$rootLeaf*") -or
+      ($_.Name -eq 'verified-update-helper.exe' -and $_.CommandLine -like "*$exeName*")
+    } | ForEach-Object {Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue}
+    Start-Sleep -Milliseconds 700
+  }
   Remove-ItemProperty -Path $policy -Name $exeName -ErrorAction SilentlyContinue
   if(!$policyExisted -and (Test-Path $policy) -and (Get-Item $policy).GetValueNames().Length -eq 0){Remove-Item $policy -ErrorAction SilentlyContinue}
   foreach($key in @('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','WEBVIEW2_USER_DATA_FOLDER','MNTR_UPGRADE_ROOT','MNTR_UPGRADE_TARGET','MNTR_UPGRADE_PREVIOUS','MNTR_UPGRADE_CANDIDATE','MNTR_UPGRADE_HASH','MNTR_UPGRADE_ROAMING','MNTR_UPGRADE_CDP','MNTR_UPGRADE_PRODUCTION','MNTR_UPGRADE_START_SHA','MNTR_UPGRADE_START_TAG')){Remove-Item "Env:$key" -ErrorAction SilentlyContinue}
-  foreach($dir in @($root,$local,$roaming)){if(Test-Path -LiteralPath $dir){Remove-Item $dir -Recurse -Force}}
+  foreach($dir in @($root,$local,$roaming)){
+    for($i=0;$i -lt 10 -and (Test-Path -LiteralPath $dir);$i++){
+      Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 500
+    }
+    if(Test-Path -LiteralPath $dir){throw 'Synthetic runner cleanup did not finish; refuse reuse'}
+  }
 }
