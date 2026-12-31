@@ -3,22 +3,24 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  create:
 permissions:
-  # write is scoped to THIS Android workflow only, solely so the verified
-  # signed APK can be published to the permanent android-latest release.
-  contents: write
+  contents: read
 concurrency:
-  # Android-only queue: a newer push cancels a stale in-progress Android
-  # build so old runs can never block or publish over newer ones. Other
-  # platform workflows use their own groups and are unaffected.
+  # Never cancel a pointer promotion between its staged asset renames.
+  # Android-only queue; verified predecessor monotonicity prevents downgrade.
   group: native-android-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   build-android:
+    if: github.event_name != 'create' || (github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/android-publisher-'))
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -30,6 +32,7 @@ jobs:
         run: |
           bash native/android/scripts/test-update-policy.sh
           bash native/android/scripts/test-update-reservation.sh
+          bash native/android/scripts/test-android-release-publisher.sh
       - name: Generate Android Jade Rabbit Icons
         run: |
           python -m pip install --disable-pip-version-check --quiet pillow
@@ -111,109 +114,91 @@ jobs:
           path: release/android/Minternet-Android.apk
           if-no-files-found: error
           retention-days: 90
-      - name: Publish verified APK to permanent android-latest release
-        if: github.ref == 'refs/heads/main'
+  qualify-signed-android:
+    needs: build-android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { api: 34, image: default }
+          - { api: 36, image: google_apis }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: minternet-android-signed-apk-${{ github.sha }}
+          path: release/android
+      - name: Resolve exact current immutable signed predecessor and verify candidate
         env:
           GH_TOKEN: ${{ github.token }}
           MINTERNET_ANDROID_CERT_SHA256: ${{ vars.MINTERNET_ANDROID_CERT_SHA256 }}
         run: |
           set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/cmdline-tools/16.0/bin:$PATH"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "build-tools;35.0.0" "platform-tools"
+          source native/android/scripts/android-release-identity.sh
+          android_read_predecessor qualified/current
           apk=release/android/Minternet-Android.apk
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          new_code="$MINTERNET_ANDROID_VERSION_CODE"
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          latest=false
-          equal=false
-          manifest=minternet-android-update.json
-          # Fail closed except on an explicit 404 for a not-yet-created release.
-          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/android-latest" > "$tmp/latest.json" 2> "$tmp/api.err"; then
-            latest=true
-            jq -e '.assets | type == "array"' "$tmp/latest.json" >/dev/null
-            gh release download android-latest --repo "$GITHUB_REPOSITORY" --pattern Minternet-Android.apk --dir "$tmp/current"
-            prev_code=$("$tools/aapt" dump badging "$tmp/current/Minternet-Android.apk" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n1)
-            [[ "$prev_code" =~ ^[0-9]+$ ]] || { echo "::error::Unreadable published Android versionCode."; exit 1; }
-            if [[ "$prev_code" -gt "$new_code" ]]; then
-              echo "Keeping newer Android version $prev_code." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            if jq -e --arg name "$manifest" 'any(.assets[]; .name == $name)' "$tmp/latest.json" >/dev/null; then
-              gh release download android-latest --repo "$GITHUB_REPOSITORY" --pattern "$manifest" --dir "$tmp/current"
-              feed_code=$(jq -er '.versionCode | select(type == "number" and . == floor and . >= 100000000 and . <= 2100000000)' "$tmp/current/$manifest")
-              if [[ "$feed_code" -gt "$new_code" ]]; then
-                echo "Keeping newer Android feed version $feed_code." >> "$GITHUB_STEP_SUMMARY"
-                exit 0
-              fi
-              if [[ "$feed_code" -eq "$new_code" && "$prev_code" -lt "$new_code" ]]; then
-                echo "::error::Android APK and feed disagree at the requested version."
-                exit 1
-              fi
-            fi
-            if [[ "$prev_code" -eq "$new_code" ]]; then
-              equal=true
-              cmp "$apk" "$tmp/current/Minternet-Android.apk" || { echo "::error::Equal Android version has conflicting APK bytes."; exit 1; }
-            fi
-          elif ! grep -Fq '(HTTP 404)' "$tmp/api.err"; then
-            cat "$tmp/api.err" >&2
-            exit 1
+          code=$((100000000 + GITHUB_RUN_NUMBER))
+          baseline=$(jq -r .versionCode qualified/current/minternet-android-update.json)
+          test "$baseline" -le "$code"
+          if [[ "$baseline" == "$code" ]]; then
+            cmp "$apk" qualified/current/immutable/Minternet-Android.apk
           fi
-          (cd release/android && sha256sum Minternet-Android.apk > SHA256SUMS.txt)
-          tag="android-$new_code"
-          # Publish the versioned asset before exposing a pointer. A retry must
-          # verify an existing immutable asset instead of replacing it.
-          if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$tmp/version.json" 2> "$tmp/api.err"; then
-            if [[ "$equal" == true ]] || ! grep -Fq '(HTTP 404)' "$tmp/api.err"; then
-              cat "$tmp/api.err" >&2
-              exit 1
-            fi
-            gh release create "$tag" "$apk" release/android/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" --title "Minternet Android $new_code" --latest=false \
-              --notes "Signed Android distribution for $GITHUB_SHA."
-          fi
-          immutable_dir="$tmp/immutable"
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern Minternet-Android.apk --dir "$immutable_dir"
-          cmp "$apk" "$immutable_dir/Minternet-Android.apk"
-          jq -nc --arg packageName app.minternet.browser --arg tag "$tag" \
-            --argjson versionCode "$new_code" --argjson size "$(stat -c%s "$apk")" \
-            --arg sha256 "$(sha256sum "$apk" | cut -d ' ' -f 1)" \
-            '{packageName:$packageName,tag:$tag,versionCode:$versionCode,size:$size,sha256:$sha256}' \
-            > release/android/minternet-android-update.json
-          if [[ "$equal" == true ]]; then
-            if [[ -f "$tmp/current/$manifest" ]]; then
-              jq -cS . "$tmp/current/$manifest" > "$tmp/published.json"
-              jq -cS . "release/android/$manifest" > "$tmp/expected.json"
-              cmp "$tmp/published.json" "$tmp/expected.json" || { echo "::error::Equal Android version has conflicting manifest."; exit 1; }
-            else
-              # Equal-version recovery is limited to a missing pointer. No clobber.
-              gh release upload android-latest "release/android/$manifest" --repo "$GITHUB_REPOSITORY"
-            fi
-            echo "Verified byte-identical Android version $new_code; no APK replaced." >> "$GITHUB_STEP_SUMMARY"
+          android_verify_apk "$apk" "$code" "$(sha256sum "$apk"|cut -d ' ' -f 1)" "$(stat -c%s "$apk")"
+          echo "BASELINE=$baseline" >> "$GITHUB_ENV"
+          echo "TARGET=$code" >> "$GITHUB_ENV"
+          echo "Candidate exact SHA256 $(sha256sum "$apk"|cut -d ' ' -f 1), predecessor $baseline" >> "$GITHUB_STEP_SUMMARY"
+      - name: Enable KVM for actual signed same-package install and upgrade
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-minternet-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Actual predecessor install, same-signer replacement and retained data before publishing
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.image }}
+          arch: x86_64
+          profile: pixel_6
+          script: bash native/android/scripts/qualify-signed-candidate.sh
+  publish-android:
+    # Isolated branch runs build and qualify signed candidate only. Publishing
+    # requires current approved main and both real Android version gates.
+    if: github.ref == 'refs/heads/main' && github.event_name != 'create'
+    needs: [build-android, qualify-signed-android]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: minternet-android-signed-apk-${{ github.sha }}
+          path: release/android
+      - name: Verify current main and publish exact checked immutable Android APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINTERNET_ANDROID_CERT_SHA256: ${{ vars.MINTERNET_ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo 'Keeping current Android feed: a newer main source exists.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          notes_file="$tmp/release-notes.txt"
-          {
-            echo "Minternet for Android — permanent verified distribution APK."
-            echo ""
-            echo "- Direct download (always the newest verified build): https://github.com/$GITHUB_REPOSITORY/releases/download/android-latest/Minternet-Android.apk"
-            echo "- Application ID: app.minternet.browser"
-            echo "- versionCode: $new_code"
-            echo "- Source commit: $GITHUB_SHA"
-            echo "- Signing certificate SHA-256: $MINTERNET_ANDROID_CERT_SHA256"
-            echo "- Successful build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            echo ""
-            echo "Every build published here uses the same permanent signing identity, so updates install in place and preserve app data. Installs signed with the old ephemeral debug keys (all builds before this release) cannot update in place to this signing identity; see native/android/MIGRATION.md for the one-time migration."
-          } > "$notes_file"
-          if [[ "$latest" == true ]]; then
-            gh release upload android-latest release/android/Minternet-Android.apk release/android/SHA256SUMS.txt \
-              --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit android-latest --repo "$GITHUB_REPOSITORY" \
-              --title "Minternet for Android — latest verified APK" --notes-file "$notes_file" --latest=false
-          else
-            gh release create android-latest release/android/Minternet-Android.apk release/android/SHA256SUMS.txt \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Minternet for Android — latest verified APK" --notes-file "$notes_file" --latest=false
-          fi
-          # New feed readers see only fully published immutable binaries.
-          gh release upload android-latest release/android/minternet-android-update.json \
-            --repo "$GITHUB_REPOSITORY" --clobber
-          echo "Published android-latest at versionCode $new_code" >> "$GITHUB_STEP_SUMMARY"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/cmdline-tools/16.0/bin:$PATH"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "build-tools;35.0.0"
+          export MINTERNET_ANDROID_VERSION_CODE=$((100000000 + GITHUB_RUN_NUMBER))
+          bash native/android/scripts/publish-android-release.sh

@@ -3,14 +3,19 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  create:
 permissions:
   contents: read
 jobs:
   smoke:
+    if: github.event_name != 'create' || (github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/android-publisher-'))
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
