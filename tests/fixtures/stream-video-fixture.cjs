@@ -43,13 +43,16 @@ let requests=0;
 const embedded=process.env.MINTERNET_STREAM_SMOKE_EMBEDDED==='1';
 const spa=process.env.MINTERNET_STREAM_SMOKE_SPA==='1';
 const format=process.env.MINTERNET_STREAM_SMOKE_FORMAT;
+const layout=process.env.MINTERNET_STREAM_SMOKE_LAYOUT||'normal';
+if(!['normal','fixed','absolute'].includes(layout))throw Error('Unknown finite media fixture layout');
 const finite=spa&&['url','mse','blob'].includes(format);
 const bytes=finite?fs.readFileSync(process.env.MINTERNET_STREAM_SMOKE_FILE):null;
 if(finite&&embedded)throw Error('Separate active-document format fixture required');
 const finiteHtml=finite?`<!doctype html><title>Minternet synthetic finite SPA player</title>
-<style>body{margin:0;background:#222} #shell{position:relative;width:720px;height:440px;overflow:hidden}
-#source{display:block;position:absolute;width:640px;height:360px;left:0;top:0}</style>
-<div id="shell"><video id="source" muted autoplay playsinline controls></video></div>
+<style>body{margin:0;background:#222} #host{position:relative;width:720px;height:440px}
+#shell{position:${layout==='normal'?'relative':'static'};width:${layout==='normal'?720:1}px;height:${layout==='normal'?440:1}px;overflow:hidden}
+#source{display:block;position:${layout==='fixed'?'fixed':'absolute'};width:640px;height:360px;left:0;top:0}</style>
+<div id="host"><div id="shell"><video id="source" muted autoplay playsinline controls></video></div></div>
 <script>
 const video=document.getElementById('source'), mode=${JSON.stringify(format)};
 function stage(name){try{navigator.sendBeacon('/stage/'+name,'');}catch{}}
@@ -81,13 +84,19 @@ video.addEventListener('playing',()=>stage('playing'));
    }
  }
  await video.play();stage('play-resolved');
+ if(${JSON.stringify(layout)}!=='normal'){
+   await new Promise(requestAnimationFrame);
+   const box=video.getBoundingClientRect();
+   const hit=document.elementFromPoint(Math.min(innerWidth-2,box.left+box.width/2),Math.min(innerHeight-2,box.top+box.height/2));
+   stage(hit===video&&!video.paused&&video.readyState>=2?'layout-visible':'layout-not-visible');
+ }
 })().catch(()=>stage('play-rejected'));
 </script>`:null;
 let frameUrl=null;
 const server=http.createServer((req,res)=>{
   if(req.method==='POST'&&req.url?.startsWith('/stage/')){
     const name=req.url.slice(7);
-    const allowed=['script-started','script-error','metadata-ready','playing','source-hidden','source-visible','audio-running','audio-suspended','play-resolved','play-rejected','spa-route-changed'];
+    const allowed=['script-started','script-error','metadata-ready','playing','source-hidden','source-visible','audio-running','audio-suspended','play-resolved','play-rejected','spa-route-changed','layout-visible','layout-not-visible'];
     if(allowed.includes(name)&&requests++<32)fs.appendFileSync(marker+'.requests','source '+name+'\n');
     res.writeHead(204);return res.end();
   }

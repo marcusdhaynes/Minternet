@@ -142,6 +142,24 @@ test('visible screen area selects the displayed player rather than a hidden or h
  assert.ok(h.request('start').error);assert.equal(h.request('probe').playing,false);
 });
 
+test('a truly visible fixed or absolute player is not clipped by a static overflow wrapper',()=>{
+ const h=harness(),style={display:'block',visibility:'visible',opacity:'1'};
+ const host={testStyle:{...style,position:'relative'},getBoundingClientRect:()=>({left:0,top:0,right:800,bottom:600})};
+ const wrapper={testStyle:{...style,overflowX:'hidden',overflowY:'hidden',position:'static'},parentElement:host,
+   getBoundingClientRect:()=>({left:0,top:0,right:1,bottom:1})};
+ h.video.parentElement=wrapper;
+ h.video.testStyle={...style,position:'fixed'};h.video.offsetParent=null;
+ assert.equal(h.request('probe').area,320*180);
+ h.video.testStyle.position='absolute';h.video.offsetParent=host;
+ assert.equal(h.request('probe').area,320*180);
+ // If clipping is on the actual containing block, the player is hidden.
+ h.video.offsetParent=wrapper;assert.equal(h.request('probe').playing,false);
+ h.video.testStyle.position='fixed';h.video.offsetParent=null;
+ wrapper.testStyle.opacity='0';assert.equal(h.request('probe').playing,false);
+ wrapper.testStyle.opacity='1';wrapper.testStyle.display='none';assert.equal(h.request('probe').playing,false);
+ wrapper.testStyle.display='block';h.video.disablePictureInPicture=true;
+ assert.equal(h.request('probe').reason,'restricted');
+});
 test('playing restriction and unavailable-capture diagnostics do not silently list blocked or paused video',()=>{
  const h=harness();
  h.video.mediaKeys={};assert.equal(h.request('probe').reason,'restricted');
@@ -150,7 +168,9 @@ test('playing restriction and unavailable-capture diagnostics do not silently li
  assert.equal(h.request('probe').reason,'restricted');
  h.video.ownerDocument.featurePolicy={allowsFeature:()=>true};h.video.captureStream=undefined;
  assert.equal(h.request('probe').reason,'unavailable');
- h.video.paused=true;assert.equal(h.request('probe').reason,'none');
+ h.video.captureStream=()=>({});h.video.readyState=1;
+ assert.equal(h.request('probe').reason,'waiting');
+ h.video.readyState=4;h.video.paused=true;assert.equal(h.request('probe').reason,'none');
 });
 test('native SPA discovery is bound to actual URL and rechecks the ordinary tab and selected document',()=>{
  const source=read('native/desktop/src-tauri/src/stream_media.rs');

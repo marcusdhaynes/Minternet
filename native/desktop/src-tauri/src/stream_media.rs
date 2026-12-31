@@ -67,14 +67,26 @@ fn visible_area(v:&Value)->u64{
     v.get("area").and_then(Value::as_u64).filter(|a|*a>0&&*a<=16384u64*16384).unwrap_or(0)
 }
 #[derive(Default)]
-struct Discovery {restricted:bool,unavailable:bool,slow:bool}
+struct Discovery {restricted:bool,unavailable:bool,slow:bool,waiting:bool,changed:bool}
 impl Discovery {
     fn note(&mut self,v:&Value){
         match v.get("reason").and_then(Value::as_str){
             Some("restricted")=>self.restricted=true,
             Some("unavailable")=>self.unavailable=true,
+            Some("waiting")=>self.waiting=true,
             _=>{}
         }
+    }
+    fn note_error(&mut self,error:&str){
+        if error=="Source video did not respond."{self.slow=true;}else{self.changed=true;}
+    }
+    fn no_source_message(&self)->&'static str{
+        if self.waiting{"The selected video is buffering; try Stream again after playback resumes."}
+        else if self.restricted{"The selected video is restricted by its player or protection policy."}
+        else if self.unavailable{"The selected video does not expose compatible live capture."}
+        else if self.slow{"The selected tab did not respond in time; try Stream again."}
+        else if self.changed{"The selected video document changed; choose Stream again."}
+        else{"No supported playing video found in this tab or its embedded frames."}
     }
 }
 fn frame_choice_with_status(rx:mpsc::Receiver<stream_frames::Reply>,deadline:std::time::Instant,status:&mut Discovery)->Option<(stream_frames::FrameRef,u64)>{
@@ -98,6 +110,7 @@ fn frame_choice_with_status(rx:mpsc::Receiver<stream_frames::Reply>,deadline:std
     }
     best
 }
+#[cfg(test)]
 fn frame_choice(rx:mpsc::Receiver<stream_frames::Reply>,deadline:std::time::Instant)->Option<(stream_frames::FrameRef,u64)>{
     frame_choice_with_status(rx,deadline,&mut Discovery::default())
 }
@@ -229,7 +242,7 @@ pub(super) fn list(app:&AppHandle)->Result<Value,String>{
     let ids={
         let state=app.state::<Mutex<Browser>>();
         let b=state.lock().map_err(|e|e.to_string())?;
-        let mut tabs=b.tabs.iter().filter(|t|!t.private&&!t.tor&&t.secret_id.is_none()&&t.view.is_some())
+        let mut tabs=b.tabs.iter().filter(|t|!t.private&&!t.tor&&t.secret_id.is_none()&&t.view.is_some()&&t.url!=super::HOME)
             .map(|t|(t.id,t.title.chars().take(160).collect::<String>())).collect::<Vec<_>>();
         tabs.sort_by_key(|t|t.0!=b.active_id);tabs.truncate(64);tabs
     };
@@ -241,8 +254,8 @@ pub(super) fn list(app:&AppHandle)->Result<Value,String>{
     // sites can host many advertisement or utility frames; dispatching those
     // before their ordinary player made the active player miss the deadline.
     for (id,title) in ids{
-        let Ok(s)=selected_source(app,id) else{continue;};
-        let Ok(view)=checked_view(app,&s) else{continue;};
+        let s=match selected_source(app,id){Ok(s)=>s,Err(error)=>{diagnostics.note_error(&error);continue;}};
+        let view=match checked_view(app,&s){Ok(v)=>v,Err(error)=>{diagnostics.note_error(&error);continue;}};
         let (tx,rx)=mpsc::sync_channel(1);
         let _=view.eval_with_callback(&script(&s,"probe",None),move|value|{
             if value.len()<1024{let _=tx.send(value.to_string());}
@@ -251,7 +264,7 @@ pub(super) fn list(app:&AppHandle)->Result<Value,String>{
     }
     let mut probes=Vec::new();
     for (s,title,rx) in tops{
-        let Ok(view)=checked_view(app,&s) else{continue;};
+        let view=match checked_view(app,&s){Ok(v)=>v,Err(error)=>{diagnostics.note_error(&error);continue;}};
         let frames=stream_frames::probe(&view,frame_probe_script(""));
         probes.push((s,title,rx,frames));
     }
@@ -264,7 +277,10 @@ pub(super) fn list(app:&AppHandle)->Result<Value,String>{
             Err(mpsc::RecvTimeoutError::Disconnected)=>None
         };
         let parsed=raw.as_ref().and_then(|x|parse(x).ok());
-        if let Some(v)=&parsed{diagnostics.note(v);}
+        if let Some(v)=&parsed{
+            diagnostics.note(v);
+            if v.get("error").is_some(){diagnostics.changed=true;}
+        }else if raw.is_some(){diagnostics.changed=true;}
         let area=parsed.as_ref().map(visible_area).unwrap_or(0);
         let playing=area>0;
         if is_smoke(&s){smoke_stage(&format!("native-source-probe replied={} playing={playing}",raw.is_some()));}
@@ -274,7 +290,8 @@ pub(super) fn list(app:&AppHandle)->Result<Value,String>{
         }
     }
     Ok(json!({"ok":true,"tabs":result,"diagnostics":{
-        "restricted":diagnostics.restricted,"unavailable":diagnostics.unavailable,"slow":diagnostics.slow}}))
+        "restricted":diagnostics.restricted,"unavailable":diagnostics.unavailable,"slow":diagnostics.slow,
+        "waiting":diagnostics.waiting,"changed":diagnostics.changed}}))
 }
 pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
     let state=app.state::<StreamState>();
@@ -288,11 +305,15 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
     // top-level player and eligible embedded players; a small incidental video
     // cannot preempt a larger embedded player. Ties prefer the top document.
     let view=checked_view(app,&source)?;
-    let top_area=request(app,&source,"probe",None).ok().as_ref().map(visible_area).unwrap_or(0);
+    let mut diagnosis=Discovery::default();
+    let top_area=match request(app,&source,"probe",None){
+        Ok(v)=>{diagnosis.note(&v);visible_area(&v)},
+        Err(error)=>{diagnosis.note_error(&error);0}
+    };
     let frames=stream_frames::probe(&view,frame_probe_script(""));
     // Leave the one-use four-second grant enough time for starting capture.
     let deadline=std::time::Instant::now()+Duration::from_millis(1300);
-    let best=frame_choice(frames,deadline);
+    let best=frame_choice_with_status(frames,deadline,&mut diagnosis);
     if let Some((handle,_))=best.filter(|(_,area)|*area>top_area){
         let grant=stream_frames::execute(&view,handle,frame_probe_script(&source.key)).recv_timeout(Duration::from_millis(1500))
             .map_err(|_|"Embedded video frame did not respond.")?;
@@ -303,7 +324,7 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
         if !matches!(parsed.scheme(),"http"|"https"){return Err("Unsupported embedded video document.".into());}
         source.frame=Some(FrameSource{handle,url:url.to_owned()});
         if is_smoke(&source){smoke_stage("native-embedded-frame-selected");}
-    }else if top_area==0{return Err("No supported playing video found in this tab or its embedded frames.".into());}
+    }else if top_area==0{return Err(diagnosis.no_source_message().into());}
     let data=match request(app,&source,"start",None){Ok(data)=>data,Err(e)=>{stop_source(app,&source);return Err(e);}};
     let metadata=(||{
         let mime=data.get("mime").and_then(Value::as_str).filter(|s|matches!(*s,"video/webm;codecs=vp8"|"video/webm;codecs=vp9"))
@@ -412,6 +433,16 @@ mod tests{
    tx.send((c,json!({"playing":true,"area":u64::MAX}).to_string())).unwrap();
    drop(tx);assert_eq!(frame_choice(rx,std::time::Instant::now()+Duration::from_millis(100)),Some((b,640*360)));
    assert_eq!(visible_area(&json!({"playing":false,"area":100})),0);
+ }
+ #[test]fn discovery_retains_the_actual_blocker_instead_of_false_no_video(){
+   let mut d=Discovery::default();
+   assert!(d.no_source_message().contains("No supported"));
+   d.note_error("Source video did not respond.");assert!(d.no_source_message().contains("respond in time"));
+   d.note(&json!({"reason":"unavailable"}));assert!(d.no_source_message().contains("compatible live capture"));
+   d.note(&json!({"reason":"restricted"}));assert!(d.no_source_message().contains("protection policy"));
+   d.note(&json!({"reason":"waiting"}));assert!(d.no_source_message().contains("buffering"));
+   let mut changed=Discovery::default();changed.note_error("The selected tab changed.");
+   assert!(changed.no_source_message().contains("document changed"));
  }
  #[test]fn native_spa_address_does_not_require_the_stale_address_bar(){
    let url=tauri::Url::parse("https://example.com/watch?v=synthetic").unwrap();
