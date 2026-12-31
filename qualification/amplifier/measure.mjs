@@ -97,10 +97,13 @@ try{
  let child=site.frames().find(f=>f.url().startsWith(embedded+'/video'));
  if(!child){await site.frameLocator('iframe').locator('#play').waitFor();child=site.frames().find(f=>f.url().startsWith(embedded+'/video'));}
  assert(child,'Cross-origin frame absent');await verify(child,'cross-origin video');
- await volume(600);await site.locator('#reloadFrame').click();await delay(800);
- child=site.frames().find(f=>f.url().startsWith(embedded+'/video'));await play(child);const reloaded=await sample(child);
- assert(reloaded.rms>.12&&reloaded.connections===1,JSON.stringify({reloaded}));
- console.log('PASS iframe navigation preserved current gain',reloaded);
+ await volume(600);
+ for(let reload=1;reload<=3;reload++){
+   await site.locator('#reloadFrame').click();await delay(800);
+   child=site.frames().find(f=>f.url().startsWith(embedded+'/video'));await play(child);const reloaded=await sample(child);
+   assert(reloaded.rms>.12&&reloaded.connections===1,JSON.stringify({reload,reloaded}));
+   console.log('PASS iframe navigation preserved current gain',reload,reloaded);
+ }
  await volume(100);await site.goto(base+'/loud');await play(site);await volume(600);const ceiling=await sample(site);
  assert(ceiling.rms>.05&&ceiling.peak<.85&&ceiling.connections===1,JSON.stringify(ceiling));
  console.log('PASS loud input soft peak guard',ceiling);

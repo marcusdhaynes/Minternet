@@ -16,7 +16,7 @@ mod platform {
     use webview2_com::{
         Microsoft::Web::WebView2::Win32::{ICoreWebView2_4,ICoreWebView2Frame,ICoreWebView2Frame2,ICoreWebView2Frame7},
         FrameCreatedEventHandler,FrameChildFrameCreatedEventHandler,FrameDestroyedEventHandler,
-        FrameNavigationStartingEventHandler,FrameNavigationCompletedEventHandler,ExecuteScriptCompletedHandler
+        FrameNavigationStartingEventHandler,FrameDOMContentLoadedEventHandler,ExecuteScriptCompletedHandler
     };
     use windows::core::{Interface,BOOL,HSTRING};
     const MAX_PER_VIEW:usize=32;
@@ -59,17 +59,20 @@ mod platform {
         FRAMES.with(|r|r.borrow_mut().push(Entry{label:label.to_owned(),id,epoch,frame:frame2}));
         // Every new document receives the latest toolbar level, even when
         // navigating an existing iframe or adding one after the slider moved.
+        // The pinned webview2-com binding models NavigationCompleted as a
+        // one-shot completed callback. DOMContentLoaded is a reusable event
+        // callback and fires after the initialization script on every document.
         let frame_volume=volume.clone();
-        let completed=FrameNavigationCompletedEventHandler::create(Box::new(move|sender,_|{
+        let loaded=FrameDOMContentLoadedEventHandler::create(Box::new(move|sender,_|{
             if let Some(sender)=sender{if let Ok(frame)=sender.cast::<ICoreWebView2Frame2>(){
                 apply_audio(&frame,frame_volume.get());
             }}
             Ok(())
         }));
-        let mut completed_token=0;
+        let mut loaded_token=0;
         let frame2=frame.cast::<ICoreWebView2Frame2>().ok();
         if let Some(ref frame2)=frame2{
-            let _=unsafe{frame2.add_NavigationCompleted(&completed,&mut completed_token)};
+            let _=unsafe{frame2.add_DOMContentLoaded(&loaded,&mut loaded_token)};
         }
         // Recent WebView2 versions expose direct child frames recursively.
         // Older runtimes still support first-level embedded media.

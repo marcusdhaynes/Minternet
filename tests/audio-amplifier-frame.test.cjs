@@ -35,7 +35,7 @@ test('ordinary frames use fixed native volume dispatch, private and Tor views re
  assert.match(rust,/if !private&&!tor&&!secret \{\s*builder\.initialization_script_for_all_frames\(include_str!\("\.\.\/\.\.\/\.\.\/\.\.\/ui\/audio-gain\.js"\)\)/);
  assert.match(rust,/if !private&&!tor&&!secret\{stream_frames::attach/);
  assert.match(rust,/if ordinary\{stream_frames::set_volume\(&view,ratio\);\}/);
- assert.match(frames,/FrameNavigationCompletedEventHandler::create/);
+ assert.match(frames,/FrameDOMContentLoadedEventHandler::create/);
  assert.match(frames,/apply_audio\(&frame,frame_volume\.get\(\)\)/);
  assert.match(frames,/level\.set\(ratio\);/);
  const body=frames.slice(frames.indexOf('fn apply_audio('),frames.indexOf('fn register('));
