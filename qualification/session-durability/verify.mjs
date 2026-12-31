@@ -117,10 +117,23 @@ async function assertSession(c,e,allowExtra=false){
  assert.equal(g.groups.find(x=>x.id===e.groups.b).collapsed,true);
  const m=new Map(g.tabState.map(t=>[t.syncId,t.groupId]));
  for(const [key,gid]of [['alpha',e.groups.a],['beta',e.groups.a],['gamma',e.groups.b],['blank',e.groups.b]])if(e.stable[key])assert.equal(m.get(e.stable[key]),gid,key+' membership');
- const ui=await c.evaluate(()=>{const state=window.minternetGroups.getState(),tabs=window.minternetGroups.getLatest().tabs;return {groups:state.groups,records:tabs.map(t=>({sync:t.syncId,group:state.assignments[String(t.id)]||null}))};});
- assert(ui.groups.some(g=>g.id===e.groups.a)&&ui.groups.some(g=>g.id===e.groups.b),'Actual group chrome lost chips');
- const um=new Map(ui.records.map(t=>[t.sync,t.group]));for(const [key,gid]of [['alpha',e.groups.a],['beta',e.groups.a],['gamma',e.groups.b],['blank',e.groups.b]])if(e.stable[key])assert.equal(um.get(e.stable[key]),gid,key+' actual UI membership');
+ // A native Undo response precedes async trusted chrome V3 restoration.
+ // Wait for exact membership to become visible; never accept native-only
+ // success or permit the UI to overwrite the authoritative restored groups.
+ const memberships=[['alpha',e.groups.a],['beta',e.groups.a],['gamma',e.groups.b],['blank',e.groups.b]];
+ let ui;
+ try{
+   await until(async()=>{
+     ui=await c.evaluate(()=>{const state=window.minternetGroups.getState(),tabs=window.minternetGroups.getLatest().tabs;return {groups:state.groups,records:tabs.map(t=>({sync:t.syncId,group:state.assignments[String(t.id)]||null}))};});
+     const map=new Map(ui.records.map(t=>[t.sync,t.group]));
+     return ui.groups.some(g=>g.id===e.groups.a)&&ui.groups.some(g=>g.id===e.groups.b)&&memberships.every(([key,gid])=>!e.stable[key]||map.get(e.stable[key])===gid);
+   },'Actual group chrome did not reconcile exact restored stable membership',15000);
+ }catch(error){console.error('Actual synthetic group UI mismatch',ui);throw error;}
  assert(await c.evaluate(()=>window.minternetGroups.flushGroupCheckpoint()),'Actual group checkpoint not acknowledged');
+ const durable=readPrimary();
+ for(const [key,gid]of memberships)if(e.stable[key]){
+   assert.equal(durable.groupSession.tabState.find(t=>t.syncId===e.stable[key])?.groupId,gid,key+' durable membership after UI reconciliation');
+ }
  return s;
 }
 async function quit(c,pid){await c.evaluate(()=>{void window.minternet.command('quit')}).catch(()=>{});await until(()=>!live(pid),'Browser did not exit',20000);}
