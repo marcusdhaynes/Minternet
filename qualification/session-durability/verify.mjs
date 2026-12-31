@@ -4,13 +4,14 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import {spawn,execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {readFileSync,existsSync,readdirSync,copyFileSync,mkdirSync} from 'node:fs';
+import {readFileSync,existsSync,readdirSync,copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 const root=process.env.MNTR_UPGRADE_ROOT,target=process.env.MNTR_UPGRADE_TARGET,previous=process.env.MNTR_UPGRADE_PREVIOUS,
  candidate=process.env.MNTR_UPGRADE_CANDIDATE,hash=process.env.MNTR_UPGRADE_HASH,roaming=process.env.MNTR_UPGRADE_ROAMING,cdp=process.env.MNTR_UPGRADE_CDP;
 assert(root&&target&&previous&&candidate&&hash&&roaming&&/^http:\/\/127\.0\.0\.1:\d+$/.test(cdp));
 const hashFile=f=>createHash('sha256').update(readFileSync(f)).digest('hex');
-const old1577='ea9f8218b10a30a1158799e14db46f61440f71ac929bf94edef25333bd43a889',
+const production=process.env.MNTR_UPGRADE_PRODUCTION==='1';
+const old1577=production?process.env.MNTR_UPGRADE_START_SHA:'ea9f8218b10a30a1158799e14db46f61440f71ac929bf94edef25333bd43a889',
  old1578='166d12e131004e744053a9cfabb7ceb9814afaf0693ca29ec7b9a68f6670e5ad';
 const primary=join(roaming,'browser-session.v1.json');
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
@@ -38,16 +39,29 @@ const fixture=['pinned','alpha','beta','gamma','blank','closed'];
 const url=key=>`https://example.com/?mntr_session_fixture=${key}`;
 const ordinary=s=>s.tabs.filter(t=>!t.private&&!t.tor&&!t.secretTab);
 const sortIds=a=>[...a].sort();
-async function snapshotReady(c,count){return until(async()=>{const s=await snap(c);return ordinary(s).length===count?s:null;},'Expected native tab count '+count);}
+async function snapshotReady(c,count){
+ let seen;
+ try{return await until(async()=>{seen=await snap(c);return ordinary(seen).length===count?seen:null;},'Expected native tab count '+count);}
+ catch(e){console.error('Synthetic actual native tab count/state',seen?.tabs?.length,seen?.tabs?.map(t=>({id:t.id,url:t.url,private:t.private,tor:t.tor,syncId:t.syncId})));throw e;}
+}
+function seedRealProfile(){
+ // A preexisting native checkpoint is the reported scenario, not a blank
+ // launch. The runner checked this exact app directory did not already exist.
+ assert(!existsSync(roaming),'Unexpected existing normal profile');
+ mkdirSync(roaming,{recursive:true});
+ const data={version:1,checkpointGeneration:1,active:1,tabs:fixture.map((key,i)=>({url:key==='blank'?'about:blank':url(key),syncId:(i+1).toString(16).padStart(32,'0'),pinned:false})),groupSession:{version:3,groups:[],tabState:[]}};
+ writeFileSync(primary,JSON.stringify(data));
+}
 async function seed(c){
- for(const key of fixture){
-  if(key==='blank'){await ok(c,'new');}
-  else await ok(c,'new-url',url(key));
- }
+ // Actual unmodified old release restored the normal profile from disk.
+ // Perform all grouping, pin, unload and deliberate close operations through
+ // the real native chrome rather than testing only a manufactured group file.
  let s=await snapshotReady(c,6);
+ assert.equal(await c.evaluate(()=>window.__minternetSecondaryWindow),false,'Old release failed primary session acquisition');
+ console.log('PASS previous exact ordinary profile restored six prior tabs',ordinary(s).map(t=>t.url));
  const keyTab=key=>key==='blank'?ordinary(s).find(t=>t.url==='about:blank'):ordinary(s).find(t=>t.url===url(key));
  assert(keyTab('pinned')&&keyTab('alpha')&&keyTab('beta')&&keyTab('gamma')&&keyTab('blank')&&keyTab('closed'),JSON.stringify(s.tabs));
- await ok(c,'pin',keyTab('pinned').id);
+ await ok(c,'pin',keyTab('pinned').id);console.log('PASS native pin command');
  const stable=Object.fromEntries(fixture.filter(k=>k!=='closed').map(k=>[k,keyTab(k).syncId]));
  const ids={alpha:keyTab('alpha').id,beta:keyTab('beta').id,gamma:keyTab('gamma').id,blank:keyTab('blank').id};
  const groups=await c.evaluate(ids=>{
@@ -56,9 +70,9 @@ async function seed(c){
    const b=g.createGroup('Collapsed fixture','green',ids.gamma);g.assign(ids.blank,b.id);g.toggleCollapsed(b.id);
    return {a:a.id,b:b.id};
  },ids);
- assert(await c.evaluate(()=>window.minternetGroups.flushGroupCheckpoint()),'Group commit pending');
- await ok(c,'unload-tab',keyTab('beta').id);
- await ok(c,'close',keyTab('closed').id);
+ assert(await c.evaluate(()=>window.minternetGroups.flushGroupCheckpoint()),'Group commit pending');console.log('PASS actual group edit+checkpoint',groups);
+ await ok(c,'unload-tab',keyTab('beta').id);console.log('PASS native unload retains ordinary tab');
+ await ok(c,'close',keyTab('closed').id);console.log('PASS native deliberate close');
  await ok(c,'activate',keyTab('alpha').id);
  assert(await c.evaluate(()=>window.minternetGroups.flushGroupCheckpoint()),'Group commit after close pending');
  s=await snapshotReady(c,5);
@@ -106,35 +120,96 @@ async function forceUpgrade(c,pid,helperPath,expected){
  return {...result,pid:freshPids[0]};
 }
 let phase='start';try{
- assert.equal(hashFile(target),old1577);let old=launch(target),c=(await getChrome()).chrome;phase='seed exact 1577';
- assert.match((await command(c,'app-version')).version,/1577-g2088ba91/);
- const e=await seed(c);console.log('PASS exact released 1577 normal UI: pinned+expanded/collapsed groups+unloaded+deliberate close',Object.keys(e.stable));
- // Execute exact old updater, which downloads the exact public 1578 asset.
- phase='normal released 1577 to 1578';
- const update=await c.evaluate(()=>window.minternet.command('update-install'));assert(update?.started===true,JSON.stringify(update));
- await waitInstalled(old1578);await until(()=>!live(old.pid),'Old released app did not exit',20000);await delay(2000);
- c=(await getChrome()).chrome;assert.match((await command(c,'app-version')).version,/1578-g17a85675/);
- let oldNew=targetPids();assert.equal(oldNew.length,1);
- const post=await snap(c);
- const intact=Object.values(e.stable).every(id=>ordinary(post).some(t=>t.syncId===id));
- if(!intact){
+ assert.equal(hashFile(target),old1577);seedRealProfile();let old=launch(target),c=(await getChrome()).chrome;phase='seed exact previous released browser';
+ const installed=(await command(c,'app-version')).version;
+ if(production)assert.equal(installed,process.env.MNTR_UPGRADE_START_TAG.slice(1));else assert.match(installed,/1577-g2088ba91/);
+ const e=await seed(c);console.log('PASS exact prior release normal UI: pinned+expanded/collapsed groups+unloaded+deliberate close',Object.keys(e.stable));
+ let oldNew=[old.pid];
+ if(!production){
+   // Execute exact old updater, which downloads the exact public 1578 asset.
+   phase='normal released 1577 to 1578';
+   const update=await c.evaluate(()=>window.minternet.command('update-install'));assert(update?.started===true,JSON.stringify(update));
+   await waitInstalled(old1578);await until(()=>!live(old.pid),'Old released app did not exit',20000);await delay(2000);
+   c=(await getChrome()).chrome;assert.match((await command(c,'app-version')).version,/1578-g17a85675/);
+   oldNew=targetPids();assert.equal(oldNew.length,1);
+   const post=await snap(c);
+   const intact=Object.values(e.stable).every(id=>ordinary(post).some(t=>t.syncId===id));
+   if(!intact){
      const saved=readPrimary();assert(Object.values(e.stable).every(id=>saved.tabs.some(t=>t.syncId===id)),'Old race erroneously destroyed primary file');
      assert.equal(saved.groupSession.groups.length,2,'Old primary group metadata lost');
      const shards=readdirSync(roaming).filter(f=>/^browser-session\.window\..*\.json$/.test(f));
      console.log('REPRODUCED old update launch as empty secondary; primary still retains all original tabs/groups',shards.length);
      await quit(c,oldNew[0]);old=launch(target);c=(await getChrome()).chrome;oldNew=[old.pid];
      await assertSession(c,e,true);
- }else console.log('Old updater race did not occur this run; actual released 1577→1578 retained session.');
- // Any empty secondary HOME record recovered from old race is a separate tab;
- // remove it before qualifying exact five original identities.
- let actual=await snap(c);for(const extra of ordinary(actual).filter(t=>!Object.values(e.stable).includes(t.syncId)))await ok(c,'close',extra.id);
- await await assertSession(c,e);
+   }else console.log('Old updater race did not occur this run; actual released 1577→1578 retained session.');
+   // A new blank secondary HOME record may be recovered after the old race.
+   // Keep every expected original identity and explicitly close only this
+   // synthetic extra tab, never actual user data.
+   let actual=await snap(c);for(const extra of ordinary(actual).filter(t=>!Object.values(e.stable).includes(t.syncId)))await ok(c,'close',extra.id);
+   await assertSession(c,e);
+ }
  // Force old primary to remain running while new helper starts: the exact
  // condition that caused the reported lost groups after the old update.
  phase='1578 to new candidate helper waits old primary';
  let next=await forceUpgrade(c,oldNew[0],candidate,hash);c=next.chrome;let pid=next.pid;
- await await assertSession(c,e);console.log('PASS fixed helper survived delayed primary exit and preserved all exact stable groups/pins/unloaded tabs.');
+ await assertSession(c,e);console.log('PASS fixed helper survived delayed primary exit and preserved all exact stable groups/pins/unloaded tabs.');
  assert(readdirSync(roaming).some(f=>/^browser-session\.update-generation-\d+\.json$/.test(f)),'Expected immutable pre-update session backup');
+ // Existing visible ordinary bookmark and group Undo paths must survive
+ // real restart. Browser-wide redo is not a Minternet feature; Back/Forward
+ // remain per-tab navigation, separately verified below.
+ phase='ordinary bookmark and group undo after restart';
+ let active=(await snap(c)).tabs.find(t=>t.syncId===e.stable.alpha);
+ await ok(c,'activate',active.id);
+ await until(async()=>((await snap(c)).activeId===active.id),'Ordinary bookmark target not active');
+ await delay(300);await c.evaluate(()=>window.minternetBookmarks.savePage());
+ const bookmark=()=>c.evaluate(u=>JSON.stringify(window.minternetBookmarks.getState()).includes(u),url('alpha'));
+ await until(bookmark,'Ordinary bookmark was not created');
+ await until(async()=>((await command(c,'undo-status')).next==='Change bookmark'),'Bookmark undo checkpoint missing');
+ await quit(c,pid);let reopened=launch(target);pid=reopened.pid;c=(await getChrome()).chrome;
+ await assertSession(c,e);assert(await bookmark(),'Ordinary bookmark lost across restart');
+ assert.equal((await command(c,'undo-status')).next,'Change bookmark');
+ await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ await until(async()=>!await bookmark(),'Ordinary bookmark undo did not restore previous tree');
+ assert.equal((await command(c,'undo-status')).log.at(-1).action,'Change bookmark');
+ await c.evaluate(gid=>window.minternetGroups.updateGroup(gid,{name:'Renamed fixture'}),e.groups.a);
+ assert(await c.evaluate(()=>window.minternetGroups.flushGroupCheckpoint()));
+ assert.equal((await command(c,'undo-status')).next,'Change tab group');
+ await quit(c,pid);reopened=launch(target);pid=reopened.pid;c=(await getChrome()).chrome;
+ await assertSession(c,e);
+ assert.equal((await snap(c)).groupSession.groups.find(g=>g.id===e.groups.a).name,'Renamed fixture');
+ await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ await until(async()=>((await snap(c)).groupSession?.groups.find(g=>g.id===e.groups.a)?.name==='Expanded fixture'),'Durable group rename undo missing');
+ assert.equal((await command(c,'undo-status')).log.at(-1).action,'Change tab group');
+ console.log('PASS ordinary bookmark and group rename Undo persisted through normal restart and used genuine Back-menu Undo');
+ // Native navigation remains independent: a normal open, navigate, back,
+ // forward and pin each retains its pre-action ordinary snapshot.
+ phase='ordinary tab open/navigation/pin durable undo';
+ await ok(c,'new-url',url('navA'));
+ let nav=(await snapshotReady(c,6)).tabs.find(t=>t.url===url('navA'));assert(nav);
+ await ok(c,'navigate',url('navB'));
+ await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.url===url('navB')),'Navigation B missing');
+ await ok(c,'back');await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.url===url('navA')),'Native back missing');
+ await ok(c,'forward');await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.url===url('navB')),'Native forward missing');
+ await ok(c,'pin',nav.id);assert.equal((await command(c,'undo-status')).next,'Pin/unpin tab');
+ await quit(c,pid);reopened=launch(target);pid=reopened.pid;c=(await getChrome()).chrome;
+ assert((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.pinned);
+ await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.pinned===false),'Durable pin Undo did not restore unpinned tab');
+ assert.equal((await command(c,'undo-status')).next,'Navigate tab');
+ await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
+ await until(async()=>((await snap(c)).tabs.find(t=>t.syncId===nav.syncId)?.url===url('navA')),'Durable navigation Undo missing');
+ await ok(c,'close',nav.id);await assertSession(c,e);
+ console.log('PASS normal Back/Forward are not redo; existing navigation and pin Undo persisted through restart');
+ // Actual private-tab actions must never enter the durable undo history,
+ // metadata audit, banked session snapshot or update checkpoint.
+ phase='protected private tab exclusion';
+ const beforeProtected=await command(c,'undo-status');await ok(c,'new-private-url',url('private-not-stored'));
+ const priv=await until(async()=>((await snap(c)).tabs.find(t=>t.private&&t.url===url('private-not-stored'))),'Private fixture tab missing');
+ await ok(c,'close',priv.id);
+ const afterProtected=await command(c,'undo-status');
+ assert.equal(afterProtected.count,beforeProtected.count);
+ assert(!JSON.stringify(readPrimary()).includes('private-not-stored'),'Private fixture URL leaked to ordinary session/undo log');
+ console.log('PASS real private action omitted from durable undo and ordinary session');
  // Ordinary closes are deliberate and persisted. Restart and another in-place
  // replacement may never resurrect the closed tab except explicit Undo.
  phase='durable close and normal restart';
@@ -153,7 +228,7 @@ let phase='start';try{
  assert.equal((await command(c,'undo-status')).next,'Close tab(s)');
  await c.locator('#back').click({button:'right'});
  await c.getByRole('button',{name:'Undo last change'}).click();
- await await assertSession(c,e);
+ await assertSession(c,e);
  assert.equal((await command(c,'undo-status')).log.at(-1).action,'Close tab(s)');
  assert((await snap(c)).tabs.some(t=>t.syncId===e.stable.alpha&&t.id===alpha.id),'Undo did not restore exact durable tab ID');
  console.log('PASS Undo after normal restart and in-place update restored closed tab into exact group, audit logged.');
@@ -167,9 +242,9 @@ let phase='start';try{
  const betaClosed={...e,stable:{...e.stable}};delete betaClosed.stable.beta;
  await assertSession(c,betaClosed);assert.equal((await command(c,'undo-status')).next,'Close tab(s)');
  await c.locator('#back').click({button:'right'});await c.getByRole('button',{name:'Undo last change'}).click();
- await await assertSession(c,e);assert.equal((await command(c,'undo-status')).log.at(-1).action,'Close tab(s)');
+ await assertSession(c,e);assert.equal((await command(c,'undo-status')).log.at(-1).action,'Close tab(s)');
  // Close/reopen once more to prove audit persists, not merely RAM.
- await quit(c,pid);const last=launch(target);pid=last.pid;c=(await getChrome()).chrome;await await assertSession(c,e);
+ await quit(c,pid);const last=launch(target);pid=last.pid;c=(await getChrome()).chrome;await assertSession(c,e);
  assert((await command(c,'undo-status')).log.filter(x=>x.action==='Close tab(s)').length>=2);
  console.log('PASS forced-termination recovery; undo restored exact membership, two audit records persisted over restart');
  // A genuine second window must not rewrite primary state. Its closed

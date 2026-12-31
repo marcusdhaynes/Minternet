@@ -186,6 +186,17 @@ jobs:
             $env:PATH += ";C:\ProgramData\chocolatey\bin"
           }
           & qualification/amplifier/run.ps1
+      - name: Require actual prior-release in-place update preservation of grouped tabs and durable Undo
+        id: native_session_upgrade
+        timeout-minutes: 16
+        shell: pwsh
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & qualification/session-durability/run.ps1 -ProductionGate
       - name: Verify actual grouped windows survive immediate quit, native close with pending journal and forced process termination
         shell: pwsh
         run: |

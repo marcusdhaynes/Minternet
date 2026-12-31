@@ -74,10 +74,10 @@ test('Windows CI injects a fully white overlay over healthy HTTPS DOM and requir
  assert.match(win,/A real HTTPS page covered with an all-white compositor frame did not recover/);
 });
 test('session uses validated primary, temporary and backup checkpoints after updates',()=>{
- const checkpoint=main.slice(main.indexOf('fn read_session_data('),
+ const checkpoint=main.slice(main.indexOf('fn session_candidate_paths('),
    main.indexOf('fn save_session('));
- assert.match(checkpoint,/path\.with_extension\("tmp"\)/);
- assert.match(checkpoint,/path\.with_extension\("bak"\)/);
+ assert.match(checkpoint,/\["tmp","bak","bak-tmp","json\.writing","tmp\.writing","bak\.writing","bak-tmp\.writing"\]/);
+ assert.match(checkpoint,/path\.with_extension\(suffix\)/);
  assert.match(checkpoint,/serde_json::from_slice::<Value>/);
  assert.match(main,/mod session_checkpoint_tests/);
  assert.match(main,/browser\.tab_limit=0;/);

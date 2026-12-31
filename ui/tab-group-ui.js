@@ -166,7 +166,17 @@
   function persist(skipUndo=false) {
     const current=groupUndoJson();
     if(!skipUndo&&current!==lastGroupUndoJson&&(!colorUndoActive||!colorUndoRecorded)){
-      if(window.__TAURI__)void api.command('undo-ui-checkpoint',{kind:'groups',before:lastGroupUndoJson});
+      if(window.__TAURI__){
+        let durableSafe=false;
+        try{
+          const previous=JSON.parse(lastGroupUndoJson);
+          const before=model.hydrate({groups:previous.groups});
+          before.assignments=previous.assignments||Object.create(null);
+          before.order=Array.isArray(previous.order)?previous.order:[];
+          durableSafe=JSON.stringify(model.persistentSnapshot(before,latest.tabs))!==JSON.stringify(model.persistentSnapshot(state,latest.tabs));
+        }catch{}
+        void api.command('undo-ui-checkpoint',{kind:'groups',before:lastGroupUndoJson,durableSafe});
+      }
       if(colorUndoActive)colorUndoRecorded=true;
     }
     lastGroupUndoJson=current;

@@ -63,7 +63,7 @@
       undo.type='button';undo.className='navigation-history-entry navigation-history-undo';
       undo.textContent='Undo last change';undo.setAttribute('aria-label','Undo last change');
       if(undoStatus&&typeof undoStatus.next==='string'){
-        undo.title=undoStatus.next+' · '+Math.min(100,Math.max(0,Number(undoStatus.count)||0))+' saved changes';
+        undo.title=undoStatus.next+' · '+Math.min(100,Math.max(0,Number(undoStatus.count)||0))+' available changes';
       }
       undo.addEventListener('click',()=>{close();void Promise.resolve(window.minternetUndoLast?.()).catch(()=>{});});
       // Undo is the first actionable option, even when no Back history exists.

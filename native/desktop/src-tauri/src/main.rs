@@ -863,7 +863,7 @@ fn remove_archived_pane(app:&tauri::AppHandle,id:u32){
 }
 struct UndoState { tabs: Vec<Tab>, active_id:u32, split_ids:Vec<u32>, split_left:bool,
     ratios:(f64,f64), archived:Vec<SavedSplit>, ui:Option<Value>, group_session:Value,
-    action:String, created:u64, disk_loaded:bool }
+    action:String, created:u64, disk_loaded:bool, persistable:bool }
 struct UndoHistory(Mutex<VecDeque<UndoState>>);
 #[derive(Default)]
 struct UndoAudit(Mutex<VecDeque<Value>>);
@@ -904,8 +904,10 @@ fn private_and_tor_undo_keeps_only_current_ephemeral_controllers(){
     assert_eq!(preserved.view.as_deref(),Some("live-private-controller"));
 }
 
-fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {remember_undo_for(app,ui,"tab-change");}
-fn remember_undo_for(app:&tauri::AppHandle, ui:Option<Value>, action:&str) {
+fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {
+    if let Some(durable)=session_undo::action_scope(app,"split-drag",&Value::Null){remember_undo_for(app,ui,"split-drag",durable);}
+}
+fn remember_undo_for(app:&tauri::AppHandle, ui:Option<Value>, action:&str, persistable:bool) {
     let (tabs,active_id,group_session)={
         let state=app.state::<Mutex<Browser>>();
         let Ok(browser)=state.lock() else{return};
@@ -939,7 +941,7 @@ fn remember_undo_for(app:&tauri::AppHandle, ui:Option<Value>, action:&str) {
     }
     archived.retain(|layout|layout.ids.len()>1);
     let snapshot=UndoState{tabs,active_id,split_ids,split_left,ratios,archived,ui,
-        group_session,action:session_undo::label(action).into(),created:session_undo::now(),disk_loaded:false};
+        group_session,action:session_undo::label(action).into(),created:session_undo::now(),disk_loaded:false,persistable};
     let history=app.state::<UndoHistory>();
     if let Ok(mut list)=history.0.lock(){
         if list.len()>=100{list.pop_front();}
@@ -966,7 +968,7 @@ fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
         let preserve_active=browser.active().is_some_and(undo_ephemeral);
         restore_ephemeral_tabs(&mut entry.tabs,&browser.tabs);
         if entry.disk_loaded{
-            for (index,tab) in browser.tabs.iter().enumerate().filter(|(_,t)|t.secret_id.is_some()){
+            for (index,tab) in browser.tabs.iter().enumerate().filter(|(_,t)|t.secret_id.is_some()||session_undo::sensitive_tab(t)){
                 entry.tabs.retain(|saved|saved.id!=tab.id);
                 entry.tabs.insert(index.min(entry.tabs.len()),tab.clone());
             }
@@ -1008,9 +1010,11 @@ fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
     invalidate_layout(app);
     save_pinned(app)?;
     activated(app)?;
-    if let Ok(mut audit)=app.state::<UndoAudit>().0.lock(){
-        if audit.len()>=100{audit.pop_front();}
-        audit.push_back(json!({"action":action,"undoneAt":session_undo::now()}));
+    if entry.persistable{
+        if let Ok(mut audit)=app.state::<UndoAudit>().0.lock(){
+            if audit.len()>=100{audit.pop_front();}
+            audit.push_back(json!({"action":action,"undoneAt":session_undo::now()}));
+        }
     }
     notify(app);
     save_session_checkpoint(app)?;
@@ -1220,6 +1224,7 @@ fn pinned_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("pinned-tabs.v1.json"))
 }
 fn save_pinned(app: &tauri::AppHandle) -> Result<(), String> {
+    if !session_restore_ready(){return Err("Session not safely restored; pinned backup preserved".into());}
     if session_is_secondary(app){return Ok(());}
     let pages = {
         let state=app.state::<Mutex<Browser>>();
@@ -1338,7 +1343,7 @@ fn recoverable_window_sessions(dir:&std::path::Path)->Vec<(PathBuf,Value)>{
         let Some((pid,tail))=rest.split_once('.') else{continue};
         let Ok(pid)=pid.parse::<u32>() else{continue};
         let Some((nonce,extension))=tail.split_once('.') else{continue};
-        if pid==std::process::id()||nonce.len()!=32||!nonce.bytes().all(|b|b.is_ascii_hexdigit())||!matches!(extension,"json"|"tmp"|"bak"){continue;}
+        if pid==std::process::id()||nonce.len()!=32||!nonce.bytes().all(|b|b.is_ascii_hexdigit())||!matches!(extension,"json"|"tmp"|"bak"|"bak-tmp"|"json.writing"|"tmp.writing"|"bak.writing"|"bak-tmp.writing"){continue;}
         paths.insert((pid,dir.join(format!("browser-session.window.{pid}.{nonce}.json"))));
     }
     let mut paths=paths.into_iter().collect::<Vec<_>>();paths.sort_by(|a,b|a.1.cmp(&b.1));
@@ -1351,7 +1356,7 @@ fn recoverable_window_sessions(dir:&std::path::Path)->Vec<(PathBuf,Value)>{
 }
 fn consume_window_checkpoints(paths:&[(PathBuf,Value)]){
     for (path,_) in paths{
-        for candidate in [path.clone(),path.with_extension("tmp"),path.with_extension("bak"),path.with_extension("bak-tmp")]{
+        for candidate in session_candidate_paths(path){
             let _=std::fs::remove_file(candidate);
         }
     }
@@ -1359,18 +1364,21 @@ fn consume_window_checkpoints(paths:&[(PathBuf,Value)]){
 // Updates can interrupt a replacement between writing .tmp and installing
 // the new session file. Recover the freshest complete JSON document, never
 // a partially copied file. All candidates remain under the same app profile.
+fn session_candidate_paths(path:&std::path::Path)->Vec<PathBuf>{
+    let mut paths=vec![path.to_path_buf()];
+    for suffix in ["tmp","bak","bak-tmp","json.writing","tmp.writing","bak.writing","bak-tmp.writing"]{
+        paths.push(path.with_extension(suffix));
+    }
+    paths
+}
 fn read_session_data(path:&std::path::Path)->Option<Value>{
-    let mut candidates=vec![
-        (path.to_path_buf(),2u8),
-        (path.with_extension("tmp"),1u8),
-        (path.with_extension("bak"),0u8),
-        (path.with_extension("bak-tmp"),0u8),
-    ];
+    let candidates=session_candidate_paths(path).into_iter().enumerate()
+        .map(|(i,p)|(p,if i==0{2u8}else if i==1{1u8}else{0u8})).collect::<Vec<_>>();
     // A monotonic checkpoint number breaks coarse timestamp ties and
     // guarantees that a deliberately closed tab is not resurrected by an
     // older backup. Legacy unnumbered files retain timestamp ordering.
     let mut valid=Vec::new();
-    for (candidate,priority) in candidates.drain(..){
+    for (candidate,priority) in candidates{
         let Ok(bytes)=std::fs::read(&candidate) else{continue};
         if bytes.len()>16_000_000{continue;}
         let Ok(data)=serde_json::from_slice::<Value>(&bytes) else{continue};
@@ -1443,6 +1451,19 @@ mod session_checkpoint_tests {
         assert!(write_session_file(&file,b"{ interrupted").is_err());
         assert_eq!(std::fs::read(&file).unwrap(),record);
         assert_eq!(read_session_data(&file).unwrap()["checkpointGeneration"],4);
+        let _=std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn complete_newest_writing_generation_is_recoverable_after_interrupted_rename(){
+        let dir=std::env::temp_dir().join(format!("minternet-writing-checkpoint-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file=dir.join("browser-session.v1.json");
+        std::fs::write(&file,br#"{"version":1,"checkpointGeneration":1,"tabs":[{"url":"https://example.invalid/closed"}]}"#).unwrap();
+        std::fs::write(file.with_extension("tmp.writing"),br#"{"version":1,"checkpointGeneration":2,"tabs":[]}"#).unwrap();
+        std::fs::write(file.with_extension("bak.writing"),b"{ truncated").unwrap();
+        assert_eq!(read_session_data(&file).unwrap()["checkpointGeneration"],2);
+        assert_eq!(read_session_data(&file).unwrap()["tabs"],json!([]));
         let _=std::fs::remove_dir_all(dir);
     }
     #[test]
@@ -1585,7 +1606,7 @@ fn restore_session(app: &tauri::AppHandle) {
     let smoke=std::env::args().any(|a|a.starts_with("--minternet-")&&(a.ends_with("-smoke")||a.ends_with("-reopen")));
     let recovered=if !smoke&&!session_is_secondary(app){path.parent().map(recoverable_window_sessions).unwrap_or_default()}else{Vec::new()};
     let primary=read_session_data(&path);
-    if primary.is_none()&&[path.clone(),path.with_extension("tmp"),path.with_extension("bak"),path.with_extension("bak-tmp")].iter().any(|p|p.exists()){
+    if primary.is_none()&&session_candidate_paths(&path).iter().any(|p|p.exists()){
         // A corrupt checkpoint is not a deliberate closure. Do not write
         // an empty or partial browser over it or any recoverable backup.
         return;
@@ -8883,14 +8904,17 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         let size=serde_json::to_vec(&value).map_err(|e|e.to_string())?.len();
         if size>256_000{return Err("Undo change exceeds size budget".into());}
         let action=kind.to_owned();
-        remember_undo_for(&app,Some(value),&action);
+        let durable=value["durableSafe"].as_bool()==Some(true);
+        remember_undo_for(&app,Some(value),&action,durable);
         return Ok(json!({"ok":true}));
     }
     if matches!(name.as_str(),
         "new"|"new-private"|"new-url"|"new-private-url"|"new-background-url"|"new-private-background-url"|"pin"|"unpin"|"toggle-pin"|
         "duplicate"|"close"|"close-many"|"navigate"|"home"|"privacy"|
         "back"|"forward"|"split-add"|"split-remove"|"split-clear") {
-        remember_undo_for(&app,None,&name);
+        if let Some(durable)=session_undo::action_scope(&app,&name,&value){
+            remember_undo_for(&app,None,&name,durable);
+        }
     }
     // Shared encrypted vault remains private to each explicitly authorized
     // native section. This is enforced here, not merely by hiding UI buttons.

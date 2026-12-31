@@ -47,6 +47,11 @@ jobs:
           MINTERNET_BUILD_SHA: ${{ github.sha }}
       - run: |
           & qualification/session-durability/run.ps1
+      - name: Qualify permanent dynamic previous-release gate on same exact candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & qualification/session-durability/run.ps1 -ProductionGate
       - uses: actions/upload-artifact@v4
         with:
           name: exact-session-qualified-candidate

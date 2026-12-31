@@ -11,7 +11,7 @@
   // first paint, so known bookmarks never wait for network favicon requests.
   const thumbs=new Map(),thumbnailJobs=new Set();
   const pendingIconRequests=new Set();
-  let torBookmarkMode=false;
+  let torBookmarkMode=false,protectedBookmarkMode=false;
   try{
     const cached=JSON.parse(localStorage.getItem(ICON_STORE)||'{}');
     for(const [address,png] of Object.entries(cached||{}).slice(-220))
@@ -56,6 +56,27 @@
   let lastUndoJson=JSON.stringify(data);
   // Store only changed string spans, not a complete bookmark tree on every
   // edit. Renaming one item costs roughly that item's old name in history.
+  // Non-secret ordinary bookmark edits are durable. A patch containing
+  // authentication-bearing URLs or taken while viewing a protected tab
+  // remains session-only. Fingerprint prevents applying stale patches to a
+  // changed bookmark tree after a restart or a cloud sync.
+  function bookmarkFingerprint(value){
+    let a=2166136261,b=5381;
+    for(let i=0;i<value.length;i++){const n=value.charCodeAt(i);a=Math.imul(a^n,16777619);b=Math.imul(33,b)^n;}
+    return value.length+':'+(a>>>0).toString(16)+':'+(b>>>0).toString(16);
+  }
+  function durableBookmarkTree(raw){
+    try{
+      const value=JSON.parse(raw);
+      const safeKey=k=>!(/^(password|passwd|pwd|token|access[_-]token|refresh[_-]token|id[_-]token|api[_-]?key|credential[s]?|client[_-]secret|authorization|auth|session[_-]?id|session|code|otp|secret)$/i.test(k)||/[_-](?:secret|token)$/i.test(k));
+      const safeUrl=address=>{
+        const u=new URL(address);
+        return !u.username&&!u.password&&!u.hostname.toLowerCase().endsWith('.onion')&&[...u.searchParams.keys()].every(safeKey)&&[...new URLSearchParams(u.hash.slice(1)).keys()].every(safeKey);
+      };
+      const visit=items=>Array.isArray(items)&&items.every(x=>x.kind==='folder'?visit(x.children):x.kind==='link'&&safeUrl(x.url));
+      return visit(value.items);
+    }catch{return false;}
+  }
   function makeUndoPatch(before,after){
     let start=0;
     while(start<before.length&&start<after.length&&before[start]===after[start])start++;
@@ -63,13 +84,14 @@
     while(suffix<before.length-start&&suffix<after.length-start&&
       before[before.length-1-suffix]===after[after.length-1-suffix])suffix++;
     return {start,remove:after.length-start-suffix,
-      insert:before.slice(start,before.length-suffix)};
+      insert:before.slice(start,before.length-suffix),afterFingerprint:bookmarkFingerprint(after)};
   }
   function restoreUndoBookmark(patch){
     try{
       if(!patch||!Number.isSafeInteger(patch.start)||!Number.isSafeInteger(patch.remove)||
          patch.start<0||patch.remove<0||typeof patch.insert!=='string')return false;
       const now=JSON.stringify(data);
+      if(patch.afterFingerprint&&patch.afterFingerprint!==bookmarkFingerprint(now))return false;
       if(patch.start+patch.remove>now.length||patch.insert.length>950000)return false;
       const before=now.slice(0,patch.start)+patch.insert+now.slice(patch.start+patch.remove);
       const raw=JSON.parse(before);
@@ -93,7 +115,8 @@
     if(!skipUndo && json!==lastUndoJson && window.__TAURI__){
       const patch=makeUndoPatch(lastUndoJson,json);
       if(patch.insert.length<240000){
-        void api.command('undo-ui-checkpoint',{kind:'bookmarks',patch});
+        const durableSafe=!protectedBookmarkMode&&durableBookmarkTree(lastUndoJson)&&durableBookmarkTree(json);
+        void api.command('undo-ui-checkpoint',{kind:'bookmarks',patch,durableSafe});
       }
     }
     lastUndoJson=json;
@@ -1443,6 +1466,7 @@
   api.onState(state => {
     const tab = state.tabs.find(t => t.id === state.activeId);
     const nextTor=Boolean(tab?.tor);
+    protectedBookmarkMode=Boolean(tab?.private||tab?.tor||tab?.secretTab||tab?.secretPending);
     if(nextTor!==torBookmarkMode){
       torBookmarkMode=nextTor;
       if(torBookmarkMode){

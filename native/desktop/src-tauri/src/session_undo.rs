@@ -13,9 +13,53 @@ pub(super) fn safe_id(raw:&Value)->Option<u32>{
 }
 fn valid_sync(s:&str)->bool{s.len()==32&&s.bytes().all(|c|c.is_ascii_hexdigit())}
 fn ordinary(t:&Tab)->bool{!t.private&&!t.tor&&t.secret_id.is_none()}
+fn credential_key(k:&str)->bool{
+    let key=k.to_ascii_lowercase().replace('-',"_");
+    matches!(key.as_str(),"password"|"passwd"|"pwd"|"token"|"access_token"|"refresh_token"|"id_token"|"api_key"|"apikey"|
+        "credential"|"credentials"|"client_secret"|"authorization"|"auth"|"session"|"session_id"|"sessionid"|"code"|"otp"|"secret")
+        ||key.ends_with("_token")||key.ends_with("_secret")
+}
+fn credential_url(address:&str)->bool{
+    tauri::Url::parse(address).ok().is_some_and(|u|
+        !u.username().is_empty()||u.password().is_some()||
+        u.query_pairs().any(|(k,_)|credential_key(&k))||
+        u.fragment().is_some_and(|f|f.split('&').any(|v|
+            v.split_once('=').is_some_and(|(k,_)|credential_key(k)))))
+}
+pub(super) fn sensitive_tab(t:&Tab)->bool{ordinary(t)&&credential_url(&t.url)}
+// Private, Tor and Secret Tab actions do not enter even the durable metadata
+// log. URL credentials remain session-only for ordinary eligible history.
+pub(super) fn action_scope(app:&tauri::AppHandle,action:&str,value:&Value)->Option<bool>{
+    if matches!(action,"new-private"|"new-private-url"|"new-private-background-url"){return None;}
+    let state=app.state::<Mutex<Browser>>();
+    let b=state.lock().ok()?;
+    if action=="new" {return Some(true);}
+    if action=="new-url"{return Some(!value.as_str().or_else(||value["url"].as_str()).is_some_and(credential_url));}
+    if action=="new-background-url"{
+        let opener=value["openerTabId"].as_u64().and_then(|id|b.tabs.iter().find(|t|t.id as u64==id)).or_else(||b.active());
+        if opener.is_some_and(|t|!ordinary(t)){return None;}
+        return Some(!value.as_str().or_else(||value["url"].as_str()).is_some_and(credential_url));
+    }
+    if action=="close-many"{
+        let members=value.as_array()?.iter().filter_map(Value::as_u64).filter_map(|id|b.tabs.iter().find(|t|t.id as u64==id)).filter(|t|ordinary(t)).collect::<Vec<_>>();
+        return if members.is_empty(){None}else{Some(members.iter().any(|t|!sensitive_tab(t)))};
+    }
+    let explicit=if matches!(action,"pin"|"unpin"|"toggle-pin"|"duplicate"|"close"|"split-add"|"split-remove"){
+        value.as_u64().or_else(||value["id"].as_u64()).and_then(|id|b.tabs.iter().find(|t|t.id as u64==id))
+    }else{None};
+    let target=explicit.or_else(||b.active());
+    if let Some(t)=target{
+        if !ordinary(t){return None;}
+        if sensitive_tab(t){return Some(false);}
+        if action=="back"&&t.at>0&&t.history.get(t.at-1).is_some_and(|u|credential_url(u)){return Some(false);}
+        if action=="forward"&&t.history.get(t.at+1).is_some_and(|u|credential_url(u)){return Some(false);}
+    }
+    if action=="navigate"&&value.as_str().or_else(||value["address"].as_str()).is_some_and(credential_url){return Some(false);}
+    Some(true)
+}
 fn safe_url(url:&str)->bool{
     if url==HOME{return true;}
-    if url.len()>16384{return false;}
+    if url.len()>16384||credential_url(url){return false;}
     tauri::Url::parse(url).ok().is_some_and(|u|
         matches!(u.scheme(),"http"|"https")&&u.host_str().is_some()&&
         !u.host_str().is_some_and(|h|h.to_ascii_lowercase().ends_with(".onion"))&&
@@ -28,7 +72,7 @@ pub(super) fn label(action:&str)->&'static str{
         "pin"|"toggle-pin"|"unpin"=>"Pin/unpin tab",
         "duplicate"=>"Duplicate tab",
         "navigate"|"home"|"back"|"forward"=>"Navigate tab",
-        "split-add"|"split-remove"|"split-clear"=>"Change split view",
+        "split-add"|"split-remove"|"split-clear"|"split-drag"=>"Change split view",
         "groups"=>"Change tab group",
         "bookmarks"=>"Change bookmark",
         _=>"Change tabs",
@@ -96,16 +140,17 @@ fn decode_tab(raw:&Value)->Option<Tab>{
         pending_previous_url:None,opener_id:None,pending_chatgpt:None,sync_id,secret_id:None,secret_revealed:false})
 }
 fn bookmark_patch(ui:Option<&Value>)->Option<Value>{
-    let v=ui.filter(|v|v["kind"]=="bookmarks")?;
+    let v=ui.filter(|v|v["kind"]=="bookmarks"&&v["durableSafe"].as_bool()==Some(true))?;
     let p=&v["patch"];
     let start=p["start"].as_u64().filter(|n|*n<10_000_000)?;
     let remove=p["remove"].as_u64().filter(|n|*n<10_000_000)?;
     let insert=p["insert"].as_str().filter(|s|s.len()<=240_000)?;
-    Some(json!({"kind":"bookmarks","patch":{"start":start,"remove":remove,"insert":insert}}))
+    let fingerprint=p["afterFingerprint"].as_str().filter(|s|s.len()<=64&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b':'))?;
+    Some(json!({"kind":"bookmarks","durableSafe":true,"patch":{"start":start,"remove":remove,"insert":insert,"afterFingerprint":fingerprint}}))
 }
 fn encode_record(entry:&UndoState)->Value{
     let tabs=entry.tabs.iter().filter_map(encode_tab).collect::<Vec<_>>();
-    if tabs.len()!=entry.tabs.iter().filter(|t|ordinary(t)).count(){return Value::Null;}
+    if tabs.len()!=entry.tabs.iter().filter(|t|ordinary(t)&&!sensitive_tab(t)).count(){return Value::Null;}
     let allowed=tabs.iter().filter_map(|t|safe_id(&t["runtimeId"])).collect::<HashSet<_>>();
     let eligible=tabs.iter().filter_map(|t|t["syncId"].as_str().map(|s|(s.to_ascii_lowercase(),t["pinned"].as_bool()==Some(true)))).collect::<HashMap<_,_>>();
     let mut split=entry.split_ids.iter().filter(|id|allowed.contains(id)).copied().collect::<Vec<_>>();
@@ -136,7 +181,7 @@ fn decode_record(raw:&Value)->Option<UndoState>{
     Some(UndoState{tabs,active_id:safe_id(&raw["activeId"]).filter(|n|ids.contains(n)).unwrap_or(0),
         split_left:split_ids.len()==3&&raw["splitLeft"].as_bool()==Some(true),split_ids,ratios:ratios(&raw["ratios"]),archived,
         ui:bookmark_patch(Some(&raw["ui"])),group_session:session_persistence::sanitize_groups(&raw["groupSession"],&eligible),
-        action:clean_label(raw["action"].as_str().unwrap_or("")),created:raw["created"].as_u64().unwrap_or(0),disk_loaded:true})
+        action:clean_label(raw["action"].as_str().unwrap_or("")),created:raw["created"].as_u64().unwrap_or(0),disk_loaded:true,persistable:true})
 }
 // Recovered secondary tabs were not part of earlier primary actions; keep
 // them in all primary undo snapshots so an undo cannot close another window's
@@ -167,6 +212,7 @@ pub(super) fn encode_history(app:&tauri::AppHandle)->Value{
     let Ok(history)=state.0.lock()else{return json!([])};
     let mut bytes=2usize;let mut records=VecDeque::new();
     for entry in history.iter().rev().take(MAX_RECORDS){
+        if !entry.persistable{continue;}
         let record=encode_record(entry);
         if record.is_null(){break;}
         let Ok(size)=serde_json::to_vec(&record).map(|v|v.len()+1)else{break};
@@ -210,11 +256,19 @@ mod tests{
             t.pending_chatgpt=Some(PendingChatPrompt{text:"never-persist-prompt".into(),temporary:false});
         }
         let entry=UndoState{tabs:b.tabs.clone(),active_id:private,split_ids:vec![normal,private],split_left:false,ratios:(0.5,0.5),archived:vec![],
-            ui:Some(json!({"kind":"groups","before":"protected-group-name"})),group_session:Value::Null,action:"Close tab(s)".into(),created:1,disk_loaded:false};
+            ui:Some(json!({"kind":"groups","before":"protected-group-name"})),group_session:Value::Null,action:"Close tab(s)".into(),created:1,disk_loaded:false,persistable:true};
         let raw=encode_record(&entry);let text=raw.to_string();
         assert!(!text.contains("never-persist-prompt")&&!text.contains("secret-opaque")&&!text.contains("protected-group-name"));
         assert_eq!(raw["tabs"].as_array().unwrap().len(),1);assert_eq!(raw["activeId"],0);assert_eq!(raw["splitIds"],json!([]));
         let recovered=decode_record(&raw).unwrap();assert!(recovered.disk_loaded);assert_eq!(recovered.tabs[0].id,normal);
+    }
+    #[test]fn credentials_never_enter_undo_snapshot_or_unsafe_bookmark_patch(){
+        assert!(credential_url("https://example.invalid/?access_token=private"));
+        assert!(credential_url("https://example.invalid/#id_token=private"));
+        assert!(!safe_url("https://example.invalid/?client_secret=private"));
+        let bad=json!({"kind":"bookmarks","durableSafe":false,"patch":{"start":0,"remove":0,"insert":"secret","afterFingerprint":"0:0"}});
+        assert!(bookmark_patch(Some(&bad)).is_none());
+        assert!(!credential_url("https://example.invalid/?ordinary=example"));
     }
     #[test]fn durable_state_rejects_partial_invalid_records_and_keeps_exact_id(){
         let raw=json!({"tabs":[{"runtimeId":77,"syncId":"00000000000000000000000000000077","url":"https://example.invalid/test","history":["https://example.invalid/test"],"at":0}],"activeId":77,"action":"Close tab(s)"});

@@ -1,3 +1,4 @@
+param([switch]$ProductionGate)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 if($env:RUNNER_ENVIRONMENT -ne 'github-hosted'){throw 'Disposable GitHub-hosted Windows runner only'}
@@ -23,10 +24,30 @@ if($policyExisted -and (Get-Item $policy).GetValueNames() -contains $exeName){th
 $debugPort=9228
 if(@(Get-NetTCPConnection -State Listen -LocalPort $debugPort -ErrorAction SilentlyContinue).Count){throw 'Existing CDP listener'}
 try{
-  foreach($release in @(@{tag='v0.3.1-build.1577-g2088ba91';path=$old1577;sha=$expected1577},@{tag='v0.3.1-build.1578-g17a85675';path=$old1578;sha=$expected1578})){
-     $url="https://github.com/marcusdhaynes/Minternet/releases/download/$($release.tag)/Minternet-Windows-Portable-$($release.tag).exe"
-     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $release.path
-     if((Get-FileHash $release.path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $release.sha){throw 'Published previous EXE digest mismatch'}
+  if($ProductionGate){
+    if(!$env:GH_TOKEN){throw 'Production previous-release metadata requires the GitHub read token'}
+    $latest=gh api repos/marcusdhaynes/Minternet/releases/latest | ConvertFrom-Json
+    $tag=[string]$latest.tag_name
+    if($latest.draft -or $latest.prerelease -or $tag -notmatch '^v\d+\.\d+\.\d+-build\.\d+-g[0-9a-f]{8}$'){throw 'No verified previous Windows release'}
+    $name="Minternet-Windows-Portable-$tag.exe"
+    $base="https://github.com/marcusdhaynes/Minternet/releases/download/$tag"
+    $asset=@($latest.assets | Where-Object {$_.name -eq $name -and $_.browser_download_url -eq "$base/$name"})
+    if($asset.Count -ne 1 -or $asset[0].size -lt 100000 -or $asset[0].size -ge 50000000){throw 'Previous release asset metadata mismatch'}
+    $sums=Join-Path $root 'previous.SHA256SUMS.txt'
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS.txt" -OutFile $sums
+    $line=@(Get-Content $sums | Where-Object { $_ -match ('^[0-9a-fA-F]{64}\s+'+[regex]::Escape($name)+'$') })
+    if($line.Count -ne 1){throw 'Previous release checksum missing'}
+    $expected1577=($line[0] -split '\s+')[0].ToLowerInvariant()
+    if($asset[0].digest -and $asset[0].digest -ne ("sha256:"+$expected1577)){throw 'Previous release digest differs from checksum'}
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile $old1577
+    if((Get-FileHash $old1577 -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected1577){throw 'Previous release download hash mismatch'}
+    $env:MNTR_UPGRADE_PRODUCTION='1';$env:MNTR_UPGRADE_START_SHA=$expected1577;$env:MNTR_UPGRADE_START_TAG=$tag
+  }else{
+    foreach($release in @(@{tag='v0.3.1-build.1577-g2088ba91';path=$old1577;sha=$expected1577},@{tag='v0.3.1-build.1578-g17a85675';path=$old1578;sha=$expected1578})){
+      $url="https://github.com/marcusdhaynes/Minternet/releases/download/$($release.tag)/Minternet-Windows-Portable-$($release.tag).exe"
+      Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $release.path
+      if((Get-FileHash $release.path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $release.sha){throw 'Published previous EXE digest mismatch'}
+    }
   }
   Copy-Item $old1577 $target
   if(!$policyExisted){New-Item -Path $policy -Force | Out-Null}
@@ -41,7 +62,7 @@ try{
   $env:MNTR_UPGRADE_HASH=$hash
   $env:MNTR_UPGRADE_ROAMING=$roaming
   $env:MNTR_UPGRADE_CDP="http://127.0.0.1:$debugPort"
-  npm install --no-save --no-package-lock playwright@1.56.1
+  if(!(Test-Path 'node_modules/playwright/package.json')){npm install --no-save --no-package-lock playwright@1.56.1}
   node qualification/session-durability/verify.mjs
   if($LASTEXITCODE -ne 0){throw 'Exact upgrade session verification failed'}
   "PASS exact candidate session/undo upgrade SHA256=$hash bytes=$((Get-Item $candidate).Length)" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
@@ -54,6 +75,6 @@ try{
   Start-Sleep -Seconds 1
   Remove-ItemProperty -Path $policy -Name $exeName -ErrorAction SilentlyContinue
   if(!$policyExisted -and (Test-Path $policy) -and (Get-Item $policy).GetValueNames().Length -eq 0){Remove-Item $policy -ErrorAction SilentlyContinue}
-  foreach($key in @('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','WEBVIEW2_USER_DATA_FOLDER','MNTR_UPGRADE_ROOT','MNTR_UPGRADE_TARGET','MNTR_UPGRADE_PREVIOUS','MNTR_UPGRADE_CANDIDATE','MNTR_UPGRADE_HASH','MNTR_UPGRADE_ROAMING','MNTR_UPGRADE_CDP')){Remove-Item "Env:$key" -ErrorAction SilentlyContinue}
+  foreach($key in @('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','WEBVIEW2_USER_DATA_FOLDER','MNTR_UPGRADE_ROOT','MNTR_UPGRADE_TARGET','MNTR_UPGRADE_PREVIOUS','MNTR_UPGRADE_CANDIDATE','MNTR_UPGRADE_HASH','MNTR_UPGRADE_ROAMING','MNTR_UPGRADE_CDP','MNTR_UPGRADE_PRODUCTION','MNTR_UPGRADE_START_SHA','MNTR_UPGRADE_START_TAG')){Remove-Item "Env:$key" -ErrorAction SilentlyContinue}
   foreach($dir in @($root,$local,$roaming)){if(Test-Path -LiteralPath $dir){Remove-Item $dir -Recurse -Force}}
 }
