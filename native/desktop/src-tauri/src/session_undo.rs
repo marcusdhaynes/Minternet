@@ -242,6 +242,34 @@ pub(super) fn decode(data:&Value)->(VecDeque<UndoState>,VecDeque<Value>){
     }
     (entries,audit)
 }
+// Preserve independent-window histories for explicit recovery/inspection,
+// without storing raw current-tab URLs or making an unsafe mixed undo stack.
+pub(super) fn archive_payload(data:&Value)->Option<Value>{
+    let (history,audit)=decode(data);
+    if history.is_empty()&&audit.is_empty(){return None;}
+    Some(json!({"version":1,"undoHistory":history.iter().map(encode_record).filter(|v|!v.is_null()).collect::<Vec<_>>(),"undoAudit":audit}))
+}
+pub(super) fn archive_summaries(app:&tauri::AppHandle)->Value{
+    let Ok(dir)=app.path().app_data_dir() else{return json!([])};
+    let Ok(entries)=std::fs::read_dir(dir)else{return json!([])};
+    let mut paths=entries.flatten().filter_map(|entry|{
+        let name=entry.file_name();let name=name.to_str()?;
+        let suffix=name.strip_prefix("browser-session.recovered-window.")?.strip_suffix(".undo.json")?;
+        let (pid,nonce)=suffix.split_once('.')?;
+        if pid.parse::<u32>().is_err()||nonce.len()!=32||!nonce.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+        Some((entry.metadata().and_then(|m|m.modified()).ok(),entry.path()))
+    }).collect::<Vec<_>>();
+    paths.sort_by(|a,b|b.0.cmp(&a.0));
+    let summaries=paths.into_iter().take(10).filter_map(|(_,path)|{
+        let bytes=std::fs::read(path).ok()?;
+        if bytes.len()>MAX_UNDO_BYTES+50000{return None;}
+        let data=serde_json::from_slice::<Value>(&bytes).ok()?;
+        let (history,audit)=decode(&data);
+        Some(json!({"pending":history.len(),"completed":audit.len(),"actions":history.iter().rev().take(8)
+            .map(|e|json!({"action":e.action,"created":e.created})).collect::<Vec<_>>() }))
+    }).collect::<Vec<_>>();
+    json!(summaries)
+}
 #[cfg(test)]
 mod tests{
     use super::*;

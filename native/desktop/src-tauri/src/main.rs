@@ -1289,7 +1289,10 @@ fn session_is_secondary(app:&tauri::AppHandle)->bool{
         // Upgrade launches own the primary session. Never permanently cache a
         // transient lock failure as an empty secondary browser after updating.
         let update=std::env::args_os().any(|a|a==std::ffi::OsStr::new("--minternet-update-confirm"));
-        let deadline=Instant::now()+Duration::from_secs(if update{15}else{0});
+        // Normal direct launches might be a user's immediate restart while
+        // the old WebView2 process is finishing its close. A bounded grace
+        // period still preserves intentional independently spawned windows.
+        let deadline=Instant::now()+Duration::from_secs(if update{15}else{5});
         loop{
             if file.try_lock().is_ok(){return Some(file);}
             if Instant::now()>=deadline{return None;}
@@ -1355,7 +1358,19 @@ fn recoverable_window_sessions(dir:&std::path::Path)->Vec<(PathBuf,Value)>{
     }).collect()
 }
 fn consume_window_checkpoints(paths:&[(PathBuf,Value)]){
-    for (path,_) in paths{
+    for (path,data) in paths{
+        // Merged tabs are durable in the primary file, but each secondary
+        // window's independent Undo timeline has different numeric IDs.
+        // Archive only its privacy-filtered durable Undo records before
+        // retiring the shard; never blend it with unrelated primary actions.
+        if let Some(payload)=session_undo::archive_payload(data){
+            let Some(name)=path.file_name().and_then(|v|v.to_str()).and_then(|v|v.strip_prefix("browser-session.window.")).and_then(|v|v.strip_suffix(".json")) else{continue};
+            let archive=path.with_file_name(format!("browser-session.recovered-window.{name}.undo.json"));
+            let Ok(bytes)=serde_json::to_vec(&payload) else{continue};
+            if archive.exists(){
+                if std::fs::read(&archive).ok().and_then(|v|serde_json::from_slice::<Value>(&v).ok()).as_ref()!=Some(&payload){continue;}
+            }else if write_session_file(&archive,&bytes).is_err(){continue;}
+        }
         for candidate in session_candidate_paths(path){
             let _=std::fs::remove_file(candidate);
         }
@@ -8889,8 +8904,12 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
     if name=="undo-status" {
         if webview.label()!="chrome"{return Err("Undo status belongs to trusted browser chrome".into());}
         let history=app.state::<UndoHistory>();
-        let list=history.0.lock().map_err(|e|e.to_string())?;
-        return Ok(json!({"count":list.len(),"next":list.back().map(|e|e.action.clone()),"log":session_undo::encode_audit(&app)}));
+        let (count,next)={
+            let list=history.0.lock().map_err(|e|e.to_string())?;
+            (list.len(),list.back().map(|e|e.action.clone()))
+        };
+        return Ok(json!({"count":count,"next":next,"log":session_undo::encode_audit(&app),
+            "archivedWindows":session_undo::archive_summaries(&app)}));
     }
     if name=="undo" {
         if webview.label()!="chrome"{return Err("Undo belongs to trusted browser chrome".into());}

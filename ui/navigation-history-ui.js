@@ -68,6 +68,18 @@
       undo.addEventListener('click',()=>{close();void Promise.resolve(window.minternetUndoLast?.()).catch(()=>{});});
       // Undo is the first actionable option, even when no Back history exists.
       list.append(undo);
+      const archived=Array.isArray(undoStatus?.archivedWindows)?undoStatus.archivedWindows:[];
+      if(archived.length){
+        const row=document.createElement('small');row.className='navigation-history-entry';
+        row.textContent='Separate recovered window logs: '+archived.length;
+        row.title='Independent histories are archived, not mixed with this window’s Undo.';
+        list.append(row);
+        for(const item of archived.flatMap(x=>Array.isArray(x.actions)?x.actions:[]).slice(0,3)){
+          if(typeof item?.action!=='string')continue;
+          const note=document.createElement('small');note.className='navigation-history-entry';
+          note.textContent='Archived: '+item.action;list.append(note);
+        }
+      }
       for(const event of (Array.isArray(undoStatus?.log)?undoStatus.log.slice(-5).reverse():[])){
         if(typeof event?.action!=='string'||!Number.isFinite(event.undoneAt))continue;
         const row=document.createElement('small');row.className='navigation-history-entry';

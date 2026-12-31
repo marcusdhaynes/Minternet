@@ -277,6 +277,19 @@ let phase='start';try{
  const undoMerged=await assertSession(c,e,true);
  assert(undoMerged.tabs.some(t=>t.syncId===secTab.syncId),'Primary undo discarded recovered independent-window tab');
  assert(undoMerged.groupSession.tabState.some(t=>t.syncId===secTab.syncId&&t.groupId===group),'Primary undo discarded recovered group assignment');
- console.log('PASS separate real second-window checkpoint merged and retained across primary undo');
+ const archive=await command(c,'undo-status');
+ assert(archive.archivedWindows.some(w=>w.pending>0&&w.actions.some(a=>a.action==='Change tab group')),'Independent secondary group Undo history was not durably archived and visible');
+ console.log('PASS separate real second-window checkpoint merged and retained across primary undo; independent secondary Undo timeline archived and inspectable');
+ // An immediate direct reopen while the previous primary is in its final
+ // close must acquire the same lease; explicit new-window launches above
+ // still stay separate. No default launch is misclassified as empty.
+ phase='rapid direct reopen primary handoff';
+ const reopenFast=launch(target);await delay(800);assert(live(reopenFast.pid));
+ await quit(c,pid);pid=reopenFast.pid;
+ await until(()=>readPrimary().windowPid===pid,'Rapid reopen did not acquire primary lease',20000);
+ c=(await getChrome()).chrome;
+ assert.equal(await c.evaluate(()=>window.__minternetSecondaryWindow),false);
+ await assertSession(c,e,true);
+ console.log('PASS rapid direct reopen while old primary still closing retained all tabs/groups');
  await quit(c,pid);
 }catch(e){console.error('UPGRADE QUALIFICATION FAILED phase='+phase,e);throw e;}
