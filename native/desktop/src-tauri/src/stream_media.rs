@@ -16,15 +16,37 @@ struct FrameSource {handle:stream_frames::FrameRef,url:String}
 struct Source {id:u32,label:String,url:String,key:String,frame:Option<FrameSource>}
 #[derive(Default)]
 pub(super) struct StreamState {session:Mutex<Option<Source>>, pub(super) transition:Mutex<()>}
-fn selected_source(app:&AppHandle,id:u32)->Result<Source,String>{
+fn tab_identity(app:&AppHandle,id:u32)->Result<(String,String,Option<String>),String>{
     let state=app.state::<Mutex<Browser>>();
     let browser=state.lock().map_err(|e|e.to_string())?;
     let t=browser.tabs.iter().find(|t|t.id==id&&!t.private&&!t.tor&&t.secret_id.is_none())
         .ok_or("Select a normal browser tab")?;
     let label=t.view.clone().ok_or("The tab is not currently loaded")?;
-    let url=tauri::Url::parse(&t.url).map_err(|_|"Unsupported source tab address")?;
-    if !matches!(url.scheme(),"http"|"https"){return Err("Only ordinary website tabs can be mirrored".into());}
-    Ok(Source{id,label,url:url.to_string(),key:String::new(),frame:None})
+    Ok((label,t.url.clone(),t.pending_previous_url.clone()))
+}
+// The address-bar model can legitimately lag same-document SPA navigation.
+// Use the selected native controller's actual document URL, never an address
+// obtained from website script. Still refuse the OLD document during an
+// outstanding browser-initiated navigation, and recheck privacy/identity.
+fn source_address(actual:&tauri::Url,cached:&str,previous:Option<&str>)->Result<String,String>{
+    let address=actual.as_str();
+    if cached==super::HOME||!super::is_real_page_url(address)||
+       matches!(actual.host_str(),Some("tauri.localhost"|"asset.localhost"|"ipc.localhost")){
+        return Err("Only ordinary website tabs can be mirrored".into());
+    }
+    if previous==Some(address)&&cached!=address{return Err("The source tab is navigating.".into());}
+    Ok(address.to_owned())
+}
+fn selected_source(app:&AppHandle,id:u32)->Result<Source,String>{
+    let (label,_,_)=tab_identity(app,id)?;
+    let view=app.get_webview(&label).ok_or("The source tab closed.")?;
+    let actual=view.url().map_err(|e|e.to_string())?;
+    let (current,cached,previous)=tab_identity(app,id)?;
+    if current!=label{return Err("The source tab changed.".into());}
+    let url=source_address(&actual,&cached,previous.as_deref())?;
+    let source=Source{id,label,url,key:String::new(),frame:None};
+    if is_smoke(&source)&&cached!=source.url{smoke_stage("native-source-spa-cache-stale");}
+    Ok(source)
 }
 fn checked_view(app:&AppHandle,s:&Source)->Result<Webview,String>{
     let now=selected_source(app,s.id)?;
@@ -44,18 +66,40 @@ fn visible_area(v:&Value)->u64{
     if v.get("playing").and_then(Value::as_bool)!=Some(true){return 0;}
     v.get("area").and_then(Value::as_u64).filter(|a|*a>0&&*a<=16384u64*16384).unwrap_or(0)
 }
-fn frame_choice(rx:mpsc::Receiver<stream_frames::Reply>,deadline:std::time::Instant)->Option<(stream_frames::FrameRef,u64)>{
-    let mut best=None;
-    while let Ok((handle,raw))=rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())){
-        if raw.len()<1024{
-            if let Ok(v)=parse(&raw){
-                let area=visible_area(&v);
-                if area>0&&best.as_ref().is_none_or(|(_,old)|area>*old){best=Some((handle,area));}
-            }
+#[derive(Default)]
+struct Discovery {restricted:bool,unavailable:bool,slow:bool}
+impl Discovery {
+    fn note(&mut self,v:&Value){
+        match v.get("reason").and_then(Value::as_str){
+            Some("restricted")=>self.restricted=true,
+            Some("unavailable")=>self.unavailable=true,
+            _=>{}
         }
-        if std::time::Instant::now()>=deadline{break;}
+    }
+}
+fn frame_choice_with_status(rx:mpsc::Receiver<stream_frames::Reply>,deadline:std::time::Instant,status:&mut Discovery)->Option<(stream_frames::FrameRef,u64)>{
+    let mut best=None;
+    loop{
+        match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())){
+            Ok((handle,raw))=>{
+                if raw.len()<1024{
+                    if let Ok(v)=parse(&raw){
+                        status.note(&v);
+                        let area=visible_area(&v);
+                        if area>0&&best.as_ref().is_none_or(|(_,old)|area>*old){best=Some((handle,area));}
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout)=>{status.slow=true;break;}
+            Err(mpsc::RecvTimeoutError::Disconnected)=>break
+        }
+        // Drain already delivered responses even after the shared deadline.
+        // A slow first tab must not conceal another tab's available result.
     }
     best
+}
+fn frame_choice(rx:mpsc::Receiver<stream_frames::Reply>,deadline:std::time::Instant)->Option<(stream_frames::FrameRef,u64)>{
+    frame_choice_with_status(rx,deadline,&mut Discovery::default())
 }
 fn parse(raw:&str)->Result<Value,String>{
     if raw.len()>MAX_REPLY{return Err("Live preview batch exceeded its buffer limit.".into());}
@@ -133,7 +177,11 @@ pub(super) fn smoke_stage(stage:&str){
     }
 }
 fn is_smoke(s:&Source)->bool{
-    smoke_enabled()&&std::env::var("MINTERNET_STREAM_SMOKE_URL").ok().as_deref()==Some(s.url.as_str())
+    if !smoke_enabled(){return false;}
+    let Ok(base)=std::env::var("MINTERNET_STREAM_SMOKE_URL") else{return false;};
+    if base==s.url{return true;}
+    std::env::var("MINTERNET_STREAM_SMOKE_SPA").ok().as_deref()==Some("1")&&
+        tauri::Url::parse(&base).ok().and_then(|u|u.join("/watch").ok()).is_some_and(|u|u.as_str()==s.url)
 }
 pub(super) fn stop(app:&AppHandle,key:Option<&str>){
     let state=app.state::<StreamState>();
@@ -151,6 +199,14 @@ pub(super) fn stop(app:&AppHandle,key:Option<&str>){
 }
 // Qualification checks the actual native selected source and active tab at
 // decoded-frame proof time, not just the fixture's previous DOM observation.
+pub(super) fn smoke_foreground_spa(app:&AppHandle)->bool{
+    if !smoke_enabled()||std::env::var("MINTERNET_STREAM_SMOKE_SPA").ok().as_deref()!=Some("1"){return false;}
+    let Some(source)=app.state::<StreamState>().session.lock().ok().and_then(|s|s.clone())else{return false;};
+    let Ok(base)=std::env::var("MINTERNET_STREAM_SMOKE_URL") else{return false;};
+    if !tauri::Url::parse(&base).ok().and_then(|u|u.join("/watch").ok()).is_some_and(|u|u.as_str()==source.url){return false;}
+    let active=app.state::<Mutex<Browser>>().lock().map(|b|b.active_id==source.id).unwrap_or(false);
+    active&&source.frame.is_none()&&checked_view(app,&source).is_ok()
+}
 pub(super) fn smoke_embedded(app:&AppHandle)->bool{
     app.state::<StreamState>().session.lock().ok().and_then(|s|s.as_ref().map(|s|s.frame.is_some())).unwrap_or(false)
 }
@@ -179,30 +235,46 @@ pub(super) fn list(app:&AppHandle)->Result<Value,String>{
     };
     // All probes are dispatched before waiting, so a suspended or busy page
     // cannot multiply the UI wait by the number of tabs.
-    let mut probes=Vec::new();
+    let mut tops=Vec::new();
+    let mut diagnostics=Discovery::default();
+    // Send top-level probes first, with the active tab first in ids. Large
+    // sites can host many advertisement or utility frames; dispatching those
+    // before their ordinary player made the active player miss the deadline.
     for (id,title) in ids{
         let Ok(s)=selected_source(app,id) else{continue;};
         let Ok(view)=checked_view(app,&s) else{continue;};
-        let frames=stream_frames::probe(&view,frame_probe_script(""));
         let (tx,rx)=mpsc::sync_channel(1);
         let _=view.eval_with_callback(&script(&s,"probe",None),move|value|{
             if value.len()<1024{let _=tx.send(value.to_string());}
         });
+        tops.push((s,title,rx));
+    }
+    let mut probes=Vec::new();
+    for (s,title,rx) in tops{
+        let Ok(view)=checked_view(app,&s) else{continue;};
+        let frames=stream_frames::probe(&view,frame_probe_script(""));
         probes.push((s,title,rx,frames));
     }
-    let until=std::time::Instant::now()+Duration::from_millis(1300);
+    let until=std::time::Instant::now()+Duration::from_millis(2500);
     let mut result=Vec::new();
     for (s,title,rx,frames) in probes{
-        let raw=rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).ok();
-        let area=raw.as_ref().and_then(|x|parse(x).ok()).as_ref().map(visible_area).unwrap_or(0);
+        let raw=match rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())){
+            Ok(raw)=>Some(raw),
+            Err(mpsc::RecvTimeoutError::Timeout)=>{diagnostics.slow=true;None}
+            Err(mpsc::RecvTimeoutError::Disconnected)=>None
+        };
+        let parsed=raw.as_ref().and_then(|x|parse(x).ok());
+        if let Some(v)=&parsed{diagnostics.note(v);}
+        let area=parsed.as_ref().map(visible_area).unwrap_or(0);
         let playing=area>0;
         if is_smoke(&s){smoke_stage(&format!("native-source-probe replied={} playing={playing}",raw.is_some()));}
-        let embedded=frame_choice(frames,until).is_some_and(|(_,frame_area)|frame_area>area);
+        let embedded=frame_choice_with_status(frames,until,&mut diagnostics).is_some_and(|(_,frame_area)|frame_area>area);
         if (playing||embedded)&&checked_view(app,&s).is_ok(){
             result.push(json!({"id":s.id,"title":title,"embedded":embedded}));
         }
     }
-    Ok(json!({"ok":true,"tabs":result}))
+    Ok(json!({"ok":true,"tabs":result,"diagnostics":{
+        "restricted":diagnostics.restricted,"unavailable":diagnostics.unavailable,"slow":diagnostics.slow}}))
 }
 pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
     let state=app.state::<StreamState>();
@@ -216,9 +288,10 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
     // top-level player and eligible embedded players; a small incidental video
     // cannot preempt a larger embedded player. Ties prefer the top document.
     let view=checked_view(app,&source)?;
-    let frames=stream_frames::probe(&view,frame_probe_script(""));
-    let deadline=std::time::Instant::now()+Duration::from_millis(1300);
     let top_area=request(app,&source,"probe",None).ok().as_ref().map(visible_area).unwrap_or(0);
+    let frames=stream_frames::probe(&view,frame_probe_script(""));
+    // Leave the one-use four-second grant enough time for starting capture.
+    let deadline=std::time::Instant::now()+Duration::from_millis(1300);
     let best=frame_choice(frames,deadline);
     if let Some((handle,_))=best.filter(|(_,area)|*area>top_area){
         let grant=stream_frames::execute(&view,handle,frame_probe_script(&source.key)).recv_timeout(Duration::from_millis(1500))
@@ -243,7 +316,10 @@ pub(super) fn start(app:&AppHandle,id:u32)->Result<Value,String>{
     let key=source.key.clone();
     let smoke=is_smoke(&source);
     if smoke{smoke_stage("native-source-encoding-started");}
-    let selection=json!({"stream":true,"key":key,"mime":mime,"width":width,"height":height,"name":"Live Stream","streamSmoke":smoke});
+    let smoke_format=if smoke&&std::env::var("MINTERNET_STREAM_SMOKE_SPA").ok().as_deref()==Some("1"){
+        std::env::var("MINTERNET_STREAM_SMOKE_FORMAT").ok().filter(|f|matches!(f.as_str(),"url"|"mse"|"blob"))
+    }else{None};
+    let selection=json!({"stream":true,"key":key,"mime":mime,"width":width,"height":height,"name":"Live Stream","streamSmoke":smoke,"streamSmokeFormat":smoke_format});
     *state.session.lock().map_err(|e|e.to_string())?=Some(source);
     *app.state::<LocalMediaPath>().0.lock().map_err(|e|e.to_string())?=None;
     *app.state::<LocalMediaSelection>().0.lock().map_err(|e|e.to_string())?=Some(selection.clone());
@@ -336,6 +412,15 @@ mod tests{
    tx.send((c,json!({"playing":true,"area":u64::MAX}).to_string())).unwrap();
    drop(tx);assert_eq!(frame_choice(rx,std::time::Instant::now()+Duration::from_millis(100)),Some((b,640*360)));
    assert_eq!(visible_area(&json!({"playing":false,"area":100})),0);
+ }
+ #[test]fn native_spa_address_does_not_require_the_stale_address_bar(){
+   let url=tauri::Url::parse("https://example.com/watch?v=synthetic").unwrap();
+   assert_eq!(source_address(&url,"https://example.com/",None).unwrap(),url.as_str());
+   assert!(source_address(&url,"https://example.com/next",Some(url.as_str())).is_err());
+   assert_eq!(source_address(&url,url.as_str(),Some("https://example.com/")).unwrap(),url.as_str());
+   for address in ["about:blank","file:///tmp/x","blob:https://example.com/x","http://tauri.localhost/warmup.html","http://tauri.localhost/index.html","http://asset.localhost/media"]{
+     assert!(source_address(&tauri::Url::parse(address).unwrap(),address,None).is_err());
+   }
  }
  #[test]fn bounds_and_format(){
    assert!(validate_batch(json!({"chunks":["YWJj"]})).is_ok());

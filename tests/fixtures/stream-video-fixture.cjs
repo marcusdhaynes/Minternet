@@ -41,21 +41,73 @@ video.play().then(()=>stage('play-resolved')).catch(()=>stage('play-rejected'));
 </script>`;
 let requests=0;
 const embedded=process.env.MINTERNET_STREAM_SMOKE_EMBEDDED==='1';
+const spa=process.env.MINTERNET_STREAM_SMOKE_SPA==='1';
+const format=process.env.MINTERNET_STREAM_SMOKE_FORMAT;
+const finite=spa&&['url','mse','blob'].includes(format);
+const bytes=finite?fs.readFileSync(process.env.MINTERNET_STREAM_SMOKE_FILE):null;
+if(finite&&embedded)throw Error('Separate active-document format fixture required');
+const finiteHtml=finite?`<!doctype html><title>Minternet synthetic finite SPA player</title>
+<style>body{margin:0;background:#222} #shell{position:relative;width:720px;height:440px;overflow:hidden}
+#source{display:block;position:absolute;width:640px;height:360px;left:0;top:0}</style>
+<div id="shell"><video id="source" muted autoplay playsinline controls></video></div>
+<script>
+const video=document.getElementById('source'), mode=${JSON.stringify(format)};
+function stage(name){try{navigator.sendBeacon('/stage/'+name,'');}catch{}}
+window.addEventListener('error',()=>stage('script-error'));
+const spare=document.createElement('div');spare.hidden=true;
+for(let i=0;i<14000;i++)spare.append(document.createElement('span'));document.body.append(spare);
+video.addEventListener('playing',()=>stage('playing'));
+(async()=>{
+ // Let the original document finish loading, then transition within the
+ // same document, with no title change, before starting playback.
+ await new Promise(r=>setTimeout(r,650));
+ history.pushState({synthetic:true},'', '/watch');stage('spa-route-changed');
+ if(mode==='url')video.src='/synthetic.webm';
+ else{
+   const response=await fetch('/synthetic.webm');
+   if(!response.ok)throw Error('Generated fixture unavailable');
+   if(mode==='blob')video.src=URL.createObjectURL(await response.blob());
+   else{
+     const data=await response.arrayBuffer();
+     const ms=new MediaSource();
+     video.src=URL.createObjectURL(ms);
+     await new Promise((resolve,reject)=>{ms.addEventListener('sourceopen',()=>{
+       try{
+         const b=ms.addSourceBuffer('video/webm;codecs=vp9');
+         b.addEventListener('updateend',()=>{ms.endOfStream();resolve()},{once:true});
+         b.addEventListener('error',reject,{once:true});b.appendBuffer(data);
+       }catch(e){reject(e);}
+     },{once:true});});
+   }
+ }
+ await video.play();stage('play-resolved');
+})().catch(()=>stage('play-rejected'));
+</script>`:null;
 let frameUrl=null;
 const server=http.createServer((req,res)=>{
   if(req.method==='POST'&&req.url?.startsWith('/stage/')){
     const name=req.url.slice(7);
-    const allowed=['script-started','script-error','metadata-ready','playing','source-hidden','source-visible','audio-running','audio-suspended','play-resolved','play-rejected'];
+    const allowed=['script-started','script-error','metadata-ready','playing','source-hidden','source-visible','audio-running','audio-suspended','play-resolved','play-rejected','spa-route-changed'];
     if(allowed.includes(name)&&requests++<32)fs.appendFileSync(marker+'.requests','source '+name+'\n');
     res.writeHead(204);return res.end();
   }
   if(requests++<32)fs.appendFileSync(marker+'.requests',req.url==='/'?'video request\n':req.url==='/blank'?'blank request\n':'other request\n');
+  if(finite&&req.url==='/synthetic.webm'){
+    let from=0,to=bytes.length-1,status=200;
+    const range=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range||'');
+    if(range){from=Number(range[1]);to=Math.min(to,range[2]?Number(range[2]):to);status=206;}
+    if(from>to){res.writeHead(416,{'Content-Range':'bytes */'+bytes.length});return res.end();}
+    const headers={'Content-Type':'video/webm','Accept-Ranges':'bytes','Content-Length':to-from+1,'Cache-Control':'no-store'};
+    if(status===206)headers['Content-Range']='bytes '+from+'-'+to+'/'+bytes.length;
+    res.writeHead(status,headers);return res.end(bytes.subarray(from,to+1));
+  }
   if(req.url==='/blank'){
     res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
     return res.end('<!doctype html><title>Unrelated blank synthetic tab</title><p>Blank non-video fixture.</p>');
   }
   if(req.url!=='/'){res.writeHead(404);return res.end();}
   res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
+  if(finite)return res.end(finiteHtml);
   if(embedded)return res.end('<!doctype html><title>Minternet cross-origin embedded stream</title>'+decoy+'<iframe allow="autoplay" src="'+frameUrl+'" width="400" height="240"></iframe>');
   res.end(html+decoy);
 });

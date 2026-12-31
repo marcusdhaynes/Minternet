@@ -7993,7 +7993,15 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         if selected.as_ref().and_then(|v|v.get("streamSmoke")).and_then(Value::as_bool)!=Some(true){
             return Err("No synthetic source selected".into());
         }
-        if !stream_media::smoke_background(&app){stream_media::smoke_stage("native-proof-background-mismatch");return Err("The selected source must be a loaded inactive tab".into());}
+        let spa=std::env::var("MINTERNET_STREAM_SMOKE_SPA").ok().as_deref()==Some("1");
+        let format=selected.as_ref().and_then(|v|v.get("streamSmokeFormat")).and_then(Value::as_str);
+        let finite=spa&&matches!(format,Some("url"|"mse"|"blob"));
+        // The original background/live watermark gate is unchanged; this
+        // independent synthetic format gate requires the actual SPA tab to
+        // remain selected, verifies native URL identity, and tests seeking.
+        if spa{
+            if !stream_media::smoke_foreground_spa(&app){return Err("The source must be the actual selected synthetic SPA document".into());}
+        }else if !stream_media::smoke_background(&app){stream_media::smoke_stage("native-proof-background-mismatch");return Err("The selected source must be a loaded inactive tab".into());}
         let embedded=stream_media::smoke_embedded(&app);
         let expected_embedded=std::env::var("MINTERNET_STREAM_SMOKE_EMBEDDED").ok().as_deref()==Some("1");
         if embedded!=expected_embedded{stream_media::smoke_stage("native-proof-embedded-mismatch");return Err("The selected source must match the real document or cross-origin frame fixture".into());}
@@ -8005,13 +8013,19 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
         let p95=value.get("p95LagMs").and_then(Value::as_u64).unwrap_or(u64::MAX);
         let gap=value.get("maxFrameGapMs").and_then(Value::as_u64).unwrap_or(u64::MAX);
         let sustained=value.get("sustainedMs").and_then(Value::as_u64).unwrap_or(0);
-        if frames<12||distinct<10||colors!=2||lag>2200||median>p95||p95>lag||p95>1200||gap>2200||sustained<4000||value.get("muted").and_then(Value::as_bool)!=Some(true)||value.get("controlsChecked").and_then(Value::as_bool)!=Some(true){
+        let live_latency_failed=!finite&&(lag>2200||median>p95||p95>lag||p95>1200);
+        let seek_failed=finite&&value.get("seekChecked").and_then(Value::as_bool)!=Some(true);
+        if frames<12||distinct<10||colors!=2||live_latency_failed||seek_failed||gap>2200||sustained<4000||value.get("muted").and_then(Value::as_bool)!=Some(true)||value.get("controlsChecked").and_then(Value::as_bool)!=Some(true){
             stream_media::smoke_stage(&format!("native-proof-rejected frames={frames} stamps={distinct} colors={colors} lag={lag} p95={p95} gap={gap} sustained={sustained}"));
             return Err("Live decoded frames or latency did not qualify".into());
         }
         let marker=std::env::temp_dir().join(format!("minternet-stream-{}.ok",std::process::id()));
-        std::fs::write(marker,format!("Live decoded frames {frames}; distinct stamps {distinct}; colors {colors}; maxLagMs {lag}; p50LagMs {median}; p95LagMs {p95}; maxFrameGapMs {gap}; sustainedMs {sustained}; muted true; background source true; embedded source {embedded}; source controls true"))
-            .map_err(|e|e.to_string())?;
+        let proof=if finite{
+            format!("Live decoded frames {frames}; distinct stamps {distinct}; colors {colors}; maxFrameGapMs {gap}; sustainedMs {sustained}; muted true; foreground source true; embedded source {embedded}; source controls true; seek checked true; format source {}",format.unwrap_or(""))
+        }else{
+            format!("Live decoded frames {frames}; distinct stamps {distinct}; colors {colors}; maxLagMs {lag}; p50LagMs {median}; p95LagMs {p95}; maxFrameGapMs {gap}; sustainedMs {sustained}; muted true; background source true; embedded source {embedded}; source controls true")
+        };
+        std::fs::write(marker,proof).map_err(|e|e.to_string())?;
         return Ok(json!({"ok":true}));
     }
     if name=="stream-media-poll"||name=="stream-media-stop"||name=="stream-media-control" {
@@ -11745,7 +11759,10 @@ fn main() {
                                 stream_media::smoke_stage("native-chrome-page-ready");
                                 if let Ok(target)=std::env::var("MINTERNET_STREAM_SMOKE_URL"){
                                     if stream_media::smoke_enabled(){
-                                        let script=include_str!("stream_media_smoke.js").replace("__FIXTURE_URL__",&json!(target).to_string());
+                                        let spa=std::env::var("MINTERNET_STREAM_SMOKE_SPA").ok().as_deref()==Some("1");
+                                        let script=include_str!("stream_media_smoke.js")
+                                            .replace("__FIXTURE_URL__",&json!(target).to_string())
+                                            .replace("__SPA_FIXTURE__",if spa{"true"}else{"false"});
                                         if view.eval(&script).is_ok(){stream_media::smoke_stage("native-chrome-script-scheduled");}
                                         else{stream_media::smoke_stage("native-chrome-script-failed");}
                                     }
