@@ -244,6 +244,9 @@ fn prepare(app:&AppHandle)->Result<(),String>{
         .is_none_or(|s|!s.eq_ignore_ascii_case("exe")) {
         return Err("Portable update requires an installed Windows EXE".into());
     }
+    if super::session_is_secondary(app){
+        return Err("Close the main browser window and restart Minternet before installing an update from a secondary window.".into());
+    }
     let parent=target.parent().ok_or("Executable has no parent directory")?;
     let probe=parent.join(format!(".minternet-update-probe-{}",std::process::id()));
     fs::write(&probe,b"write-permission-test").map_err(|e|
@@ -281,7 +284,7 @@ fn prepare(app:&AppHandle)->Result<(),String>{
     // WebView state and session persistence belong on the UI thread.
     app.run_on_main_thread(move||{
         super::refresh_session_urls(&handle);
-        if let Err(error)=super::save_session(&handle){
+        if let Err(error)=super::save_session(&handle).and_then(|_|super::archive_update_session(&handle)){
             report(&handle,"error",&format!("Could not preserve the browser session: {error}"));
             return;
         }
@@ -359,7 +362,7 @@ pub fn maybe_run_helper()->bool{
             // Never leave a previously usable EXE closed when a write-lock,
             // antivirus, permission, or startup failure aborts installation.
             if let Some(target)=fallback.filter(|p|
-                p.is_file() && p.extension().and_then(|x|x.to_str()).is_some_and(|x|x.eq_ignore_ascii_case("exe"))) {
+                !old_pid.is_some_and(super::session_lifecycle::is_running) && p.is_file() && p.extension().and_then(|x|x.to_str()).is_some_and(|x|x.eq_ignore_ascii_case("exe"))) {
                 let _=Command::new(target).spawn();
             }
         }
@@ -373,7 +376,7 @@ pub fn maybe_run_helper()->bool{
 #[cfg(windows)]
 fn run_helper(target:&Path,old_pid:u32,expected:&str)->Result<(),String>{
     // Only accept the exact portable target under an existing parent directory.
-    if old_pid==std::process::id() || !target.is_absolute() || !target.is_file(){
+    if old_pid==0 || old_pid==std::process::id() || !target.is_absolute() || !target.is_file(){
         return Err("Invalid update target".into());
     }
     if expected.len()!=64 || !expected.bytes().all(|b|b.is_ascii_hexdigit()){
@@ -388,6 +391,16 @@ fn run_helper(target:&Path,old_pid:u32,expected:&str)->Result<(),String>{
     let marker=self_exe.parent().ok_or("Missing helper folder")?.join("startup-confirmed");
     // Never overwrite a pre-existing backup or silently discard user files.
     if backup.exists(){return Err("A previous update backup exists; refusing unsafe overwrite".into());}
+    // Windows permits renaming some running image files. A successful rename
+    // is NOT proof that the old browser released its primary session lock.
+    // Never launch replacement while its old process is still running.
+    let deadline=std::time::Instant::now()+Duration::from_secs(30);
+    while super::session_lifecycle::is_running(old_pid){
+        if std::time::Instant::now()>=deadline{
+            return Err("Original Minternet process has not fully exited; update deferred without changing the EXE".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let mut moved=false;
     let mut last_error=String::new();
     for _ in 0..240{
@@ -483,6 +496,7 @@ pub fn confirm_startup_when_ready(app:&AppHandle){
             let handle=app.clone();
             let done=acknowledged.clone();
             if app.run_on_main_thread(move||{
+                if super::session_is_secondary(&handle)||!super::session_restore_ready(){return;}
                 let Some(chrome)=handle.get_webview("chrome") else{return};
                 let _=chrome.eval_with_callback(
                     "Boolean(document.readyState==='complete' && document.getElementById('addressForm') && document.getElementById('address') && typeof window.minternet?.command==='function')",

@@ -1,0 +1,54 @@
+name: Minternet exact released session upgrade qualification
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: node --test
+  native:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/session-durability-')
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop/src-tauri -> target
+          cache-on-failure: true
+      - run: |
+          npm install --no-fund --no-audit
+          python -m pip install --disable-pip-version-check --quiet pillow
+          python scripts/generate_icons.py
+          cargo check --release --manifest-path src-tauri/Cargo.toml
+          npm run build
+          cargo test --release --manifest-path src-tauri/Cargo.toml
+        working-directory: native/desktop
+        env:
+          MINTERNET_BUILD_RUN_ID: ${{ github.run_number }}
+          MINTERNET_BUILD_SHA: ${{ github.sha }}
+      - run: |
+          & qualification/session-durability/run.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-session-qualified-candidate
+          path: native/desktop/src-tauri/target/release/minternet_native.exe
+          if-no-files-found: error

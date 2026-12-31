@@ -32,6 +32,7 @@ mod crx_identity;
 mod portable_updater;
 mod session_lifecycle;
 mod session_persistence;
+mod session_undo;
 mod auth_popup;
 mod popup_blocker;
 mod passkey_support;
@@ -809,7 +810,7 @@ struct SplitThreeLeft(Mutex<bool>);
 struct SplitRatios(Mutex<(f64,f64)>);
 // Only one layout is composited at a time. Other independent SuperTabs keep
 // their own membership and ratios without opening extra native controllers.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
 struct SavedSplit { ids:Vec<u32>, split_left:bool, ratios:(f64,f64) }
 #[derive(Default)]
@@ -860,8 +861,12 @@ fn remove_archived_pane(app:&tauri::AppHandle,id:u32){
         archive.retain(|layout|layout.ids.len()>1);
     }
 }
-struct UndoState { tabs: Vec<Tab>, active_id:u32, split_ids:Vec<u32>, split_left:bool, ratios:(f64,f64), archived:Vec<SavedSplit>, ui:Option<Value> }
+struct UndoState { tabs: Vec<Tab>, active_id:u32, split_ids:Vec<u32>, split_left:bool,
+    ratios:(f64,f64), archived:Vec<SavedSplit>, ui:Option<Value>, group_session:Value,
+    action:String, created:u64, disk_loaded:bool }
 struct UndoHistory(Mutex<VecDeque<UndoState>>);
+#[derive(Default)]
+struct UndoAudit(Mutex<VecDeque<Value>>);
 // Secret bookmarks keep their pre-existing opaque checkpoint semantics.
 // Ordinary Private/Tor sessions are ephemeral: an undo cannot revive or
 // retain their URLs, titles, history, or an obsolete Tor controller.
@@ -899,8 +904,9 @@ fn private_and_tor_undo_keeps_only_current_ephemeral_controllers(){
     assert_eq!(preserved.view.as_deref(),Some("live-private-controller"));
 }
 
-fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {
-    let (tabs,active_id)={
+fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {remember_undo_for(app,ui,"tab-change");}
+fn remember_undo_for(app:&tauri::AppHandle, ui:Option<Value>, action:&str) {
+    let (tabs,active_id,group_session)={
         let state=app.state::<Mutex<Browser>>();
         let Ok(browser)=state.lock() else{return};
         let safe=browser.tabs.iter().filter(|tab|!undo_ephemeral(tab)).map(|tab|{
@@ -916,7 +922,8 @@ fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {
             saved
         }).collect::<Vec<_>>();
         let active_id=if safe.iter().any(|tab|tab.id==browser.active_id){browser.active_id}else{0};
-        (safe,active_id)
+        let groups=session_undo::capture_groups(&browser,ui.as_ref());
+        (safe,active_id,groups)
     };
     let mut split_ids=app.state::<SplitState>().0.lock().map(|s|s.clone()).unwrap_or_default();
     let ratios=app.state::<SplitRatios>().0.lock().map(|r|*r).unwrap_or((0.5,0.5));
@@ -931,12 +938,16 @@ fn remember_undo(app:&tauri::AppHandle, ui:Option<Value>) {
         for id in excluded{remove_split_pane(&mut layout.ids,id,&mut layout.split_left);}
     }
     archived.retain(|layout|layout.ids.len()>1);
-    let snapshot=UndoState{tabs,active_id,split_ids,split_left,ratios,archived,ui};
+    let snapshot=UndoState{tabs,active_id,split_ids,split_left,ratios,archived,ui,
+        group_session,action:session_undo::label(action).into(),created:session_undo::now(),disk_loaded:false};
     let history=app.state::<UndoHistory>();
     if let Ok(mut list)=history.0.lock(){
         if list.len()>=100{list.pop_front();}
         list.push_back(snapshot);
     };
+    // Keep the pre-action snapshot durable even if the next action is a
+    // metadata-only mutation or the process is immediately interrupted.
+    let _=save_session_checkpoint(app);
 }
 fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
     let entry={
@@ -946,12 +957,20 @@ fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
     };
     let Some(mut entry)=entry else{return Ok(None)};
     let ui=entry.ui.take();
+    let restored_groups=entry.group_session.clone();
+    let action=entry.action.clone();
     let mut to_close=Vec::new();
     {
         let state=app.state::<Mutex<Browser>>();
         let mut browser=state.lock().map_err(|e|e.to_string())?;
         let preserve_active=browser.active().is_some_and(undo_ephemeral);
         restore_ephemeral_tabs(&mut entry.tabs,&browser.tabs);
+        if entry.disk_loaded{
+            for (index,tab) in browser.tabs.iter().enumerate().filter(|(_,t)|t.secret_id.is_some()){
+                entry.tabs.retain(|saved|saved.id!=tab.id);
+                entry.tabs.insert(index.min(entry.tabs.len()),tab.clone());
+            }
+        }
         for current in &browser.tabs{
             if undo_ephemeral(current){continue;}
             let original=entry.tabs.iter().find(|saved|saved.id==current.id);
@@ -967,6 +986,9 @@ fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
             }else{restored.view=None;}
         }
         browser.tabs=entry.tabs;
+        if restored_groups["version"].as_u64()==Some(3){
+            browser.group_session=session_persistence::sanitize_groups(&restored_groups,&eligible_group_tabs(&browser));
+        }
         if !preserve_active{browser.active_id=entry.active_id;}
         if !browser.tabs.iter().any(|tab|tab.id==browser.active_id){browser.active_id=0;}
         browser.next_id=browser.next_id.max(browser.tabs.iter().map(|t|t.id).max().unwrap_or(0)+1);
@@ -986,7 +1008,18 @@ fn undo_last(app:&tauri::AppHandle)->Result<Option<Value>,String> {
     invalidate_layout(app);
     save_pinned(app)?;
     activated(app)?;
+    if let Ok(mut audit)=app.state::<UndoAudit>().0.lock(){
+        if audit.len()>=100{audit.pop_front();}
+        audit.push_back(json!({"action":action,"undoneAt":session_undo::now()}));
+    }
     notify(app);
+    save_session_checkpoint(app)?;
+    // Ordinary groups are restored by stable IDs, not stale numeric UI
+    // assignments, and private/secret groups remain only in live chrome.
+    if ui.as_ref().is_some_and(|v|v["kind"]=="bookmarks"){return Ok(ui);}
+    if restored_groups["version"].as_u64()==Some(3){
+        return Ok(Some(json!({"kind":"groups-v3","snapshot":restored_groups})));
+    }
     Ok(Some(ui.unwrap_or(Value::Null)))
 }
 
@@ -1248,8 +1281,15 @@ fn session_is_secondary(app:&tauri::AppHandle)->bool{
         std::fs::create_dir_all(&dir).ok()?;
         let file=std::fs::OpenOptions::new().create(true).read(true).write(true)
             .truncate(false).open(dir.join("browser-session.primary.lock")).ok()?;
-        file.try_lock().ok()?;
-        Some(file)
+        // Upgrade launches own the primary session. Never permanently cache a
+        // transient lock failure as an empty secondary browser after updating.
+        let update=std::env::args_os().any(|a|a==std::ffi::OsStr::new("--minternet-update-confirm"));
+        let deadline=Instant::now()+Duration::from_secs(if update{15}else{0});
+        loop{
+            if file.try_lock().is_ok(){return Some(file);}
+            if Instant::now()>=deadline{return None;}
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }).is_none()
 }
 /* Restore the full non-private browsing session, including ordinary tabs.
@@ -1271,6 +1311,17 @@ fn session_file(app: &tauri::AppHandle) -> Result<PathBuf,String> {
     Ok(dir.join("browser-session.v1.json"))
 }
 static SESSION_CLOSING:AtomicBool=AtomicBool::new(false);
+static SESSION_RESTORE_READY:AtomicBool=AtomicBool::new(false);
+fn session_restore_ready()->bool{SESSION_RESTORE_READY.load(Ordering::Acquire)}
+fn archive_update_session(app:&tauri::AppHandle)->Result<(),String>{
+    let file=session_file(app)?;
+    let data=read_session_data(&file).ok_or("No complete session checkpoint available")?;
+    let generation=data["checkpointGeneration"].as_u64().unwrap_or(0);
+    let backup=file.with_file_name(format!("browser-session.update-generation-{generation}.json"));
+    if backup.exists(){return Ok(());}
+    let bytes=serde_json::to_vec(&data).map_err(|e|e.to_string())?;
+    write_session_file(&backup,&bytes)
+}
 static SESSION_WRITE:Mutex<()>=Mutex::new(());
 fn eligible_group_tabs(browser:&Browser)->HashMap<String,bool>{
     browser.tabs.iter().filter(|t|!t.private&&!t.tor&&t.secret_id.is_none())
@@ -1438,6 +1489,7 @@ fn restored_split_layout(data:&Value,restored:&HashMap<usize,u32>)->(Vec<u32>,bo
 fn save_session(app: &tauri::AppHandle) -> Result<(),String> {save_session_inner(app,true)}
 fn save_session_checkpoint(app:&tauri::AppHandle)->Result<(),String>{save_session_inner(app,false)}
 fn save_session_inner(app: &tauri::AppHandle,sample_live:bool) -> Result<(),String> {
+    if !session_restore_ready(){return Err("Session has not restored safely; previous checkpoints remain intact".into());}
     // A native renderer callback may re-enter notify while the main thread
     // samples live URLs. Never wait recursively on that session writer.
     // Checkpoint callers retry or retain ownership if the writer is busy.
@@ -1475,7 +1527,7 @@ fn save_session_inner(app: &tauri::AppHandle,sample_live:bool) -> Result<(),Stri
         let tabs=browser.tabs.iter().filter(|tab|!tab.private && !tab.tor &&
             tab.secret_id.is_none()).map(|tab|{
             let location=actual_urls.get(&tab.id).unwrap_or(&tab.url);
-            json!({"url":location,"pinned":tab.pinned,"syncId":tab.sync_id})
+            json!({"url":location,"pinned":tab.pinned,"syncId":tab.sync_id,"runtimeId":tab.id})
         }).collect::<Vec<_>>();
         let selected=browser.active().filter(|t|!t.private && !t.tor &&
             t.secret_id.is_none()).map(|t|t.id);
@@ -1493,10 +1545,12 @@ fn save_session_inner(app: &tauri::AppHandle,sample_live:bool) -> Result<(),Stri
             .filter(|saved|saved["slots"].as_array().is_some_and(|ids|ids.len()>1)).collect::<Vec<_>>();
         json!({"version":1,"tabs":tabs,"active":active,"split":layout,"archivedSplits":layouts,
             "groupSession":session_persistence::sanitize_groups(&browser.group_session,&eligible_group_tabs(&browser)),
-            "windowPid":std::process::id(),"closed":SESSION_CLOSING.load(Ordering::Acquire)})
+            "nextId":browser.next_id,"windowPid":std::process::id(),"closed":SESSION_CLOSING.load(Ordering::Acquire)})
     };
     let file=session_file(app)?;
     let mut data=data;
+    data["undoHistory"]=session_undo::encode_history(app);
+    data["undoAudit"]=session_undo::encode_audit(app);
     let previous=read_session_data(&file);
     if let Some(ref old)=previous{
         data["checkpointGeneration"]=old["checkpointGeneration"].clone();
@@ -1525,19 +1579,29 @@ fn save_session_inner(app: &tauri::AppHandle,sample_live:bool) -> Result<(),Stri
 fn restore_session(app: &tauri::AppHandle) {
     if !group_session_smoke()&&!std::env::args().any(|a|a=="--minternet-last-active-smoke"||a=="--minternet-supertab-render-smoke") &&
         std::env::args().any(|a|a.starts_with("--minternet-") && a.ends_with("smoke")){
-        restore_pinned(app);return;
+        restore_pinned(app);SESSION_RESTORE_READY.store(true,Ordering::Release);return;
     }
-    let Ok(path)=session_file(app) else {restore_pinned(app);return};
+    let Ok(path)=session_file(app) else {return};
     let smoke=std::env::args().any(|a|a.starts_with("--minternet-")&&(a.ends_with("-smoke")||a.ends_with("-reopen")));
     let recovered=if !smoke&&!session_is_secondary(app){path.parent().map(recoverable_window_sessions).unwrap_or_default()}else{Vec::new()};
     let primary=read_session_data(&path);
-    if primary.is_none()&&recovered.is_empty(){
-        if !session_is_secondary(app){restore_pinned(app);}
+    if primary.is_none()&&[path.clone(),path.with_extension("tmp"),path.with_extension("bak"),path.with_extension("bak-tmp")].iter().any(|p|p.exists()){
+        // A corrupt checkpoint is not a deliberate closure. Do not write
+        // an empty or partial browser over it or any recoverable backup.
         return;
     }
+    if primary.is_none()&&recovered.is_empty(){
+        if !session_is_secondary(app){restore_pinned(app);}
+        SESSION_RESTORE_READY.store(true,Ordering::Release);
+        return;
+    }
+    let primary_ids=primary.as_ref().and_then(|d|d["tabs"].as_array()).into_iter().flatten()
+        .filter_map(|t|t["syncId"].as_str().map(str::to_ascii_lowercase)).collect::<HashSet<_>>();
     let mut data=primary.unwrap_or_else(||json!({"version":1,"tabs":[],"active":null}));
     if !recovered.is_empty(){data=session_persistence::merge(data,recovered.iter().map(|(_,data)|data.clone()).collect());}
-    let Some(saved)=data.get("tabs").and_then(Value::as_array) else {restore_pinned(app);return};
+    let Some(saved)=data.get("tabs").and_then(Value::as_array) else {return};
+    let (mut history,audit)=session_undo::decode(&data);
+    let high=history.iter().flat_map(|e|e.tabs.iter().map(|t|t.id)).chain(saved.iter().filter_map(|t|session_undo::safe_id(&t["runtimeId"]))).max().unwrap_or(0);
     let state=app.state::<Mutex<Browser>>();
     let Ok(mut browser)=state.lock() else {return};
     let saved_active=data.get("active").and_then(Value::as_u64)
@@ -1549,6 +1613,8 @@ fn restore_session(app: &tauri::AppHandle) {
     // Dropping older saved tabs here can silently lose the selected one.
     let configured_limit=browser.tab_limit;
     browser.tab_limit=0;
+    browser.next_id=high.saturating_add(1).max(session_undo::safe_id(&data["nextId"]).unwrap_or(1));
+    let mut restored_runtime_ids=HashSet::new();
     for (saved_index,record) in saved.iter().enumerate() {
         let Some(address)=record.get("url").and_then(Value::as_str) else {continue};
         if address!=HOME {
@@ -1557,10 +1623,13 @@ fn restore_session(app: &tauri::AppHandle) {
                 url.host_str().is_some_and(|host|host.to_ascii_lowercase().ends_with(".onion"))||
                 !url.username().is_empty()||url.password().is_some(){continue;}
         }
-        if let Ok(id)=browser.add(false){
+        if let Ok(allocated)=browser.add(false){
+            let id=session_undo::safe_id(&record["runtimeId"]).filter(|id|restored_runtime_ids.insert(*id)).unwrap_or(allocated);
+            restored_runtime_ids.insert(id);
             if Some(saved_index)==saved_active{restored_active=Some(id);}
             if address!=HOME{restored_ids.insert(saved_index,id);}
-            if let Some(tab)=browser.tabs.iter_mut().find(|t|t.id==id){
+            if let Some(tab)=browser.tabs.iter_mut().find(|t|t.id==allocated){
+                tab.id=id;
                 tab.url=address.to_string();
                 tab.title=title_for(address);
                 tab.history=vec![address.to_string()];
@@ -1574,6 +1643,7 @@ fn restore_session(app: &tauri::AppHandle) {
         }
     }
     browser.tab_limit=configured_limit;
+    if !saved.is_empty()&&browser.tabs.is_empty(){return;}
     // Saved indices refer to the unfiltered records; a skipped invalid URL
     // must never make the wrong tab active. Fall back to the last real page.
     browser.active_id=restored_active
@@ -1581,7 +1651,11 @@ fn restore_session(app: &tauri::AppHandle) {
         .or_else(||browser.tabs.last().map(|t|t.id))
         .unwrap_or(0);
     browser.group_session=session_persistence::sanitize_groups(&data["groupSession"],&eligible_group_tabs(&browser));
+    if !recovered.is_empty(){session_undo::preserve_recovered_tabs(&mut history,&browser,&primary_ids);}
     drop(browser);
+    if let Ok(mut undo)=app.state::<UndoHistory>().0.lock(){*undo=history;}
+    if let Ok(mut log)=app.state::<UndoAudit>().0.lock(){*log=audit;}
+    SESSION_RESTORE_READY.store(true,Ordering::Release);
     let (ids,left,ratios)=restored_split_layout(&data,&restored_ids);
     let mut used:HashSet<u32>=ids.iter().copied().collect();
     if let Ok(mut archive)=app.state::<SplitArchive>().0.lock(){
@@ -8791,23 +8865,32 @@ async fn browser_action(app: tauri::AppHandle, webview: tauri::Webview, name: St
             .await.map_err(|e|e.to_string())?;
         return Ok(json!(discovered));
     }
+    if name=="undo-status" {
+        if webview.label()!="chrome"{return Err("Undo status belongs to trusted browser chrome".into());}
+        let history=app.state::<UndoHistory>();
+        let list=history.0.lock().map_err(|e|e.to_string())?;
+        return Ok(json!({"count":list.len(),"next":list.back().map(|e|e.action.clone()),"log":session_undo::encode_audit(&app)}));
+    }
     if name=="undo" {
+        if webview.label()!="chrome"{return Err("Undo belongs to trusted browser chrome".into());}
         let result=undo_last(&app)?;
         return Ok(json!({"undone":result.is_some(),"ui":result.clone().unwrap_or(Value::Null)}));
     }
     if name=="undo-ui-checkpoint" {
+        if webview.label()!="chrome"{return Err("Undo checkpoints belong to trusted browser chrome".into());}
         let kind=value.get("kind").and_then(Value::as_str).ok_or("Undo state kind required")?;
         if kind!="groups" && kind!="bookmarks" {return Err("Unsupported UI undo kind".into());}
         let size=serde_json::to_vec(&value).map_err(|e|e.to_string())?.len();
         if size>256_000{return Err("Undo change exceeds size budget".into());}
-        remember_undo(&app,Some(value));
+        let action=kind.to_owned();
+        remember_undo_for(&app,Some(value),&action);
         return Ok(json!({"ok":true}));
     }
     if matches!(name.as_str(),
         "new"|"new-private"|"new-url"|"new-private-url"|"new-background-url"|"new-private-background-url"|"pin"|"unpin"|"toggle-pin"|
         "duplicate"|"close"|"close-many"|"navigate"|"home"|"privacy"|
         "back"|"forward"|"split-add"|"split-remove"|"split-clear") {
-        remember_undo(&app,None);
+        remember_undo_for(&app,None,&name);
     }
     // Shared encrypted vault remains private to each explicitly authorized
     // native section. This is enforced here, not merely by hiding UI buttons.
@@ -11058,6 +11141,7 @@ fn main() {
         .manage(SplitThreeLeft(Mutex::new(false)))
         .manage(SplitRatios(Mutex::new((0.5,0.5))))
         .manage(UndoHistory(Mutex::new(VecDeque::new())))
+        .manage(UndoAudit::default())
         .manage(Mutex::new(Browser::new()))
         .manage(BrowserPreferenceState(Mutex::new(BrowserPreferences::default())))
         .manage(PrivateLoginCopyState(Mutex::new(PrivateLoginCopies::default())))
@@ -11084,6 +11168,9 @@ fn main() {
             // The default uses hardware acceleration and existing profiles.
             #[cfg(windows)]
             render_compat::configure(app.handle());
+            if std::env::args_os().any(|a|a==std::ffi::OsStr::new("--minternet-update-confirm"))&&session_is_secondary(app.handle()){
+                return Err("Update could not acquire the primary session lock; existing session remains untouched".into());
+            }
             let real_launch=new_window_startup().is_none()&&!session_is_secondary(app.handle())&&
                 !std::env::args().any(|arg|
                     arg.starts_with("--minternet-")&&(arg.ends_with("-smoke")||arg.ends_with("-reopen")));
@@ -11124,13 +11211,22 @@ fn main() {
             if let Some((_,private))=new_window_target.as_ref(){
                 let state=app.state::<Mutex<Browser>>();
                 state.lock().map_err(|e|e.to_string())?.add(*private)?;
+                SESSION_RESTORE_READY.store(true,Ordering::Release);
             }else if smoke && !group_session_smoke() && !std::env::args().any(|a|
                 a=="--minternet-pin-reopen-smoke"||a=="--minternet-last-active-smoke"||a=="--minternet-supertab-render-smoke") {
                 let store=app.state::<Mutex<Browser>>();
                 let mut b=store.lock().map_err(|e|e.to_string())?;
                 b.add(false)?;
+                SESSION_RESTORE_READY.store(true,Ordering::Release);
             } else {
                 restore_session(app.handle());
+            }
+            if std::env::args_os().any(|a|a==std::ffi::OsStr::new("--minternet-update-confirm")){
+                if !session_restore_ready(){return Err("Update could not restore the prior browser session; refusing startup confirmation".into());}
+                // Older installed builds did not archive before updating.
+                // Protect their last complete checkpoint before this new UI
+                // can commit anything, without guessing which old tabs were closed.
+                archive_update_session(app.handle()).map_err(|e|format!("Could not archive restored session: {e}"))?;
             }
             if group_session_smoke(){
                 let count=app.state::<Mutex<Browser>>().lock().map(|b|b.tabs.len()).unwrap_or(0);

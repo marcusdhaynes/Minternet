@@ -43,8 +43,9 @@
     close();direction=side;
     const token=++request;
     const trigger=side==='back'?back:forward;
-    let data;
+    let data,undoStatus=null;
     try{data=await api.command('navigation-history-list',side);}catch{data=[];}
+    if(side==='back'&&window.__TAURI__)try{undoStatus=await api.command('undo-status');}catch{}
     if(token!==request)return;
     entries=Array.isArray(data)?data.slice(0,50):[];shown=0;
     if(!entries.length&&side!=='back')return;
@@ -61,9 +62,18 @@
       const undo=document.createElement('button');
       undo.type='button';undo.className='navigation-history-entry navigation-history-undo';
       undo.textContent='Undo last change';undo.setAttribute('aria-label','Undo last change');
+      if(undoStatus&&typeof undoStatus.next==='string'){
+        undo.title=undoStatus.next+' · '+Math.min(100,Math.max(0,Number(undoStatus.count)||0))+' saved changes';
+      }
       undo.addEventListener('click',()=>{close();void Promise.resolve(window.minternetUndoLast?.()).catch(()=>{});});
       // Undo is the first actionable option, even when no Back history exists.
       list.append(undo);
+      for(const event of (Array.isArray(undoStatus?.log)?undoStatus.log.slice(-5).reverse():[])){
+        if(typeof event?.action!=='string'||!Number.isFinite(event.undoneAt))continue;
+        const row=document.createElement('small');row.className='navigation-history-entry';
+        row.textContent='Undid: '+event.action+' · '+new Date(event.undoneAt*1000).toLocaleString();
+        list.append(row);
+      }
     }
     document.body.append(panel);
     const rect=trigger.getBoundingClientRect();

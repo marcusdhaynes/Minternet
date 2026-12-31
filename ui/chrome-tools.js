@@ -32,16 +32,25 @@
       }
       return;
     }
-    const result=await api.command('undo');
-    if(result?.undone===false)window.minternetToast?.('Nothing to undo.');
-    else if(result?.message)window.minternetToast?.(result.message);
-    else if(result?.ui?.kind==='groups'){
-      if(!window.minternetGroups?.restoreUndoGroup?.(result.ui.before))
-        window.minternetToast?.('Could not restore that group change.');
-    }else if(result?.ui?.kind==='bookmarks'){
-      if(!window.minternetBookmarks?.restoreUndoBookmark?.(result.ui.patch))
-        window.minternetToast?.('Could not restore that bookmark change.');
+    const groupApi=window.minternetGroups;
+    if(groupApi?.beginDurableUndo&&!await groupApi.beginDurableUndo()){
+      window.minternetToast?.('Tab groups could not be saved yet. Please retry.');return;
     }
+    try{
+      const result=await api.command('undo');
+      if(result?.undone===false)window.minternetToast?.('Nothing to undo.');
+      else if(result?.message)window.minternetToast?.(result.message);
+      else if(result?.ui?.kind==='groups-v3'){
+        if(!await groupApi?.restoreUndoGroupV3?.(result.ui.snapshot))
+          window.minternetToast?.('Could not restore that group change.');
+      }else if(result?.ui?.kind==='groups'){
+        if(!groupApi?.restoreUndoGroup?.(result.ui.before))
+          window.minternetToast?.('Could not restore that group change.');
+      }else if(result?.ui?.kind==='bookmarks'){
+        if(!window.minternetBookmarks?.restoreUndoBookmark?.(result.ui.patch))
+          window.minternetToast?.('Could not restore that bookmark change.');
+      }
+    }finally{groupApi?.endDurableUndo?.();}
   }
   window.minternetUndoLast=undoLast;
   window.addEventListener('keydown',event=>{

@@ -1,0 +1,222 @@
+//! Durable ordinary-tab undo; no private, Tor, Secret Tab or pending prompt
+//! data enters a reversible disk snapshot. Embedded in the same atomic
+//! session checkpoint as the tabs it describes.
+use super::*;
+const MAX_UNDO_BYTES:usize=4_000_000;
+const MAX_RECORDS:usize=100;
+
+pub(super) fn now()->u64{
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+pub(super) fn safe_id(raw:&Value)->Option<u32>{
+    raw.as_u64().filter(|n|*n>0&&*n<1_000_000_000).map(|n|n as u32)
+}
+fn valid_sync(s:&str)->bool{s.len()==32&&s.bytes().all(|c|c.is_ascii_hexdigit())}
+fn ordinary(t:&Tab)->bool{!t.private&&!t.tor&&t.secret_id.is_none()}
+fn safe_url(url:&str)->bool{
+    if url==HOME{return true;}
+    if url.len()>16384{return false;}
+    tauri::Url::parse(url).ok().is_some_and(|u|
+        matches!(u.scheme(),"http"|"https")&&u.host_str().is_some()&&
+        !u.host_str().is_some_and(|h|h.to_ascii_lowercase().ends_with(".onion"))&&
+        u.username().is_empty()&&u.password().is_none())
+}
+pub(super) fn label(action:&str)->&'static str{
+    match action{
+        "new"|"new-url"|"new-background-url"=>"Open tab",
+        "close"|"close-many"=>"Close tab(s)",
+        "pin"|"toggle-pin"|"unpin"=>"Pin/unpin tab",
+        "duplicate"=>"Duplicate tab",
+        "navigate"|"home"|"back"|"forward"=>"Navigate tab",
+        "split-add"|"split-remove"|"split-clear"=>"Change split view",
+        "groups"=>"Change tab group",
+        "bookmarks"=>"Change bookmark",
+        _=>"Change tabs",
+    }
+}
+fn clean_label(s:&str)->String{
+    for known in ["Open tab","Close tab(s)","Pin/unpin tab","Duplicate tab","Navigate tab","Change split view","Change tab group","Change bookmark","Change tabs"]{
+        if s==known{return known.to_owned();}
+    }
+    "Change tabs".into()
+}
+// Translate a UI group undo checkpoint into stable, ordinary tab IDs before
+// persisting it; never save a group used only by a protected tab.
+pub(super) fn capture_groups(browser:&Browser,ui:Option<&Value>)->Value{
+    let eligible=eligible_group_tabs(browser);
+    if let Some(before)=ui.filter(|v|v["kind"]=="groups").and_then(|v|v["before"].as_str()).and_then(|v|serde_json::from_str::<Value>(v).ok()){
+        let assignments=before["assignments"].as_object();
+        let assigned=|t:&Tab|assignments.and_then(|m|m.get(&t.id.to_string())).and_then(Value::as_str);
+        let protected=browser.tabs.iter().filter(|t|!ordinary(t)).filter_map(assigned).collect::<HashSet<_>>();
+        let normal=browser.tabs.iter().filter(|t|ordinary(t)).filter_map(assigned).collect::<HashSet<_>>();
+        let groups=before["groups"].as_array().into_iter().flatten()
+            .filter(|g|g["id"].as_str().is_some_and(|id|!protected.contains(id)||normal.contains(id))).cloned().collect::<Vec<_>>();
+        let mut seen=HashSet::new();
+        let ordered=before["order"].as_array().into_iter().flatten().filter_map(safe_id)
+            .chain(browser.tabs.iter().map(|t|t.id));
+        let records=ordered.filter(|id|seen.insert(*id)).filter_map(|id|browser.tabs.iter().find(|t|t.id==id&&ordinary(t)))
+            .map(|t|json!({"syncId":t.sync_id,"groupId":assigned(t)})).collect::<Vec<_>>();
+        return session_persistence::sanitize_groups(&json!({"version":3,"groups":groups,"tabState":records}),&eligible);
+    }
+    let existing=session_persistence::sanitize_groups(&browser.group_session,&eligible);
+    if existing.is_null(){
+        // Even the initial blank ordinary state is a usable undo checkpoint.
+        json!({"version":3,"groups":[],"tabState":browser.tabs.iter().filter(|t|ordinary(t)).map(|t|json!({"syncId":t.sync_id,"groupId":null})).collect::<Vec<_>>()})
+    }else{existing}
+}
+fn encode_tab(tab:&Tab)->Option<Value>{
+    if !ordinary(tab)||!valid_sync(&tab.sync_id)||!safe_url(&tab.url){return None;}
+    // Retain bounded ordinary per-tab history, not native controllers,
+    // unrevealed data, pending prompts, secrets, or other renderer state.
+    let start=tab.at.saturating_sub(24);
+    let end=tab.history.len().min(tab.at.saturating_add(25));
+    let mut history=Vec::new();let mut at=0;
+    if start<=end{
+        for (i,url) in tab.history[start..end].iter().enumerate(){
+            if safe_url(url){
+                if i+start<=tab.at{at=history.len();}
+                history.push(url.clone());
+            }
+        }
+    }
+    if history.get(at)!=Some(&tab.url){history=vec![tab.url.clone()];at=0;}
+    Some(json!({"runtimeId":tab.id,"syncId":tab.sync_id,"url":tab.url,"title":tab.title.chars().take(200).collect::<String>(),"pinned":tab.pinned,"history":history,"at":at}))
+}
+fn decode_tab(raw:&Value)->Option<Tab>{
+    let id=safe_id(&raw["runtimeId"])?;
+    let sync_id=raw["syncId"].as_str().filter(|s|valid_sync(s))?.to_owned();
+    let url=raw["url"].as_str().filter(|s|safe_url(s))?.to_owned();
+    let mut history=raw["history"].as_array().into_iter().flatten().take(50)
+        .filter_map(|v|v.as_str().filter(|s|safe_url(s)).map(str::to_owned)).collect::<Vec<_>>();
+    let mut at=raw["at"].as_u64().and_then(|n|usize::try_from(n).ok()).unwrap_or(0);
+    if history.get(at)!=Some(&url){history=vec![url.clone()];at=0;}
+    let title=raw["title"].as_str().map(|s|s.chars().take(200).collect()).unwrap_or_else(||title_for(&url));
+    Some(Tab{id,title,url,private:false,tor:false,pinned:raw["pinned"].as_bool()==Some(true),
+        audio_playing:false,audio_muted:false,view:None,history,at,inactive_since:None,loading:false,checking_unload:false,
+        pending_previous_url:None,opener_id:None,pending_chatgpt:None,sync_id,secret_id:None,secret_revealed:false})
+}
+fn bookmark_patch(ui:Option<&Value>)->Option<Value>{
+    let v=ui.filter(|v|v["kind"]=="bookmarks")?;
+    let p=&v["patch"];
+    let start=p["start"].as_u64().filter(|n|*n<10_000_000)?;
+    let remove=p["remove"].as_u64().filter(|n|*n<10_000_000)?;
+    let insert=p["insert"].as_str().filter(|s|s.len()<=240_000)?;
+    Some(json!({"kind":"bookmarks","patch":{"start":start,"remove":remove,"insert":insert}}))
+}
+fn encode_record(entry:&UndoState)->Value{
+    let tabs=entry.tabs.iter().filter_map(encode_tab).collect::<Vec<_>>();
+    if tabs.len()!=entry.tabs.iter().filter(|t|ordinary(t)).count(){return Value::Null;}
+    let allowed=tabs.iter().filter_map(|t|safe_id(&t["runtimeId"])).collect::<HashSet<_>>();
+    let eligible=tabs.iter().filter_map(|t|t["syncId"].as_str().map(|s|(s.to_ascii_lowercase(),t["pinned"].as_bool()==Some(true)))).collect::<HashMap<_,_>>();
+    let mut split=entry.split_ids.iter().filter(|id|allowed.contains(id)).copied().collect::<Vec<_>>();
+    if split.len()<2{split.clear();}
+    let archived=entry.archived.iter().map(|s|SavedSplit{ids:s.ids.iter().filter(|id|allowed.contains(id)).copied().collect(),split_left:s.split_left,ratios:s.ratios})
+        .filter(|s|s.ids.len()>1).collect::<Vec<_>>();
+    json!({"tabs":tabs,"activeId":if allowed.contains(&entry.active_id){entry.active_id}else{0},
+        "splitIds":split,"splitLeft":entry.split_left,"ratios":entry.ratios,"archived":archived,
+        "groupSession":session_persistence::sanitize_groups(&entry.group_session,&eligible),
+        "ui":bookmark_patch(entry.ui.as_ref()),"action":clean_label(&entry.action),"created":entry.created})
+}
+fn decode_record(raw:&Value)->Option<UndoState>{
+    let input=raw["tabs"].as_array()?;
+    let mut ids=HashSet::new();let mut stable=HashSet::new();
+    let tabs=input.iter().take(10000).filter_map(decode_tab)
+        .filter(|t|ids.insert(t.id)&&stable.insert(t.sync_id.to_ascii_lowercase())).collect::<Vec<_>>();
+    // Reject partial snapshots rather than closing the omitted ordinary tabs.
+    if tabs.len()!=input.len(){return None;}
+    let eligible=tabs.iter().map(|t|(t.sync_id.to_ascii_lowercase(),t.pinned)).collect::<HashMap<_,_>>();
+    let mut split_ids=raw["splitIds"].as_array().into_iter().flatten().take(4).filter_map(safe_id).filter(|id|ids.contains(id)).collect::<Vec<_>>();
+    split_ids.dedup();if split_ids.len()<2{split_ids.clear();}
+    let ratios=|v:&Value|{let n=|i:usize|v[i].as_f64().filter(|x|x.is_finite()).unwrap_or(0.5).clamp(0.2,0.8);(n(0),n(1))};
+    let archived=raw["archived"].as_array().into_iter().flatten().take(100).filter_map(|v|{
+        let mut members=v["ids"].as_array()?.iter().take(4).filter_map(safe_id).filter(|id|ids.contains(id)).collect::<Vec<_>>();
+        members.dedup();if members.len()<2{return None;}
+        Some(SavedSplit{split_left:members.len()==3&&v["splitLeft"].as_bool()==Some(true),ids:members,ratios:ratios(&v["ratios"])})
+    }).collect::<Vec<_>>();
+    Some(UndoState{tabs,active_id:safe_id(&raw["activeId"]).filter(|n|ids.contains(n)).unwrap_or(0),
+        split_left:split_ids.len()==3&&raw["splitLeft"].as_bool()==Some(true),split_ids,ratios:ratios(&raw["ratios"]),archived,
+        ui:bookmark_patch(Some(&raw["ui"])),group_session:session_persistence::sanitize_groups(&raw["groupSession"],&eligible),
+        action:clean_label(raw["action"].as_str().unwrap_or("")),created:raw["created"].as_u64().unwrap_or(0),disk_loaded:true})
+}
+// Recovered secondary tabs were not part of earlier primary actions; keep
+// them in all primary undo snapshots so an undo cannot close another window's
+// recovered tabs or remove their group assignment by accident.
+pub(super) fn preserve_recovered_tabs(history:&mut VecDeque<UndoState>,browser:&Browser,primary:&HashSet<String>){
+    let extras=browser.tabs.iter().filter(|t|ordinary(t)&&!primary.contains(&t.sync_id.to_ascii_lowercase())).collect::<Vec<_>>();
+    if extras.is_empty(){return;}
+    let extra_ids=extras.iter().map(|t|t.sync_id.to_ascii_lowercase()).collect::<HashSet<_>>();
+    for entry in history{
+        let extra_records=browser.group_session["tabState"].as_array().into_iter().flatten()
+            .filter(|r|r["syncId"].as_str().is_some_and(|id|extra_ids.contains(&id.to_ascii_lowercase()))).cloned().collect::<Vec<_>>();
+        let needed=extra_records.iter().filter_map(|r|r["groupId"].as_str()).collect::<HashSet<_>>();
+        let mut groups=entry.group_session["groups"].as_array().cloned().unwrap_or_default();
+        let mut records=entry.group_session["tabState"].as_array().cloned().unwrap_or_default();
+        for group in browser.group_session["groups"].as_array().into_iter().flatten(){
+            if group["id"].as_str().is_some_and(|id|needed.contains(id))&&!groups.iter().any(|g|g["id"]==group["id"]){groups.push(group.clone());}
+        }
+        records.extend(extra_records);
+        for tab in &extras{
+            if !entry.tabs.iter().any(|t|t.sync_id.eq_ignore_ascii_case(&tab.sync_id)){entry.tabs.push((*tab).clone());}
+        }
+        let eligible=entry.tabs.iter().filter(|t|ordinary(t)).map(|t|(t.sync_id.to_ascii_lowercase(),t.pinned)).collect();
+        entry.group_session=session_persistence::sanitize_groups(&json!({"version":3,"groups":groups,"tabState":records}),&eligible);
+    }
+}
+pub(super) fn encode_history(app:&tauri::AppHandle)->Value{
+    let state=app.state::<UndoHistory>();
+    let Ok(history)=state.0.lock()else{return json!([])};
+    let mut bytes=2usize;let mut records=VecDeque::new();
+    for entry in history.iter().rev().take(MAX_RECORDS){
+        let record=encode_record(entry);
+        if record.is_null(){break;}
+        let Ok(size)=serde_json::to_vec(&record).map(|v|v.len()+1)else{break};
+        if bytes.saturating_add(size)>MAX_UNDO_BYTES{break;}
+        bytes+=size;records.push_front(record);
+    }
+    json!(records)
+}
+pub(super) fn encode_audit(app:&tauri::AppHandle)->Value{
+    let state=app.state::<UndoAudit>();
+    state.0.lock().map(|l|json!(*l)).unwrap_or(json!([]))
+}
+pub(super) fn decode(data:&Value)->(VecDeque<UndoState>,VecDeque<Value>){
+    let mut entries=VecDeque::new();let mut bytes=2usize;
+    for raw in data["undoHistory"].as_array().into_iter().flatten().rev().take(MAX_RECORDS){
+        let Ok(size)=serde_json::to_vec(raw).map(|v|v.len()+1)else{break};
+        if bytes.saturating_add(size)>MAX_UNDO_BYTES{break;}
+        if let Some(entry)=decode_record(raw){bytes+=size;entries.push_front(entry);}
+    }
+    let mut audit=VecDeque::new();
+    for raw in data["undoAudit"].as_array().into_iter().flatten().rev().take(MAX_RECORDS){
+        if let Some(at)=raw["undoneAt"].as_u64(){
+            audit.push_front(json!({"action":clean_label(raw["action"].as_str().unwrap_or("")),"undoneAt":at}));
+        }
+    }
+    (entries,audit)
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn durable_undo_excludes_private_tor_secret_and_prompt_data(){
+        let mut b=Browser::new();
+        let normal=b.add(false).unwrap();let private=b.add(true).unwrap();let tor=b.add(true).unwrap();
+        let secret=b.add(true).unwrap();
+        for t in &mut b.tabs{
+            t.url=format!("https://example.invalid/{}",t.id);
+            t.history=vec![t.url.clone()];
+            if t.id==tor{t.tor=true;}if t.id==secret{t.secret_id=Some("secret-opaque".into());}
+            t.pending_chatgpt=Some(PendingChatPrompt{text:"never-persist-prompt".into(),temporary:false});
+        }
+        let entry=UndoState{tabs:b.tabs.clone(),active_id:private,split_ids:vec![normal,private],split_left:false,ratios:(0.5,0.5),archived:vec![],
+            ui:Some(json!({"kind":"groups","before":"protected-group-name"})),group_session:Value::Null,action:"Close tab(s)".into(),created:1,disk_loaded:false};
+        let raw=encode_record(&entry);let text=raw.to_string();
+        assert!(!text.contains("never-persist-prompt")&&!text.contains("secret-opaque")&&!text.contains("protected-group-name"));
+        assert_eq!(raw["tabs"].as_array().unwrap().len(),1);assert_eq!(raw["activeId"],0);assert_eq!(raw["splitIds"],json!([]));
+        let recovered=decode_record(&raw).unwrap();assert!(recovered.disk_loaded);assert_eq!(recovered.tabs[0].id,normal);
+    }
+    #[test]fn durable_state_rejects_partial_invalid_records_and_keeps_exact_id(){
+        let raw=json!({"tabs":[{"runtimeId":77,"syncId":"00000000000000000000000000000077","url":"https://example.invalid/test","history":["https://example.invalid/test"],"at":0}],"activeId":77,"action":"Close tab(s)"});
+        let r=decode_record(&raw).unwrap();assert_eq!((r.tabs[0].id,r.active_id),(77,77));
+        let mut bad=raw;bad["tabs"][0]["url"]=json!("http://bad.onion");assert!(decode_record(&bad).is_none());
+    }
+}

@@ -67,7 +67,12 @@ pub(super) fn merge(primary:Value,shards:Vec<Value>)->Value{
                 let _=existing;continue;
             }
             let idx=tabs.len();if let Some(id)=sync_of(t){ids.insert(id,idx);}
-            tabs.push(t.clone());indices.insert(i,idx);
+            // Native runtime IDs are local to each originating process.
+            // Recovered shard tabs get fresh IDs above the primary undo
+            // high-water mark, so they cannot alias a closed primary tab.
+            let mut recovered=t.clone();
+            if let Some(obj)=recovered.as_object_mut(){obj.remove("runtimeId");}
+            tabs.push(recovered);indices.insert(i,idx);
         }
         if output["active"].is_null(){
             if let Some(active)=shard["active"].as_u64().and_then(|n|usize::try_from(n).ok()).and_then(|n|indices.get(&n)){

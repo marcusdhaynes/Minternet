@@ -96,7 +96,7 @@ test('Browser defaults to low-churn idle cleanup, bounded session polling and as
   model.assign(state,1,g.id);
   let writes=0, checkpoints=0;
   const stored=new Map();
-  const deps={model,state,initialRestore:false,secondary:false,window:{__TAURI__:true},localStorage:{setItem(key,value){if(key==='test')writes++;stored.set(key,value);},getItem:key=>stored.get(key),removeItem:key=>stored.delete(key)},api:{command(){checkpoints++;return Promise.resolve({ok:true});}},KEY:'test',PENDING_KEY:'pending'};
+  const deps={model,state,initialRestore:false,undoApplying:false,secondary:false,window:{__TAURI__:true},localStorage:{setItem(key,value){if(key==='test')writes++;stored.set(key,value);},getItem:key=>stored.get(key),removeItem:key=>stored.delete(key)},api:{command(){checkpoints++;return Promise.resolve({ok:true});}},KEY:'test',PENDING_KEY:'pending'};
   const fn=groups.slice(groups.indexOf('  let groupCommitInFlight='),groups.indexOf('  function persist('));
   const save=new Function(...Object.keys(deps),'let lastStoredGroupJson="";'+fn+'return saveGroupSnapshot')(...Object.values(deps));
   const tabs=[{id:1,syncId:'1'.repeat(32)}];

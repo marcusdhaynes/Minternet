@@ -52,7 +52,39 @@
     groups:state.groups,assignments:state.assignments,order:state.order
   });
   let lastGroupUndoJson=groupUndoJson();
-  let colorUndoActive=false,colorUndoRecorded=false;
+  let colorUndoActive=false,colorUndoRecorded=false,undoApplying=false;
+  async function beginDurableUndo(){
+    if(!await flushGroupCheckpoint())return false;
+    undoApplying=true;return true;
+  }
+  function endDurableUndo(){
+    undoApplying=false;
+    // Only the final restored group state is sent back to native storage.
+    lastStoredGroupJson='';
+    persist(true);
+  }
+  async function restoreUndoGroupV3(raw){
+    if(raw?.version!==3||!window.__TAURI__)return false;
+    try{
+      const current=await window.__TAURI__.core.invoke('browser_snapshot');
+      if(!Array.isArray(current?.tabs))return false;
+      const previous=state;
+      const restored=model.hydrate(raw);
+      model.restorePersistent(restored,current.tabs);
+      // Preserve live protected memberships in memory; native V3 never
+      // stores private/Tor/Secret Tab metadata.
+      for(const tab of current.tabs.filter(t=>t.private||t.tor||t.secretTab||t.secretPending)){
+        const id=previous.assignments[String(tab.id)];
+        const original=model.get(previous,id);
+        if(original&&!model.get(restored,id))restored.groups.push({...original});
+        if(original)model.assign(restored,tab.id,id);
+      }
+      state=restored;latest=current;
+      model.prune(state,current.tabs.map(t=>t.id));
+      persist(true);
+      return true;
+    }catch{return false;}
+  }
   function beginColorUndo(){colorUndoActive=true;colorUndoRecorded=false;}
   function endColorUndo(){colorUndoActive=false;colorUndoRecorded=false;}
   function restoreUndoGroup(previous){
@@ -117,7 +149,7 @@
   }
   function saveGroupSnapshot(tabs){
     // A transient empty startup snapshot must not overwrite restored membership.
-    if(initialRestore&&tabs.length===0)return;
+    if(undoApplying||initialRestore&&tabs.length===0)return;
     const stored=model.persistentSnapshot(state,tabs);
     const updated=JSON.stringify(stored);
     if(updated===lastStoredGroupJson)return;
@@ -987,7 +1019,7 @@
     displayName, groupColor, createGroup, updateGroup, toggleVisible, toggleCollapsed,
     assign, ungroup, pin, removeGroup, openEditor, closeEditor, renderTabs, repaint,
     isVisibleTab:id=>model.isVisibleTab(state,id),
-    restoreUndoGroup,beginColorUndo,endColorUndo,previewTransferred,placeTransferred,flushGroupCheckpoint,
+    restoreUndoGroup,restoreUndoGroupV3,beginDurableUndo,endDurableUndo,beginColorUndo,endColorUndo,previewTransferred,placeTransferred,flushGroupCheckpoint,
     applySyncedGroups:(groups,tabs)=>{
       if(!Array.isArray(groups)||!Array.isArray(tabs))return false;
       const parsed=model.hydrate({groups});
