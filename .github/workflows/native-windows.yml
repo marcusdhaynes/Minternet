@@ -171,6 +171,21 @@ jobs:
           & ./tests/native-download-ci/run.ps1
       # Download qualification must be the first actual browser launch;
       # its disposable-runner safety preflight rejects any existing app data.
+      - name: Qualify actual browser sound amplifier across repeated decoded PCM, direct and embedded players
+        id: native_amplifier
+        timeout-minutes: 15
+        shell: pwsh
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          node --test tests/audio-amplifier-frame.test.cjs
+          npm install --no-save --no-package-lock playwright@1.56.1
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            $env:PATH += ";C:\ProgramData\chocolatey\bin"
+          }
+          & qualification/amplifier/run.ps1
       - name: Verify actual grouped windows survive immediate quit, native close with pending journal and forced process termination
         shell: pwsh
         run: |

@@ -50,8 +50,11 @@ try {
 } finally {
  if ($app -and !$app.HasExited) {Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue}
  Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object {$_.CommandLine -like "*$profile*"} | ForEach-Object {Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue}
+ Start-Sleep -Seconds 1
  Remove-ItemProperty -Path $policy -Name $name -ErrorAction SilentlyContinue
  if (!$existed -and (Test-Path $policy) -and (Get-Item $policy).GetValueNames().Length -eq 0) {Remove-Item $policy -ErrorAction SilentlyContinue}
  foreach ($key in @('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','WEBVIEW2_USER_DATA_FOLDER','MINTERNET_AUDIO_CDP')) {Remove-Item "Env:$key" -ErrorAction SilentlyContinue}
- Remove-Item $root,$local,$roaming -Recurse -Force -ErrorAction SilentlyContinue
+ foreach($dir in @($root,$local,$roaming)){if(Test-Path -LiteralPath $dir){Remove-Item -LiteralPath $dir -Recurse -Force}}
+ if ((Test-Path $local) -or (Test-Path $roaming)) {throw 'Native amplifier test left a Minternet profile'}
+ if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $expected) {throw 'Original executable bytes changed during qualification'}
 }

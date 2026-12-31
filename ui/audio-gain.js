@@ -3,7 +3,7 @@
 // multiplying sample amplitude directly; use a shared compressor and peak guard.
 (() => {
   if(window.__minternetAudioGain?.setLevel)return;
-  const state={level:1,context:null,sources:new WeakMap(),fallback:new WeakMap(),graph:null,watcher:null,queued:false,resuming:false,observedRoots:new WeakSet()};
+  const state={level:1,context:null,sources:new WeakMap(),fallback:new WeakMap(),graph:null,watcher:null,queued:false,resuming:false,observedRoots:new WeakSet(),eventRoots:new WeakSet()};
   // Exact app origin, with guest detection independent of the host's browser.
   const marmaladeGuest=()=>{
     const official=location.protocol==='https:'&&(['marmaladeum.com','www.marmaladeum.com'].includes(location.hostname)||(location.hostname==='marcusdhaynes.github.io'&&/^\/MarmaladePlayer(?:\/|$)/.test(location.pathname)));
@@ -130,7 +130,10 @@
           if(state.watcher&&!state.observedRoots.has(shadow)){
             state.observedRoots.add(shadow);
             state.watcher.observe(shadow,{childList:true,subtree:true});
-            listenMediaEvents(shadow);
+            if(!state.eventRoots.has(shadow)){
+              state.eventRoots.add(shadow);
+              listenMediaEvents(shadow);
+            }
           }
         }
       }
@@ -193,9 +196,19 @@
   function setLevel(raw){
     const n=Number(raw);
     if(!Number.isFinite(n)||n<0||n>6)return;
+    const previous=state.level;
     state.level=n;
     if(state.graph)updateGraph(state.graph,n);
-    if(n!==1){observe();activate();scan();schedule();}else scan();
+    if(n!==1){observe();activate();scan();schedule();}
+    else if(previous!==1){
+      scan(); // restore any direct-volume fallback in every discovered root
+      state.watcher?.disconnect?.();
+      state.watcher=null;
+      state.observedRoots=new WeakSet();
+    }
+    // At default 100%, new documents need neither a graph nor a DOM crawl.
+    // Returning here also releases the mutation watcher after amplification.
+
   }
   window.__minternetAudioGain={setLevel};
 })();
