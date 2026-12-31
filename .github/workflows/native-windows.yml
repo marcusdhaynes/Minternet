@@ -466,6 +466,12 @@ jobs:
             Remove-Item Env:MINTERNET_STREAM_SMOKE_EMBEDDED -ErrorAction SilentlyContinue
             Remove-Item Env:MINTERNET_STREAM_SMOKE_URL -ErrorAction SilentlyContinue
           }
+      - name: Verify active SPA URL blob and MSE Stream mini-player on exact native WebView2
+        shell: pwsh
+        working-directory: .
+        timeout-minutes: 8
+        run: |
+          & qualification/stream-detection/run.ps1
       - name: Qualify actual Minternet WebView2 HEVC recovery with pinned Marmaladeum source
         shell: pwsh
         working-directory: .

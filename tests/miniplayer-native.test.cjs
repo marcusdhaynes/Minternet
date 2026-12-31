@@ -196,3 +196,16 @@ test('Windows icon generation retains the ring with transparent inset',()=>{
   assert.match(icon,/windows_symbol\.alpha_composite\(ring_artwork, \(inset, inset\)\)/);
   assert.doesNotMatch(icon,/windows_symbol\.crop\(/);
 });
+
+test('Stream distinguishes restrictions, unsupported capture and delayed tab responses',async()=>{
+ for(const [diagnostics,expected] of [
+   [{restricted:true},/restricted by its player or protection policy/],
+   [{unavailable:true},/does not expose compatible live capture/],
+   [{slow:true},/did not respond in time/],
+   [{},/No eligible playing video found/]
+ ]){
+  const nodes=launchHarness(async(name,payload)=>payload.name==='stream-media-list'?{ok:true,tabs:[],diagnostics}:{ok:true});
+  nodes.mediaPlayerButton.handlers.click();await nodes.mediaLaunchStream.handlers.click();
+  assert.match(nodes.mediaStreamHint.textContent,expected);
+ }
+});
