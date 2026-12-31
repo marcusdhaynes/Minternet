@@ -1,0 +1,68 @@
+name: Minternet independent baseline and held Tor qualification
+on:
+  create:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  tor:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/stream-tor-comparison-')
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [held, published1581]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: fddeb5725017bb8efe5e68442e61130d4898634b
+      - name: Retrieve and verify exact immutable package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ matrix.build }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $exe='native/desktop/Minternet-Portable-x64.exe'
+          if($env:PACKAGE -eq 'held'){
+            $artifact=gh api repos/marcusdhaynes/Minternet/actions/artifacts/18313598127 | ConvertFrom-Json
+            $digest='e8f460a5e17911ca7b2a24d3f07af07f7aa8d65af13df91861c35cbeefd257ba'
+            if($artifact.workflow_run.head_sha -ne 'fddeb5725017bb8efe5e68442e61130d4898634b' -or $artifact.workflow_run.id -ne 52924182347 -or $artifact.digest -ne "sha256:$digest") {throw 'Held artifact provenance mismatch'}
+            $zip=Join-Path $env:RUNNER_TEMP 'held.zip'
+            curl.exe --fail --silent --show-error --location --max-time 120 -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/vnd.github+json" $artifact.archive_download_url --output $zip
+            if((Get-FileHash $zip).Hash.ToLowerInvariant() -ne $digest) {throw 'Held archive hash mismatch'}
+            Expand-Archive -LiteralPath $zip -DestinationPath 'native/desktop/src-tauri/target/release'
+            Copy-Item 'native/desktop/src-tauri/target/release/minternet_native.exe' $exe
+            $expected='a225dbde91080e8332af0415e6a59c37091006df50ae5c9f15d5ef901c4a2218'
+          }else{
+            $tag='v0.3.1-build.1581-ge30a0599'
+            $uri="https://github.com/marcusdhaynes/Minternet/releases/download/$tag/Minternet-Windows-Portable-$tag.exe"
+            curl.exe --fail --silent --show-error --location --max-time 120 $uri --output $exe
+            $expected='113f6929032f1e4e3076e2095a307cc58d97ea7968950df1f29601f10c211423'
+          }
+          if((Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() -ne $expected){throw 'Exact EXE hash mismatch'}
+          "QUALIFIED_DOWNLOAD_SHA256=$expected" >> $env:GITHUB_ENV
+          "$env:PACKAGE exact verified SHA256=$expected" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      - name: Fresh actual Tor renderer and profile boundary proof, unchanged original gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $lines=@(Get-Content '.github/workflows/native-windows.yml')
+          Push-Location 'native/desktop'
+          try {
+            foreach($name in @('Require real Tor renderer safety proof on the exact Windows release candidate','Require actual Tor profile and site isolation before Windows distribution')){
+              $anchor=[Array]::IndexOf($lines,('      - name: '+$name))
+              if($anchor -lt 0){throw "Missing exact production gate: $name"}
+              $start=$anchor+1
+              while($start -lt $lines.Length -and $lines[$start] -ne '        run: |'){$start++}
+              if($start -ge $lines.Length){throw "Missing production gate body: $name"}
+              $start++
+              $end=$start
+              while($end -lt $lines.Length -and $lines[$end].StartsWith('          ')){$end++}
+              $body=(($lines[$start..($end-1)] | ForEach-Object {$_.Substring(10)}) -join [Environment]::NewLine)
+              & ([scriptblock]::Create($body))
+              Write-Host "PASS $env:PACKAGE $name"
+            }
+          }finally{Pop-Location}
