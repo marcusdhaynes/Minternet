@@ -26,10 +26,11 @@ const proofScript=`
     }
     return original.call(this,target,...args);
   };
+  window.player=()=>document.querySelector("audio,video")||document.querySelector("#shadowHost")?.shadowRoot.querySelector("audio,video");
   window.measure=()=>{const pcm=new Float32Array(2048);analyser?.getFloatTimeDomainData(pcm);
-    return {rms:Math.sqrt(pcm.reduce((a,v)=>a+v*v,0)/pcm.length),peak:Math.max(...pcm.map(Math.abs)),connections,paused:document.querySelector('audio,video')?.paused,time:document.querySelector('audio,video')?.currentTime};};
-  document.querySelector('#play').onclick=()=>document.querySelector('audio,video').play();
-  document.querySelector('#pause').onclick=()=>document.querySelector('audio,video').pause();
+    return {rms:Math.sqrt(pcm.reduce((a,v)=>a+v*v,0)/pcm.length),peak:Math.max(...pcm.map(Math.abs)),connections,paused:window.player()?.paused,time:window.player()?.currentTime};};
+  document.querySelector('#play').onclick=()=>window.player().play();
+  document.querySelector('#pause').onclick=()=>window.player().pause();
 `;
 let a,b,browser;
 const start=server=>new Promise((r,j)=>{server.once('error',j);server.listen(0,'127.0.0.1',r)});
@@ -47,6 +48,7 @@ const server=(other,video)=>createServer((req,res)=>{
  }
  res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
  if(path==='/frame'){res.end(`<button id="reloadFrame" onclick="document.querySelector('iframe').src+='?new=1'">Reload player</button><iframe width="500" height="270" allow="autoplay" src="${other()}/video"></iframe>`);return;}
+ if(path==='/shadow'){res.end(`<!doctype html><title>Open shadow audio fixture</title><div id="shadowHost"></div><button id="play">Play</button><button id="pause">Pause</button><script>const root=document.querySelector('#shadowHost').attachShadow({mode:'open'});root.innerHTML='<audio controls loop preload="auto" src="/quiet.wav"></audio>';</script><script>${proofScript}</script>`);return;}
  const tag=path==='/video'?'video':'audio',src=path==='/video'?'/synthetic.mp4':path==='/loud'?'/loud.wav':'/quiet.wav';
  res.end(`<!doctype html><title>Minternet synthetic audio fixture</title><${tag} src="${src}" preload="auto" controls loop style="width:300px"></${tag}><button id="play">Play</button><button id="pause">Pause</button><script>${proofScript}</script>`);
 });
@@ -73,7 +75,7 @@ try{
  }
  async function measure(frame){return frame.evaluate(()=>window.measure())}
  async function sample(frame){await delay(500);const value=await measure(frame);assert(Number.isFinite(value.rms)&&Number.isFinite(value.peak));return value;}
- async function play(frame){await frame.locator('#play').click();await frame.waitForFunction(()=>!document.querySelector('audio,video').paused&&document.querySelector('audio,video').currentTime>0.1);}
+ async function play(frame){await frame.locator('#play').click();await frame.waitForFunction(()=>!window.player().paused&&window.player().currentTime>0.1);}
  async function verify(frame,label){
   await play(frame);await volume(50);const half=await sample(frame);
   await volume(100);const full=await sample(frame);
@@ -90,6 +92,7 @@ try{
  }
  // Direct ordinary audio and cross-origin embedded video with real decoders.
  await site.goto(base+'/audio');await verify(site,'direct audio');
+ await site.goto(base+'/shadow');await verify(site,'open-shadow audio');
  await site.goto(base+'/frame');
  let child=site.frames().find(f=>f.url().startsWith(embedded+'/video'));
  if(!child){await site.frameLocator('iframe').locator('#play').waitFor();child=site.frames().find(f=>f.url().startsWith(embedded+'/video'));}

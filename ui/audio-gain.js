@@ -129,6 +129,7 @@
           if(state.watcher&&!state.observedRoots.has(shadow)){
             state.observedRoots.add(shadow);
             state.watcher.observe(shadow,{childList:true,subtree:true});
+            listenMediaEvents(shadow);
           }
         }
       }
@@ -174,16 +175,19 @@
   // Later toolbar changes must not require a second gesture inside the site.
   document.addEventListener('pointerdown',activate,true);
   document.addEventListener('keydown',activate,true);
-  for(const eventName of ['playing','loadedmetadata']){
-    document.addEventListener(eventName,event=>{
-      if(!event.target?.matches?.('audio,video'))return;
-      if(state.level!==1){activate();connect(event.target);}
+  function listenMediaEvents(root){
+    for(const eventName of ['playing','loadedmetadata']){
+      root.addEventListener(eventName,event=>{
+        if(!event.target?.matches?.('audio,video'))return;
+        if(state.level!==1){activate();connect(event.target);}
+      },true);
+    }
+    root.addEventListener('volumechange',event=>{
+      const media=event.target;
+      if(state.fallback.has(media)&&!state.sources.has(media))direct(media,state.level);
     },true);
   }
-  document.addEventListener('volumechange',event=>{
-    const media=event.target;
-    if(state.fallback.has(media)&&!state.sources.has(media))direct(media,state.level);
-  },true);
+  listenMediaEvents(document);
   document.addEventListener('DOMContentLoaded',()=>{observe();schedule();},{once:true});
   function setLevel(raw){
     const n=Number(raw);
