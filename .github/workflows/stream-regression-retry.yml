@@ -1,0 +1,95 @@
+name: Minternet exact held media candidate regression retry
+on:
+  create:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  regress:
+    if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'qualification/stream-regression-')
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: fddeb5725017bb8efe5e68442e61130d4898634b
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify original held artifact provenance and exact archive bytes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $source='fddeb5725017bb8efe5e68442e61130d4898634b'
+          $archiveHash='e8f460a5e17911ca7b2a24d3f07af07f7aa8d65af13df91861c35cbeefd257ba'
+          if((git rev-parse HEAD).Trim() -ne $source){throw 'Unexpected exact source checkout'}
+          $artifact=(gh api repos/marcusdhaynes/Minternet/actions/artifacts/18313598127 | ConvertFrom-Json)
+          if($artifact.name -ne 'exact-stream-detection-held-candidate' -or $artifact.workflow_run.id -ne 52924182347 -or $artifact.workflow_run.head_sha -ne $source -or $artifact.digest -ne "sha256:$archiveHash"){throw 'Unexpected held artifact provenance'}
+          $zip=Join-Path $env:RUNNER_TEMP 'exact-held.zip'
+          curl.exe --fail --silent --show-error --location --max-time 120 -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/vnd.github+json" $artifact.archive_download_url --output $zip
+          if((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $archiveHash){throw 'Held archive bytes changed'}
+          Expand-Archive -LiteralPath $zip -DestinationPath 'native/desktop/src-tauri/target/release'
+          $exe='native/desktop/src-tauri/target/release/minternet_native.exe'
+          if(!(Test-Path -LiteralPath $exe)){throw 'Missing held EXE'}
+          $dir=Join-Path $env:RUNNER_TEMP 'minternet-portable'
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item $exe (Join-Path $dir 'Minternet-Portable-x64.exe')
+          Copy-Item $exe 'native/desktop/Minternet-Portable-x64.exe'
+          $hash=(Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "Exact prior-run artifact SHA256=$hash bytes=$((Get-Item $exe).Length) source=$source" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      - name: Run exact original native download, amplifier, upgrade and group recovery qualification
+        id: qualified
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          # The artifact and checkout are the exact original candidate, not
+          # the harness-only branch. The unchanged checks use this provenance
+          # variable to compare their active candidate source checkout.
+          $source='fddeb5725017bb8efe5e68442e61130d4898634b'
+          if((git rev-parse HEAD).Trim() -ne $source){throw 'Exact candidate checkout mismatch'}
+          $env:GITHUB_SHA=$source
+          $lines=@(Get-Content '.github/workflows/native-windows.yml')
+          foreach($name in @('Qualify exact built EXE actual download open and OS file-copy drag','Qualify actual browser sound amplifier across repeated decoded PCM, direct and embedded players','Require actual prior-release in-place update preservation of grouped tabs and durable Undo','Verify actual grouped windows survive immediate quit, native close with pending journal and forced process termination')){
+            $anchor=[Array]::IndexOf($lines,('      - name: '+$name))
+            if ($anchor -lt 0){throw "Missing exact production gate: $name"}
+            $start=$anchor+1
+            while($start -lt $lines.Length -and $lines[$start] -ne '        run: |') {$start++}
+            if($start -ge $lines.Length){throw "Missing production gate body: $name"}
+            $start++
+            $end=$start
+            while($end -lt $lines.Length -and $lines[$end].StartsWith('          ')) {$end++}
+            $body=(($lines[$start..($end-1)] | ForEach-Object {$_.Substring(10)}) -join [Environment]::NewLine)
+            & ([scriptblock]::Create($body))
+          }
+      - name: Run exact original Tor renderer and profile-boundary gates
+        shell: pwsh
+        env:
+          QUALIFIED_DOWNLOAD_SHA256: ${{ steps.qualified.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if(!$env:QUALIFIED_DOWNLOAD_SHA256){throw 'Required exact download proof absent'}
+          $lines=@(Get-Content '.github/workflows/native-windows.yml')
+          Push-Location 'native/desktop'
+          try {
+            foreach($name in @('Require real Tor renderer safety proof on the exact Windows release candidate','Require actual Tor profile and site isolation before Windows distribution')){
+              $anchor=[Array]::IndexOf($lines,('      - name: '+$name))
+              if ($anchor -lt 0){throw "Missing exact production gate: $name"}
+              $start=$anchor+1
+              while($start -lt $lines.Length -and $lines[$start] -ne '        run: |') {$start++}
+              if($start -ge $lines.Length){throw "Missing production gate body: $name"}
+              $start++
+              $end=$start
+              while($end -lt $lines.Length -and $lines[$end].StartsWith('          ')) {$end++}
+              $body=(($lines[$start..($end-1)] | ForEach-Object {$_.Substring(10)}) -join [Environment]::NewLine)
+              & ([scriptblock]::Create($body))
+            }
+          } finally {Pop-Location}
